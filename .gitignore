@@ -1,0 +1,18 @@
+# Compiled binaries
+/rtd
+/rtmuxd
+*.exe
+*.out
+*.test
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Swift / Xcode
+apple/RemoteTmuxApp/.build/
+apple/RemoteTmuxApp/.swiftpm/
+*.xcuserstate
+DerivedData/
