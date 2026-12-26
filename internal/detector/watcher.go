@@ -30,7 +30,7 @@ type PaneState struct {
 
 // Event is broadcast over /ws/events to Web, iPad, and macOS clients.
 type Event struct {
-	Type      string      `json:"type"` // "snapshot", "attention", "auto_handled"
+	Type      string      `json:"type"` // "snapshot", "attention", "new_text", "auto_handled"
 	Timestamp time.Time   `json:"timestamp"`
 	Panes     []PaneState `json:"panes,omitempty"`
 	Pane      *PaneState  `json:"pane,omitempty"`
@@ -63,6 +63,8 @@ type paneTracker struct {
 	outputSeq              uint64
 	lastChangedAt          time.Time
 	hadActivity            bool
+	hasInitialBaseline     bool
+	lastSettledLines       []string
 	settleTimer            *time.Timer
 	llmTimer               *time.Timer
 	llmCheckedHash         string
@@ -478,7 +480,11 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 
 	var autoReplyRule *ActionRule
 	var alertPane *PaneState
+	var newTextPane *PaneState
+	var newTextDelta string
 	var statusChanged bool
+
+	currLines := TailNonEmptyLines(output, 20)
 
 	w.mu.Lock()
 	tr, exists := w.trackers[paneID]
@@ -488,6 +494,10 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 	}
 
 	prevStatus := tr.state.Status
+	prevLines := tr.lastSettledLines
+	hadBaseline := tr.hasInitialBaseline
+	tr.lastSettledLines = currLines
+	tr.hasInitialBaseline = true
 	if tr.contentHash != hash {
 		tr.outputSeq++
 		tr.contentHash = hash
@@ -524,6 +534,15 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 		(assessment.Status == StatusNeedsAttention || assessment.Status == StatusError) {
 		cp := tr.state
 		alertPane = &cp
+	} else if !suppressAlert && hadBaseline && assessment.Source != "filter" {
+		if added := diffNewLines(prevLines, currLines); len(added) > 0 {
+			if len(added) > 6 {
+				added = added[len(added)-6:]
+			}
+			cp := tr.state
+			newTextPane = &cp
+			newTextDelta = strings.Join(added, "\n")
+		}
 	}
 	w.mu.Unlock()
 
@@ -552,6 +571,13 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 			Type:      "attention",
 			Timestamp: now,
 			Pane:      alertPane,
+		})
+	} else if newTextPane != nil && newTextDelta != "" {
+		w.broadcast(Event{
+			Type:      "new_text",
+			Timestamp: now,
+			Pane:      newTextPane,
+			Message:   newTextDelta,
 		})
 	}
 	if statusChanged || !suppressAlert {
@@ -799,4 +825,43 @@ func (w *Watcher) AnalyzeNow(ctx context.Context, paneID string) (PaneState, err
 func hashText(s string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(s)))
 	return hex.EncodeToString(sum[:8])
+}
+
+func diffNewLines(prev, curr []string) []string {
+	if len(curr) == 0 {
+		return nil
+	}
+	if len(prev) == 0 {
+		return curr
+	}
+	maxOverlap := len(prev)
+	if len(curr) < maxOverlap {
+		maxOverlap = len(curr)
+	}
+	for k := maxOverlap; k > 0; k-- {
+		match := true
+		for i := 0; i < k; i++ {
+			if prev[len(prev)-k+i] != curr[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			if k == len(curr) {
+				return nil
+			}
+			return curr[k:]
+		}
+	}
+	prevSet := make(map[string]struct{}, len(prev))
+	for _, l := range prev {
+		prevSet[l] = struct{}{}
+	}
+	var added []string
+	for _, l := range curr {
+		if _, ok := prevSet[l]; !ok {
+			added = append(added, l)
+		}
+	}
+	return added
 }

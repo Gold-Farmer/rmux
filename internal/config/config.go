@@ -22,6 +22,7 @@ type Config struct {
 	SocketPath     string // tmux -S <path>
 	IgnoreSessions string // optional regex to ignore noisy sessions
 	RulesFile      string // optional JSON file for filter/auto-action rules
+	NotifyConfig   string // optional JSON file for independent alerts/notification policy
 
 	// Multi-host Hub aggregation & auto-discovery
 	NodeName     string // optional node display name (defaults to hostname)
@@ -64,6 +65,7 @@ func Load() *Config {
 	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
 	flag.StringVar(&cfg.IgnoreSessions, "ignore-sessions", os.Getenv("RTMUX_IGNORE_SESSIONS"), "Regex of tmux session names to ignore")
 	flag.StringVar(&cfg.RulesFile, "rules", os.Getenv("RTMUX_RULES_FILE"), "Optional JSON file with custom filter/auto-action rules")
+	flag.StringVar(&cfg.NotifyConfig, "notify-config", os.Getenv("RTMUX_NOTIFY_CONFIG"), "Optional JSON file for notification policy (new_text, cooldown, etc.)")
 	flag.StringVar(&cfg.NodeName, "node-name", os.Getenv("RTMUX_NODE_NAME"), "Optional node name (defaults to OS hostname)")
 	flag.StringVar(&cfg.Peers, "peers", os.Getenv("RTMUX_PEERS"), "Comma-separated remote rtd peers to aggregate (e.g. gpu1=http://100.64.0.2:7681?token=abc)")
 	flag.StringVar(&cfg.PeersFile, "peers-file", os.Getenv("RTMUX_PEERS_FILE"), "Optional JSON file to persist remote rtd peers")

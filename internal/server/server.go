@@ -21,6 +21,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
+	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/Gold-Farmer/rmux/web"
 	"github.com/gorilla/websocket"
@@ -32,11 +33,12 @@ type Server struct {
 	watcher  *detector.Watcher
 	hub      *hub.Aggregator
 	rules    *detector.RuleStore
+	notifier *notify.Manager
 	hostname string
 	upgrader websocket.Upgrader
 }
 
-func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore) *Server {
+func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore, notifier *notify.Manager) *Server {
 	host := cfg.NodeName
 	if host == "" {
 		host, _ = os.Hostname()
@@ -50,6 +52,7 @@ func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher,
 		watcher:  watcher,
 		hub:      agg,
 		rules:    rules,
+		notifier: notifier,
 		hostname: host,
 	}
 	s.upgrader = websocket.Upgrader{
@@ -109,6 +112,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
 	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
 	mux.HandleFunc("DELETE /api/peers/{name}", s.requireAuth(s.handleDeletePeer))
+
+	// Independent Alerts / Notification API (REST + SSE + WebSocket)
+	mux.HandleFunc("GET /api/alerts", s.requireAuth(s.handleListAlerts))
+	mux.HandleFunc("POST /api/alerts/ack-all", s.requireAuth(s.handleAckAllAlerts))
+	mux.HandleFunc("POST /api/alerts/{id}/ack", s.requireAuth(s.handleAckAlert))
+	mux.HandleFunc("DELETE /api/alerts", s.requireAuth(s.handleClearAlerts))
+	mux.HandleFunc("GET /api/alerts/config", s.requireAuth(s.handleGetAlertConfig))
+	mux.HandleFunc("PUT /api/alerts/config", s.requireAuth(s.handlePutAlertConfig))
+	mux.HandleFunc("GET /api/alerts/stream", s.requireAuth(s.handleSSEAlerts))
+	mux.HandleFunc("GET /ws/alerts", s.requireAuth(s.handleWSAlerts))
 
 	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
 	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
@@ -496,6 +509,162 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
+	unreadOnly := r.URL.Query().Get("unread") == "1" || r.URL.Query().Get("unread") == "true"
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	alerts, unread := s.notifier.List(unreadOnly, limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"alerts":       alerts,
+		"unread_count": unread,
+		"config":       s.notifier.GetConfig(),
+	})
+}
+
+func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "alert id required"})
+		return
+	}
+	ok := s.notifier.Ack(id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
+}
+
+func (s *Server) handleAckAllAlerts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PaneID string `json:"pane_id"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
+	n := s.notifier.AckAll(strings.TrimSpace(req.PaneID))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": n})
+}
+
+func (s *Server) handleClearAlerts(w http.ResponseWriter, r *http.Request) {
+	s.notifier.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetAlertConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"config": s.notifier.GetConfig()})
+}
+
+func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg notify.Config
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.notifier.UpdateConfig(cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.notifier.GetConfig()})
+}
+
+func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch, cancel := s.notifier.Subscribe()
+	defer cancel()
+
+	alerts, unread := s.notifier.List(false, 50)
+	cfg := s.notifier.GetConfig()
+	initEv := notify.StreamEvent{
+		Type:        "init",
+		Timestamp:   time.Now(),
+		Alerts:      alerts,
+		UnreadCount: unread,
+		Config:      &cfg,
+	}
+	if data, err := json.Marshal(initEv); err == nil {
+		_, _ = w.Write([]byte("event: init\ndata: "))
+		_, _ = w.Write(data)
+		_, _ = w.Write([]byte("\n\n"))
+		flusher.Flush()
+	}
+
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			if data, err := json.Marshal(ev); err == nil {
+				_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: "))
+				_, _ = w.Write(data)
+				_, _ = w.Write([]byte("\n\n"))
+				flusher.Flush()
+			}
+		case <-pingTicker.C:
+			_, _ = w.Write([]byte(": ping\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	ch, cancel := s.notifier.Subscribe()
+	defer cancel()
+
+	alerts, unread := s.notifier.List(false, 50)
+	cfg := s.notifier.GetConfig()
+	initEv := notify.StreamEvent{
+		Type:        "init",
+		Timestamp:   time.Now(),
+		Alerts:      alerts,
+		UnreadCount: unread,
+		Config:      &cfg,
+	}
+	if err := conn.WriteJSON(initEv); err != nil {
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-done:
+			return
+		case ev := <-ch:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteJSON(ev); err != nil {
+				return
+			}
+		case <-pingTicker.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {

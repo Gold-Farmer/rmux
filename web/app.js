@@ -14,6 +14,9 @@
     term: null,
     fitAddon: null,
     resizeObserver: null,
+    alerts: [],
+    unreadAlerts: 0,
+    alertConfig: null,
     cmdkIdx: 0,
     cmdkItems: [],
   };
@@ -45,6 +48,17 @@
     btnCmdk: document.getElementById("btn-cmdk"),
     btnRules: document.getElementById("btn-rules"),
     btnNotify: document.getElementById("btn-notify"),
+    alertBadge: document.getElementById("alert-badge"),
+    alertsModal: document.getElementById("alerts-modal"),
+    alertsList: document.getElementById("alerts-list"),
+    btnBrowserNotify: document.getElementById("btn-browser-notify"),
+    btnAckAll: document.getElementById("btn-ack-all"),
+    btnClearAlerts: document.getElementById("btn-clear-alerts"),
+    btnCloseAlerts: document.getElementById("btn-close-alerts"),
+    cfgNewText: document.getElementById("cfg-new-text"),
+    cfgAttention: document.getElementById("cfg-attention"),
+    cfgCooldown: document.getElementById("cfg-cooldown"),
+    btnSaveAlertCfg: document.getElementById("btn-save-alert-cfg"),
     btnNewSession: document.getElementById("btn-new-session"),
     btnSettings: document.getElementById("btn-settings"),
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
@@ -397,6 +411,7 @@
       updateConnectionHeader();
       renderAll();
       connectNodeWS(node);
+      connectNodeAlertsWS(node);
 
       if (state.requestedPaneID) {
         applyRequestedPane();
@@ -486,15 +501,159 @@
             applyRequestedPane();
           }
           updateActiveHeader();
-        } else if (ev.type === "attention" && ev.pane) {
-          handleAttentionEvent(node, ev.pane);
-        } else if (ev.type === "auto_handled" && ev.message) {
-          showToast("自动规则已处理", ev.message, "auto");
         }
       } catch (err) {
         console.error("event parse error:", err);
       }
     };
+  }
+
+  function connectNodeAlertsWS(node) {
+    if (node.alertsWS) {
+      try { node.alertsWS.close(); } catch (_) {}
+    }
+    const wsPath = isSameOrigin(node)
+      ? "/ws/alerts"
+      : `/ws/alerts?token=${encodeURIComponent(node.token)}`;
+    const ws = new WebSocket(nodeWSURL(node, wsPath));
+    node.alertsWS = ws;
+
+    ws.onclose = () => {
+      setTimeout(() => {
+        if (state.nodes.includes(node) && node.connected) connectNodeAlertsWS(node);
+      }, 4000);
+    };
+    ws.onmessage = (e) => {
+      try {
+        const ev = JSON.parse(e.data);
+        if (typeof ev.unread_count === "number") {
+          state.unreadAlerts = ev.unread_count;
+          updateAlertBadge();
+        }
+        if (ev.config) {
+          state.alertConfig = ev.config;
+          syncAlertConfigUI();
+        }
+        if (ev.type === "init" && Array.isArray(ev.alerts)) {
+          state.alerts = ev.alerts;
+          renderAlertsList();
+        } else if (ev.type === "alert" && ev.alert) {
+          state.alerts.unshift(ev.alert);
+          if (state.alerts.length > 200) state.alerts.pop();
+          renderAlertsList();
+          onLiveAlert(node, ev.alert);
+        } else if (ev.type === "ack" && ev.alert_id) {
+          const item = state.alerts.find((a) => a.id === ev.alert_id);
+          if (item) item.acked = true;
+          renderAlertsList();
+        } else if (ev.type === "ack_all") {
+          state.alerts.forEach((a) => {
+            if (!ev.pane_id || a.pane_id === ev.pane_id) a.acked = true;
+          });
+          renderAlertsList();
+        } else if (ev.type === "cleared") {
+          state.alerts = [];
+          renderAlertsList();
+        }
+      } catch (err) {
+        console.error("alerts ws parse error:", err);
+      }
+    };
+  }
+
+  function updateAlertBadge() {
+    if (state.unreadAlerts > 0) {
+      els.alertBadge.textContent = state.unreadAlerts > 99 ? "99+" : String(state.unreadAlerts);
+      els.alertBadge.classList.remove("hidden");
+    } else {
+      els.alertBadge.classList.add("hidden");
+    }
+  }
+
+  function syncAlertConfigUI() {
+    if (!state.alertConfig) return;
+    els.cfgNewText.checked = !!state.alertConfig.notify_on_new_text;
+    els.cfgAttention.checked = !!state.alertConfig.notify_on_attention;
+    els.cfgCooldown.value = String(state.alertConfig.cooldown_seconds ?? 5);
+  }
+
+  function alertKindLabel(kind) {
+    switch (kind) {
+      case "new_text": return "新文本";
+      case "needs_attention": return "需干预";
+      case "error": return "异常";
+      case "auto_handled": return "自动处理";
+      default: return kind;
+    }
+  }
+
+  function onLiveAlert(node, alert) {
+    const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
+    showToast(alert.title || alertKindLabel(alert.kind), (alert.body || "").slice(0, 120), toastKind, () => {
+      jumpToAlert(node, alert);
+    });
+    if (state.notifyEnabled && "Notification" in window && Notification.permission === "granted") {
+      const n = new Notification(alert.title || "RemoteTmux 提醒", {
+        body: alert.body || alert.reason || "",
+        tag: alert.pane_id || alert.id,
+      });
+      n.onclick = () => {
+        window.focus();
+        jumpToAlert(node, alert);
+      };
+    }
+  }
+
+  async function jumpToAlert(node, alert) {
+    els.alertsModal.classList.add("hidden");
+    if (alert.id && !alert.acked) {
+      nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
+    }
+    if (alert.pane_id) {
+      const found = allPanes().find((p) => p._node === node && p.pane_id === alert.pane_id);
+      if (found) {
+        setViewMode("terminal");
+        selectPane(found);
+      }
+    }
+  }
+
+  function renderAlertsList() {
+    const node = activeNode();
+    if (!state.alerts || state.alerts.length === 0) {
+      els.alertsList.innerHTML = `<div class="empty-state" style="padding:16px">暂无提醒记录。当终端出现新文本或需要干预时会实时显示在这里。</div>`;
+      return;
+    }
+    els.alertsList.innerHTML = "";
+    for (const a of state.alerts) {
+      const row = document.createElement("div");
+      row.className = `alert-item kind-${a.kind}` + (a.acked ? " acked" : "");
+      const t = a.created_at ? new Date(a.created_at).toLocaleTimeString() : "";
+      row.innerHTML = `
+        <div class="alert-item-head">
+          <span><b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
+          <span class="alert-row-btns"></span>
+        </div>
+        <div class="alert-item-body">${escapeHTML(a.body || "")}</div>
+      `;
+      const btns = row.querySelector(".alert-row-btns");
+      if (a.pane_id && node) {
+        const go = document.createElement("button");
+        go.className = "small-btn";
+        go.textContent = "查看";
+        go.onclick = () => jumpToAlert(node, a);
+        btns.appendChild(go);
+      }
+      if (!a.acked && node) {
+        const ack = document.createElement("button");
+        ack.className = "small-btn";
+        ack.style.marginLeft = "4px";
+        ack.textContent = "已读";
+        ack.onclick = () => nodeAPI(node, `/api/alerts/${encodeURIComponent(a.id)}/ack`, { method: "POST" }).catch(() => {});
+        btns.appendChild(ack);
+      }
+      els.alertsList.appendChild(row);
+    }
   }
 
   function handleAttentionEvent(node, pane) {
@@ -1244,7 +1403,19 @@
     if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 50);
   };
 
-  els.btnNotify.onclick = async () => {
+  function updateBrowserNotifyBtn() {
+    els.btnBrowserNotify.textContent = "桌面推送: " + (state.notifyEnabled ? "开" : "关");
+  }
+  updateBrowserNotifyBtn();
+
+  els.btnNotify.onclick = () => {
+    syncAlertConfigUI();
+    renderAlertsList();
+    els.alertsModal.classList.remove("hidden");
+  };
+  els.btnCloseAlerts.onclick = () => els.alertsModal.classList.add("hidden");
+
+  els.btnBrowserNotify.onclick = async () => {
     if (!("Notification" in window)) {
       alert("当前浏览器不支持桌面通知");
       return;
@@ -1254,9 +1425,37 @@
     }
     state.notifyEnabled = !state.notifyEnabled && Notification.permission === "granted";
     localStorage.setItem("rtmux_notify", state.notifyEnabled ? "1" : "0");
-    els.btnNotify.classList.toggle("active", state.notifyEnabled);
+    updateBrowserNotifyBtn();
   };
-  if (state.notifyEnabled) els.btnNotify.classList.add("active");
+
+  els.btnAckAll.onclick = async () => {
+    const node = activeNode();
+    if (!node) return;
+    await nodeAPI(node, "/api/alerts/ack-all", { method: "POST", body: {} }).catch(() => {});
+  };
+
+  els.btnClearAlerts.onclick = async () => {
+    const node = activeNode();
+    if (!node) return;
+    await nodeAPI(node, "/api/alerts", { method: "DELETE" }).catch(() => {});
+  };
+
+  els.btnSaveAlertCfg.onclick = async () => {
+    const node = activeNode();
+    if (!node) return;
+    const base = state.alertConfig || {};
+    const nextCfg = Object.assign({}, base, {
+      notify_on_new_text: els.cfgNewText.checked,
+      notify_on_attention: els.cfgAttention.checked,
+      cooldown_seconds: Math.max(0, parseInt(els.cfgCooldown.value || "5", 10)),
+    });
+    try {
+      await nodeAPI(node, "/api/alerts/config", { method: "PUT", body: nextCfg });
+      showToast("提醒规则已更新", nextCfg.notify_on_new_text ? "已开启「有新文本即提醒」" : "已关闭新文本提醒", "auto");
+    } catch (err) {
+      alert("保存提醒规则失败: " + err.message);
+    }
+  };
 
   els.quickReplyForm.onsubmit = async (e) => {
     e.preventDefault();
