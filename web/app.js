@@ -1,16 +1,18 @@
 (() => {
-  // Multi-host state: each node has { id, baseURL, token, hostname, llmEnabled, connected, panes, ws }
   const state = {
     nodes: [],
     filter: "all",
     search: "",
-    selectedKey: null, // `${nodeId}::${pane_id}`
+    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid"
+    selectedKey: null,
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
     termWS: null,
     term: null,
     fitAddon: null,
     resizeObserver: null,
+    cmdkIdx: 0,
+    cmdkItems: [],
   };
 
   const els = {
@@ -25,12 +27,20 @@
     cntAtt: document.getElementById("cnt-att"),
     cntRun: document.getElementById("cnt-run"),
     cntIdle: document.getElementById("cnt-idle"),
+    btnViewTerm: document.getElementById("btn-view-term"),
+    btnViewGrid: document.getElementById("btn-view-grid"),
+    gridView: document.getElementById("grid-view"),
+    gridContainer: document.getElementById("grid-container"),
+    termView: document.getElementById("term-view"),
     activeTarget: document.getElementById("active-target"),
     activeStatusBadge: document.getElementById("active-status-badge"),
     activeReason: document.getElementById("active-reason"),
     termEmpty: document.getElementById("terminal-empty"),
     termContainer: document.getElementById("terminal-container"),
     touchKeybar: document.getElementById("touch-keybar"),
+    toastContainer: document.getElementById("toast-container"),
+    btnCmdk: document.getElementById("btn-cmdk"),
+    btnRules: document.getElementById("btn-rules"),
     btnNotify: document.getElementById("btn-notify"),
     btnNewSession: document.getElementById("btn-new-session"),
     btnSettings: document.getElementById("btn-settings"),
@@ -48,6 +58,21 @@
     nodeUrlInput: document.getElementById("node-url-input"),
     tokenInput: document.getElementById("token-input"),
     btnCloseAuth: document.getElementById("btn-close-auth"),
+    rulesModal: document.getElementById("rules-modal"),
+    rulesHostLabel: document.getElementById("rules-host-label"),
+    rulesList: document.getElementById("rules-list"),
+    ruleForm: document.getElementById("rule-form"),
+    ruleName: document.getElementById("rule-name"),
+    ruleAction: document.getElementById("rule-action"),
+    rulePattern: document.getElementById("rule-pattern"),
+    ruleSession: document.getElementById("rule-session"),
+    ruleReplyFields: document.getElementById("rule-reply-fields"),
+    ruleReplyText: document.getElementById("rule-reply-text"),
+    ruleReplyKey: document.getElementById("rule-reply-key"),
+    btnCloseRules: document.getElementById("btn-close-rules"),
+    cmdkModal: document.getElementById("cmdk-modal"),
+    cmdkInput: document.getElementById("cmdk-input"),
+    cmdkResults: document.getElementById("cmdk-results"),
     newSessionModal: document.getElementById("new-session-modal"),
     newSessionForm: document.getElementById("new-session-form"),
     newSessName: document.getElementById("new-sess-name"),
@@ -110,6 +135,20 @@
     return data;
   }
 
+  function showToast(title, body, kind = "info", onClick = null) {
+    const t = document.createElement("div");
+    t.className = `toast ${kind}`;
+    t.innerHTML = `<div class="toast-title">${escapeHTML(title)}</div><div class="toast-body">${escapeHTML(body)}</div>`;
+    if (onClick) {
+      t.onclick = () => {
+        onClick();
+        t.remove();
+      };
+    }
+    els.toastContainer.appendChild(t);
+    setTimeout(() => t.remove(), 6000);
+  }
+
   function saveNodesConfig() {
     const compact = state.nodes.map((n) => ({
       id: n.id,
@@ -128,7 +167,6 @@
       saved = JSON.parse(localStorage.getItem("rtmux_nodes") || "[]");
     } catch (_) {}
 
-    // Backward compat with single rtmux_token
     if (saved.length === 0) {
       const legacy = localStorage.getItem("rtmux_token");
       if (legacy) {
@@ -153,6 +191,7 @@
       baseURL: normalizeBaseURL(n.baseURL),
       token: n.token || "",
       hostname: new URL(normalizeBaseURL(n.baseURL)).host,
+      sockets: [],
       llmEnabled: false,
       connected: false,
       panes: [],
@@ -184,9 +223,46 @@
     return list;
   }
 
+  function filteredPanes() {
+    const q = state.search.toLowerCase();
+    return allPanes().filter((p) => {
+      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error")) return false;
+      if (state.filter === "running" && p.status !== "running") return false;
+      if (state.filter === "idle" && p.status !== "idle") return false;
+      if (q) {
+        const hay = `${p._host} ${p.socket_name || ""} ${p.session_name} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
   function findSelectedPane() {
     if (!state.selectedKey) return null;
     return allPanes().find((p) => p._key === state.selectedKey) || null;
+  }
+
+  function activeNode() {
+    const p = findSelectedPane();
+    return (p && p._node) || state.nodes[0] || null;
+  }
+
+  function setViewMode(mode) {
+    state.viewMode = mode;
+    localStorage.setItem("rtd_view", mode);
+    if (mode === "grid") {
+      els.btnViewGrid.classList.add("active");
+      els.btnViewTerm.classList.remove("active");
+      els.gridView.classList.remove("hidden");
+      els.termView.classList.add("hidden");
+      renderGridView();
+    } else {
+      els.btnViewTerm.classList.add("active");
+      els.btnViewGrid.classList.remove("active");
+      els.termView.classList.remove("hidden");
+      els.gridView.classList.add("hidden");
+      if (state.fitAddon) setTimeout(() => state.fitAddon.fit(), 30);
+    }
   }
 
   function updateConnectionHeader() {
@@ -196,7 +272,8 @@
       els.hostLabel.textContent = "未配置节点";
     } else if (state.nodes.length === 1) {
       const n = state.nodes[0];
-      els.hostLabel.textContent = `${n.hostname} · tmux -C${n.llmEnabled ? " · AI" : ""}`;
+      const sockText = n.sockets && n.sockets.length > 0 ? ` · ${n.sockets.length} server` : "";
+      els.hostLabel.textContent = `${n.hostname}${sockText}${n.llmEnabled ? " · AI" : ""}`;
     } else {
       els.hostLabel.textContent = `${online.length}/${state.nodes.length} 台远程主机在线`;
     }
@@ -207,14 +284,15 @@
     try {
       const data = await nodeAPI(node, "/api/panes");
       node.hostname = data.hostname || node.hostname;
+      node.sockets = data.sockets || [];
       node.llmEnabled = !!data.llm_enabled;
       node.panes = data.panes || [];
       node.connected = true;
       updateConnectionHeader();
-      renderPaneList();
+      renderAll();
       connectNodeWS(node);
 
-      if (!state.selectedKey) {
+      if (!state.selectedKey && state.viewMode === "terminal") {
         const first = allPanes()[0];
         if (first) selectPane(first);
       }
@@ -248,10 +326,12 @@
         const ev = JSON.parse(e.data);
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
           node.panes = ev.panes;
-          renderPaneList();
+          renderAll();
           updateActiveHeader();
         } else if (ev.type === "attention" && ev.pane) {
-          notifyAttention(node, ev.pane);
+          handleAttentionEvent(node, ev.pane);
+        } else if (ev.type === "auto_handled" && ev.message) {
+          showToast("自动规则已处理", ev.message, "auto");
         }
       } catch (err) {
         console.error("event parse error:", err);
@@ -259,7 +339,20 @@
     };
   }
 
-  function notifyAttention(node, pane) {
+  function handleAttentionEvent(node, pane) {
+    showToast(
+      `需干预: ${pane.target}`,
+      `${pane.reason || "等待操作"}`,
+      "attention",
+      () => {
+        const found = allPanes().find((p) => p._key === `${node.id}::${pane.pane_id}`);
+        if (found) {
+          setViewMode("terminal");
+          selectPane(found);
+        }
+      }
+    );
+
     if (!state.notifyEnabled) return;
     if ("Notification" in window && Notification.permission === "granted") {
       const n = new Notification(`[${node.hostname}] 需干预: ${pane.target}`, {
@@ -269,42 +362,44 @@
       n.onclick = () => {
         window.focus();
         const found = allPanes().find((p) => p._key === `${node.id}::${pane.pane_id}`);
-        if (found) selectPane(found);
+        if (found) {
+          setViewMode("terminal");
+          selectPane(found);
+        }
       };
     }
   }
 
-  function renderNodesList() {
-    els.nodesList.innerHTML = "";
-    for (const n of state.nodes) {
-      const row = document.createElement("div");
-      row.className = "node-row";
-      row.innerHTML = `<span>${n.connected ? "🟢" : "🔴"} <b>${escapeHTML(n.hostname)}</b> (${escapeHTML(n.baseURL)})</span>`;
-      const delBtn = document.createElement("button");
-      delBtn.textContent = "移除";
-      delBtn.onclick = () => {
-        if (n.ws) try { n.ws.close(); } catch (_) {}
-        state.nodes = state.nodes.filter((x) => x !== n);
-        saveNodesConfig();
-        renderNodesList();
-        renderPaneList();
-        updateConnectionHeader();
-      };
-      row.appendChild(delBtn);
-      els.nodesList.appendChild(row);
+  function renderAll() {
+    renderPaneList();
+    if (state.viewMode === "grid") {
+      renderGridView();
     }
   }
 
-  function showAuthModal() {
-    renderNodesList();
-    els.nodeUrlInput.value = "";
-    els.tokenInput.value = "";
-    els.authModal.classList.remove("hidden");
-    setTimeout(() => els.tokenInput.focus(), 50);
+  function paneTitleHTML(p, multiHost) {
+    const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const sockPrefix = p.socket_name && p.socket_name !== "default"
+      ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
+      : "";
+    return `${hostPrefix}${sockPrefix}${escapeHTML(p.session_name)}:${p.window_index}.${p.pane_index} <span style="color:var(--text-muted);font-weight:400">${escapeHTML(p.window_name)}</span>`;
   }
 
-  function hideAuthModal() {
-    els.authModal.classList.add("hidden");
+  function buildActionsRow(p) {
+    if (!Array.isArray(p.suggested_actions) || p.suggested_actions.length === 0) return null;
+    const actRow = document.createElement("div");
+    actRow.className = "pane-actions";
+    for (const act of p.suggested_actions) {
+      const btn = document.createElement("button");
+      btn.className = "quick-act-btn";
+      btn.textContent = act.label;
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        await sendToPane(p._node, p.pane_id, act);
+      };
+      actRow.appendChild(btn);
+    }
+    return actRow;
   }
 
   function renderPaneList() {
@@ -324,24 +419,13 @@
     if (attCount > 0) {
       els.attentionSummary.classList.remove("hidden");
       els.attentionCountText.textContent = `${attCount} 个终端需要你干预`;
-      document.title = `(${attCount}) RemoteTmux`;
+      document.title = `(${attCount}) rtd · RemoteTmux`;
     } else {
       els.attentionSummary.classList.add("hidden");
-      document.title = "RemoteTmux — Agent Coding Console";
+      document.title = "rtd — RemoteTmux Agent Console";
     }
 
-    const q = state.search.toLowerCase();
-    const filtered = panes.filter((p) => {
-      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error")) return false;
-      if (state.filter === "running" && p.status !== "running") return false;
-      if (state.filter === "idle" && p.status !== "idle") return false;
-      if (q) {
-        const hay = `${p._host} ${p.session_name} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
+    const filtered = filteredPanes();
     if (filtered.length === 0) {
       els.paneList.innerHTML = `<div class="empty-state">${panes.length === 0 ? "当前没有运行中的 tmux 会话，点击右上角 ＋ 创建。" : "没有匹配的终端。"}</div>`;
       return;
@@ -353,17 +437,17 @@
       const card = document.createElement("div");
       card.className = `pane-card status-${p.status}` + (p._key === state.selectedKey ? " selected" : "");
       card.onclick = () => {
+        setViewMode("terminal");
         selectPane(p);
         els.sidebar.classList.remove("open");
       };
 
       const sourceTag = p.source === "llm" ? " · AI" : p.source === "auto" ? " · 自动" : p.source === "filter" ? " · 过滤" : "";
       const previewText = p.preview ? p.preview.split("\n").slice(-2).join("\n") : "(empty)";
-      const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
 
       card.innerHTML = `
         <div class="pane-top">
-          <div class="pane-title">${hostPrefix}${escapeHTML(p.session_name)}:${p.window_index}.${p.pane_index} <span style="color:var(--text-muted);font-weight:400">${escapeHTML(p.window_name)}</span></div>
+          <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
           <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
         </div>
         <div class="pane-status-row">
@@ -374,23 +458,45 @@
         <div class="pane-preview">${escapeHTML(previewText)}</div>
       `;
 
-      if (Array.isArray(p.suggested_actions) && p.suggested_actions.length > 0) {
-        const actRow = document.createElement("div");
-        actRow.className = "pane-actions";
-        for (const act of p.suggested_actions) {
-          const btn = document.createElement("button");
-          btn.className = "quick-act-btn";
-          btn.textContent = act.label;
-          btn.onclick = async (ev) => {
-            ev.stopPropagation();
-            await sendToPane(p._node, p.pane_id, act);
-          };
-          actRow.appendChild(btn);
-        }
-        card.appendChild(actRow);
-      }
-
+      const actRow = buildActionsRow(p);
+      if (actRow) card.appendChild(actRow);
       els.paneList.appendChild(card);
+    }
+  }
+
+  function renderGridView() {
+    const filtered = filteredPanes();
+    if (filtered.length === 0) {
+      els.gridContainer.innerHTML = `<div class="empty-state">暂无可展示的 tmux 会话。</div>`;
+      return;
+    }
+
+    const multiHost = state.nodes.length > 1;
+    els.gridContainer.innerHTML = "";
+    for (const p of filtered) {
+      const card = document.createElement("div");
+      card.className = `grid-card status-${p.status}`;
+      card.onclick = () => {
+        setViewMode("terminal");
+        selectPane(p);
+      };
+
+      const sourceTag = p.source === "llm" ? " · AI" : p.source === "auto" ? " · 自动" : "";
+      card.innerHTML = `
+        <div class="pane-top">
+          <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
+          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+        </div>
+        <div class="pane-status-row">
+          <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
+          <span class="pane-reason">${escapeHTML(p.reason || "")}</span>
+          <span style="color:var(--text-muted);font-size:11px">${formatIdle(p.idle_seconds || 0)}</span>
+        </div>
+        <div class="grid-preview">${escapeHTML(p.preview || "(empty)")}</div>
+      `;
+      const actRow = buildActionsRow(p);
+      if (actRow) card.appendChild(actRow);
+      els.gridContainer.appendChild(card);
     }
   }
 
@@ -405,7 +511,7 @@
       return;
     }
     const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
-    els.activeTarget.textContent = `${prefix}${p.session_name}:${p.window_index}.${p.pane_index} (${p.current_command})`;
+    els.activeTarget.textContent = `${prefix}${p.target} (${p.current_command})`;
     els.activeStatusBadge.textContent = statusLabel(p.status);
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
@@ -419,10 +525,6 @@
 
   function ensureTerminal() {
     if (state.term) return;
-    if (typeof Terminal === "undefined") {
-      els.termContainer.innerHTML = `<div class="empty-state">xterm.js 未能从 CDN 加载（离线环境）。您仍可使用下方快捷回复框和状态面板操作 tmux。</div>`;
-      return;
-    }
     const term = new Terminal({
       fontSize: state.fontSize,
       fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
@@ -508,6 +610,120 @@
     }
   }
 
+  // Rules Manager
+  async function openRulesModal() {
+    const node = activeNode();
+    if (!node) return showAuthModal();
+    els.rulesHostLabel.textContent = node.hostname;
+    els.rulesModal.classList.remove("hidden");
+    await refreshRulesList(node);
+  }
+
+  async function refreshRulesList(node) {
+    try {
+      const data = await nodeAPI(node, "/api/rules");
+      const list = data.rules || [];
+      if (list.length === 0) {
+        els.rulesList.innerHTML = `<div class="empty-state" style="padding:12px">暂无自定义规则，可在下方添加。</div>`;
+        return;
+      }
+      els.rulesList.innerHTML = "";
+      for (const r of list) {
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        const extra = r.action === "reply" ? ` → ${r.reply_key || r.reply_text}` : "";
+        row.innerHTML = `<span><b>${escapeHTML(r.name)}</b> <code>[${escapeHTML(r.action)}${escapeHTML(extra)}]</code> /${escapeHTML(r.pattern)}/</span>`;
+        const del = document.createElement("button");
+        del.textContent = "删除";
+        del.onclick = async () => {
+          await nodeAPI(node, `/api/rules/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+          await refreshRulesList(node);
+        };
+        row.appendChild(del);
+        els.rulesList.appendChild(row);
+      }
+    } catch (err) {
+      els.rulesList.innerHTML = `<div class="empty-state">加载规则失败: ${escapeHTML(err.message)}</div>`;
+    }
+  }
+
+  // Cmd/Ctrl + K Quick Switcher
+  function openCmdK() {
+    els.cmdkInput.value = "";
+    state.cmdkIdx = 0;
+    renderCmdK();
+    els.cmdkModal.classList.remove("hidden");
+    setTimeout(() => els.cmdkInput.focus(), 30);
+  }
+
+  function closeCmdK() {
+    els.cmdkModal.classList.add("hidden");
+  }
+
+  function renderCmdK() {
+    const q = els.cmdkInput.value.trim().toLowerCase();
+    const items = allPanes().filter((p) => {
+      if (!q) return true;
+      return `${p._host} ${p.socket_name || ""} ${p.target} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase().includes(q);
+    });
+    state.cmdkItems = items;
+    if (state.cmdkIdx >= items.length) state.cmdkIdx = Math.max(0, items.length - 1);
+
+    els.cmdkResults.innerHTML = "";
+    if (items.length === 0) {
+      els.cmdkResults.innerHTML = `<div class="empty-state" style="padding:14px">无匹配会话</div>`;
+      return;
+    }
+    items.forEach((p, idx) => {
+      const row = document.createElement("div");
+      row.className = "cmdk-item" + (idx === state.cmdkIdx ? " active" : "");
+      row.innerHTML = `
+        <span><b>${escapeHTML(p.target)}</b> <span style="color:var(--text-muted)">${escapeHTML(p.current_command)} · ${escapeHTML(p._host)}</span></span>
+        <span class="status-badge ${p.status}">${statusLabel(p.status)}</span>
+      `;
+      row.onclick = () => {
+        closeCmdK();
+        setViewMode("terminal");
+        selectPane(p);
+      };
+      els.cmdkResults.appendChild(row);
+    });
+  }
+
+  // Multi-Host Modal
+  function renderNodesList() {
+    els.nodesList.innerHTML = "";
+    for (const n of state.nodes) {
+      const row = document.createElement("div");
+      row.className = "node-row";
+      row.innerHTML = `<span>${n.connected ? "🟢" : "🔴"} <b>${escapeHTML(n.hostname)}</b> (${escapeHTML(n.baseURL)})</span>`;
+      const delBtn = document.createElement("button");
+      delBtn.textContent = "移除";
+      delBtn.onclick = () => {
+        if (n.ws) try { n.ws.close(); } catch (_) {}
+        state.nodes = state.nodes.filter((x) => x !== n);
+        saveNodesConfig();
+        renderNodesList();
+        renderAll();
+        updateConnectionHeader();
+      };
+      row.appendChild(delBtn);
+      els.nodesList.appendChild(row);
+    }
+  }
+
+  function showAuthModal() {
+    renderNodesList();
+    els.nodeUrlInput.value = "";
+    els.tokenInput.value = "";
+    els.authModal.classList.remove("hidden");
+    setTimeout(() => els.tokenInput.focus(), 50);
+  }
+
+  function hideAuthModal() {
+    els.authModal.classList.add("hidden");
+  }
+
   function escapeHTML(str) {
     return String(str)
       .replace(/&/g, "&amp;")
@@ -517,9 +733,12 @@
   }
 
   // Event Bindings
+  els.btnViewTerm.onclick = () => setViewMode("terminal");
+  els.btnViewGrid.onclick = () => setViewMode("grid");
+
   els.searchInput.oninput = () => {
     state.search = els.searchInput.value.trim();
-    renderPaneList();
+    renderAll();
   };
 
   document.querySelectorAll(".filter-pill").forEach((btn) => {
@@ -527,13 +746,86 @@
       document.querySelectorAll(".filter-pill").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.filter = btn.dataset.filter;
-      renderPaneList();
+      renderAll();
     };
   });
 
   els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("open");
   els.btnSettings.onclick = () => showAuthModal();
   els.btnCloseAuth.onclick = () => hideAuthModal();
+  els.btnCmdk.onclick = () => openCmdK();
+  els.btnRules.onclick = () => openRulesModal();
+  els.btnCloseRules.onclick = () => els.rulesModal.classList.add("hidden");
+
+  els.ruleAction.onchange = () => {
+    els.ruleReplyFields.classList.toggle("hidden", els.ruleAction.value !== "reply");
+  };
+
+  els.ruleForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const node = activeNode();
+    if (!node) return;
+    try {
+      await nodeAPI(node, "/api/rules", {
+        method: "POST",
+        body: {
+          id: "rule-" + Date.now(),
+          name: els.ruleName.value.trim(),
+          enabled: true,
+          action: els.ruleAction.value,
+          pattern: els.rulePattern.value.trim(),
+          session_regex: els.ruleSession.value.trim(),
+          reply_text: els.ruleReplyText.value,
+          reply_key: els.ruleReplyKey.value.trim(),
+          reply_enter: els.ruleReplyKey.value.trim() === "",
+        },
+      });
+      els.ruleName.value = "";
+      els.rulePattern.value = "";
+      els.ruleSession.value = "";
+      els.ruleReplyText.value = "";
+      els.ruleReplyKey.value = "";
+      await refreshRulesList(node);
+      showToast("规则已保存", "新规则立即生效", "auto");
+    } catch (err) {
+      alert("保存规则失败: " + err.message);
+    }
+  };
+
+  els.cmdkInput.oninput = () => {
+    state.cmdkIdx = 0;
+    renderCmdK();
+  };
+  els.cmdkInput.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      closeCmdK();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.cmdkIdx = Math.min(state.cmdkItems.length - 1, state.cmdkIdx + 1);
+      renderCmdK();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.cmdkIdx = Math.max(0, state.cmdkIdx - 1);
+      renderCmdK();
+    } else if (e.key === "Enter" && state.cmdkItems[state.cmdkIdx]) {
+      e.preventDefault();
+      const chosen = state.cmdkItems[state.cmdkIdx];
+      closeCmdK();
+      setViewMode("terminal");
+      selectPane(chosen);
+    }
+  };
+  els.cmdkModal.onclick = (e) => {
+    if (e.target === els.cmdkModal) closeCmdK();
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (els.cmdkModal.classList.contains("hidden")) openCmdK();
+      else closeCmdK();
+    }
+  });
 
   els.authForm.onsubmit = (e) => {
     e.preventDefault();
@@ -550,6 +842,7 @@
         baseURL,
         token,
         hostname: new URL(baseURL).host,
+        sockets: [],
         llmEnabled: false,
         connected: false,
         panes: [],
@@ -570,8 +863,7 @@
 
   els.newSessionForm.onsubmit = async (e) => {
     e.preventDefault();
-    const selected = findSelectedPane();
-    const targetNode = (selected && selected._node) || state.nodes[0];
+    const targetNode = activeNode();
     if (!targetNode) return;
     try {
       await nodeAPI(targetNode, "/api/sessions", {
@@ -596,7 +888,8 @@
     if (!p) return;
     if (!confirm(`确定要结束 [${p._host}] 的 tmux 会话 "${p.session_name}" 吗？`)) return;
     try {
-      await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}`, { method: "DELETE" });
+      const q = p.socket_name ? `?socket=${encodeURIComponent(p.socket_name)}` : "";
+      await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}${q}`, { method: "DELETE" });
       state.selectedKey = null;
       if (state.termWS) state.termWS.close();
       els.termContainer.classList.add("hidden");
@@ -681,6 +974,7 @@
     };
   });
 
+  setViewMode(state.viewMode);
   loadNodesConfig();
   if (state.nodes.length === 0) {
     showAuthModal();
