@@ -24,7 +24,17 @@ go build -o rtd ./cmd/rtd
 # 零配置启动：自动发现并监听本机所有 tmux server
 ./rtd
 
-# 固定 Token + 汇总多台远程机器（Hub 模式）
+# 方式 1（最省事，跨网段/Tailscale/NetBird 推荐）：子机主动注册到中心 Hub
+# 中心机（无需配任何 --peers）：
+./rtd --token "shared-secret"
+# 任意其他机器（启动即自动向中心注册并保活）：
+./rtd --token "shared-secret" --hub "http://<中心IP>:7681"
+
+# 方式 2（同局域网零配置）：开启 UDP 自动发现（HMAC 验签，不传明文 Token）
+# 局域网内所有机器跑同一条命令，连中心 IP 都不用写：
+./rtd --token "shared-secret" --discover
+
+# 方式 3（手工指定或持久化列表）：
 ./rtd \
   --listen 0.0.0.0:7681 \
   --token "hub-secret" \
@@ -34,7 +44,7 @@ go build -o rtd ./cmd/rtd
   --rules ./rules.json
 ```
 
-> **Hub 多机汇总说明**：每台被管机器照常运行 `./rtd`，中心节点通过 `--peers`、`--peers-file` 或网页端 ⚙️（`/api/peers`）接入所有远端 `rtd`；客户端（Web / iPad / macOS）只需连接中心节点这一台机器，即可统一查看所有机器的 tmux 状态、接收「需干预」提醒并透明转发终端交互（远程 Pane ID 自动带 `@<node>:` 前缀）。
+> **Hub 多机汇总说明**：中心节点通过 `--hub` 自动注册、`--discover` 局域网 UDP 发现、`--peers` 或网页端 ⚙️（`/api/peers`）汇总所有远端 `rtd`；客户端（Web / iPad / macOS）只需连接中心节点这一台机器，即可统一查看所有机器的 tmux 状态、接收「需干预」提醒并透明转发终端交互（远程 Pane ID 自动带 `@<node>:` 前缀）。
 
 ### 自定义过滤 / 直接处理规则示例 (`rules.json`)
 

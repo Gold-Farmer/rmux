@@ -74,9 +74,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rules", s.requireAuth(s.handleUpsertRule))
 	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
 
-	// Multi-Host Hub Peer Management API
+	// Multi-Host Hub Peer Management & Auto-Registration API
 	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
+	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
 	mux.HandleFunc("DELETE /api/peers/{name}", s.requireAuth(s.handleDeletePeer))
 
 	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
@@ -362,6 +363,32 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
+	var req hub.RegisterRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	baseURL, err := hub.ResolveRemotePeerURL(req, r.RemoteAddr)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	tok := req.Token
+	if tok == "" {
+		tok = s.cfg.Token
+	}
+	if err := s.hub.UpsertPeer(hub.PeerConfig{
+		Name:    req.Name,
+		BaseURL: baseURL,
+		Token:   tok,
+	}, false); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL})
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {

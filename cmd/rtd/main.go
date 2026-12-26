@@ -22,7 +22,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	host, _ := os.Hostname()
+	host := cfg.NodeName
+	if host == "" {
+		host, _ = os.Hostname()
+	}
 	if host == "" {
 		host = "local"
 	}
@@ -61,6 +64,15 @@ func main() {
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
+	}
+
+	listenPort := hub.ParseListenPort(cfg.ListenAddr)
+	if cfg.HubURL != "" {
+		log.Printf("[rtd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
+		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.Token, host, cfg.AdvertiseURL, listenPort)
+	}
+	if cfg.Discover {
+		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.Token)
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore)

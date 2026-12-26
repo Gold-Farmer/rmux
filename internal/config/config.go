@@ -21,9 +21,14 @@ type Config struct {
 	IgnoreSessions string // optional regex to ignore noisy sessions
 	RulesFile      string // optional JSON file for filter/auto-action rules
 
-	// Multi-host Hub aggregation
-	Peers     string // comma-separated peer specs: name=http://host:7681?token=...
-	PeersFile string // optional JSON file to persist remote rtd peers
+	// Multi-host Hub aggregation & auto-discovery
+	NodeName     string // optional node display name (defaults to hostname)
+	Peers        string // comma-separated peer specs: name=http://host:7681?token=...
+	PeersFile    string // optional JSON file to persist remote rtd peers
+	HubURL       string // optional central Hub URL to auto-register with (e.g. http://100.74.23.234:7681)
+	AdvertiseURL string // optional externally reachable URL for this node
+	Discover     bool   // enable HMAC-signed LAN UDP auto-discovery
+	DiscoverPort int    // UDP port for LAN auto-discovery (default 7682)
 
 	// Event-driven detection timings
 	SyncInterval   time.Duration // Fallback topology reconciliation interval
@@ -48,8 +53,13 @@ func Load() *Config {
 	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
 	flag.StringVar(&cfg.IgnoreSessions, "ignore-sessions", os.Getenv("RTMUX_IGNORE_SESSIONS"), "Regex of tmux session names to ignore")
 	flag.StringVar(&cfg.RulesFile, "rules", os.Getenv("RTMUX_RULES_FILE"), "Optional JSON file with custom filter/auto-action rules")
+	flag.StringVar(&cfg.NodeName, "node-name", os.Getenv("RTMUX_NODE_NAME"), "Optional node name (defaults to OS hostname)")
 	flag.StringVar(&cfg.Peers, "peers", os.Getenv("RTMUX_PEERS"), "Comma-separated remote rtd peers to aggregate (e.g. gpu1=http://100.64.0.2:7681?token=abc)")
 	flag.StringVar(&cfg.PeersFile, "peers-file", os.Getenv("RTMUX_PEERS_FILE"), "Optional JSON file to persist remote rtd peers")
+	flag.StringVar(&cfg.HubURL, "hub", os.Getenv("RTMUX_HUB"), "Central Hub URL to auto-register this node with (e.g. http://100.74.23.234:7681)")
+	flag.StringVar(&cfg.AdvertiseURL, "advertise", os.Getenv("RTMUX_ADVERTISE"), "Optional advertise URL for this node when registering with a Hub")
+	flag.BoolVar(&cfg.Discover, "discover", os.Getenv("RTMUX_DISCOVER") == "1" || os.Getenv("RTMUX_DISCOVER") == "true", "Enable LAN UDP auto-discovery for nodes sharing the same --token")
+	flag.IntVar(&cfg.DiscoverPort, "discover-port", envIntOr("RTMUX_DISCOVER_PORT", 7682), "UDP port for LAN auto-discovery")
 
 	syncSec := flag.Int("sync", envIntOr("RTMUX_SYNC_SEC", 10), "Fallback tmux session reconciliation interval in seconds")
 	settleMs := flag.Int("settle-ms", envIntOr("RTMUX_SETTLE_MS", 1200), "Milliseconds after %output stops before screening pane")
