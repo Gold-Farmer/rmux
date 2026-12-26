@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,23 +21,34 @@ import (
 type RegisterRequest struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"base_url"`
+	Scheme  string `json:"scheme,omitempty"`
 	Port    int    `json:"port,omitempty"`
 	Token   string `json:"token,omitempty"`
 }
 
 // StartHubReporter periodically registers this rtd instance with a central Hub URL
 // so you never have to manually list peers on the Hub.
-func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advertiseURL string, listenPort int) {
+func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advertiseURL string, listenPort int, useTLS bool, clientTLS *tls.Config) {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if hubURL == "" {
 		return
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if clientTLS != nil {
+		transport.TLSClientConfig = clientTLS
+	}
+	client := &http.Client{Timeout: 8 * time.Second, Transport: transport}
+
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
 
 	sendOnce := func() {
 		reqBody := RegisterRequest{
 			Name:    nodeName,
 			BaseURL: strings.TrimRight(strings.TrimSpace(advertiseURL), "/"),
+			Scheme:  scheme,
 			Port:    listenPort,
 			Token:   sharedToken,
 		}
@@ -75,15 +87,19 @@ func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advert
 
 type udpBeacon struct {
 	Service string `json:"svc"`
+	Scheme  string `json:"scheme,omitempty"`
 	Name    string `json:"name"`
 	Port    int    `json:"port"`
 	TS      int64  `json:"ts"`
 	Sig     string `json:"sig"`
 }
 
-func signBeacon(token, name string, port int, ts int64) string {
+func signBeacon(token, scheme, name string, port int, ts int64) string {
+	if scheme == "" {
+		scheme = "http"
+	}
 	mac := hmac.New(sha256.New, []byte(token))
-	_, _ = fmt.Fprintf(mac, "rtd|%s|%d|%d", name, port, ts)
+	_, _ = fmt.Fprintf(mac, "rtd|%s|%s|%d|%d", scheme, name, port, ts)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -95,19 +111,23 @@ func verifyBeacon(token string, b udpBeacon, now time.Time) bool {
 	if diff < -60 || diff > 60 {
 		return false
 	}
-	expected := signBeacon(token, b.Name, b.Port, b.TS)
+	expected := signBeacon(token, b.Scheme, b.Name, b.Port, b.TS)
 	return hmac.Equal([]byte(expected), []byte(b.Sig))
 }
 
 // StartLANDiscovery broadcasts HMAC-signed presence beacons over UDP and listens for
 // peers sharing the same token on the local network (zero IP configuration!).
-func StartLANDiscovery(ctx context.Context, agg *Aggregator, nodeName string, httpPort, udpPort int, sharedToken string) {
+func StartLANDiscovery(ctx context.Context, agg *Aggregator, nodeName string, httpPort, udpPort int, sharedToken string, useTLS bool) {
 	if sharedToken == "" || httpPort <= 0 || udpPort <= 0 {
 		return
 	}
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
 
 	go listenUDPBeacons(ctx, agg, nodeName, udpPort, sharedToken)
-	go broadcastUDPBeacons(ctx, nodeName, httpPort, udpPort, sharedToken)
+	go broadcastUDPBeacons(ctx, nodeName, scheme, httpPort, udpPort, sharedToken)
 }
 
 func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udpPort int, sharedToken string) {
@@ -144,7 +164,11 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 		if !ok || udpAddr.IP == nil {
 			continue
 		}
-		peerURL := fmt.Sprintf("http://%s:%d", udpAddr.IP.String(), b.Port)
+		scheme := b.Scheme
+		if scheme != "https" {
+			scheme = "http"
+		}
+		peerURL := fmt.Sprintf("%s://%s:%d", scheme, udpAddr.IP.String(), b.Port)
 		if existing, exists := agg.getPeerConfig(b.Name); exists && existing.BaseURL == peerURL {
 			continue
 		}
@@ -158,7 +182,7 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 	}
 }
 
-func broadcastUDPBeacons(ctx context.Context, selfName string, httpPort, udpPort int, sharedToken string) {
+func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort, udpPort int, sharedToken string) {
 	dst := &net.UDPAddr{
 		IP:   net.IPv4bcast,
 		Port: udpPort,
@@ -174,10 +198,11 @@ func broadcastUDPBeacons(ctx context.Context, selfName string, httpPort, udpPort
 		ts := time.Now().Unix()
 		b := udpBeacon{
 			Service: "rtd",
+			Scheme:  scheme,
 			Name:    selfName,
 			Port:    httpPort,
 			TS:      ts,
-			Sig:     signBeacon(sharedToken, selfName, httpPort, ts),
+			Sig:     signBeacon(sharedToken, scheme, selfName, httpPort, ts),
 		}
 		if data, err := json.Marshal(b); err == nil {
 			_, _ = conn.Write(data)
@@ -223,5 +248,9 @@ func ResolveRemotePeerURL(req RegisterRequest, remoteAddr string) (string, error
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}
-	return fmt.Sprintf("http://%s:%d", host, req.Port), nil
+	scheme := req.Scheme
+	if scheme != "https" {
+		scheme = "http"
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, host, req.Port), nil
 }

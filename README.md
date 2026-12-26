@@ -69,6 +69,31 @@ go build -o rtd ./cmd/rtd
 ]
 ```
 
+## 传输安全（防窃听与防中间人）
+
+终端流量可能包含密码、API Key 与代码，**切勿在公网或不受信网络直接裸跑明文 HTTP**：
+
+1. **开启内置 TLS 1.3（HTTPS / WSS）**：
+   ```bash
+   # 方式 A：一键自动生成并持久化 ECDSA P-256 证书（打印 SHA-256 指纹）
+   ./rtd --tls-auto --token "your-secret"
+
+   # 方式 B：使用自有证书（如 Let's Encrypt / Tailscale cert）
+   ./rtd --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem --token "your-secret"
+   ```
+2. **跨机 Hub ↔ Peer 证书指纹钉扎（防 MITM）**：
+   - 启动中心 Hub 时会打印 `TLS SHA-256 Pin: <fp>`；
+   - 被管机器使用 `--tls-pin <fp>` 或 `--tls-ca <ca.pem>` 连接中心（绝不盲目信任任意自签证书）：
+     ```bash
+     ./rtd --tls-auto --token "shared-secret" \
+       --hub "https://<中心IP>:7681" \
+       --tls-pin "<中心机的SHA-256指纹>"
+     ```
+3. **无 URL Token 泄露 + 防 CSWSH**：
+   - Web 客户端登录时调用 `POST /api/auth/login` 签发 `HttpOnly; SameSite=Strict; Secure` Cookie，WebSocket 连接不再把 `?token=` 放进 URL；
+   - 默认仅允许同源 WebSocket（`CheckOrigin`），并附带 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`；
+   - 配合 Tailscale / WireGuard / NetBird / SSH 隧道可实现双层加密。
+
 ## HTTP / WebSocket API
 
 所有 `/api/*`（除 `/api/health`）和 `/ws/*` 均需 `Authorization: Bearer <token>` 或 `?token=<token>`。

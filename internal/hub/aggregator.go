@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,6 +70,7 @@ type Aggregator struct {
 	watcher    *detector.Watcher
 	peersFile  string
 	httpClient *http.Client
+	wsDialer   *websocket.Dialer
 
 	mu    sync.RWMutex
 	peers map[string]*peerRuntime
@@ -76,19 +78,29 @@ type Aggregator struct {
 	ctx   context.Context
 }
 
-func NewAggregator(localName string, watcher *detector.Watcher, peersFile string) *Aggregator {
+func NewAggregator(localName string, watcher *detector.Watcher, peersFile string, clientTLS *tls.Config) *Aggregator {
 	if localName == "" {
 		localName = "local"
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if clientTLS != nil {
+		transport.TLSClientConfig = clientTLS
+	}
+	dialer := *websocket.DefaultDialer
+	if clientTLS != nil {
+		dialer.TLSClientConfig = clientTLS
 	}
 	return &Aggregator{
 		localName: localName,
 		watcher:   watcher,
 		peersFile: peersFile,
 		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: transport,
 		},
-		peers: make(map[string]*peerRuntime),
-		subs:  make(map[chan HubEvent]struct{}),
+		wsDialer: &dialer,
+		peers:    make(map[string]*peerRuntime),
+		subs:     make(map[chan HubEvent]struct{}),
 	}
 }
 
@@ -372,7 +384,7 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		return err
 	}
 
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	conn, _, err := a.wsDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return err
 	}
@@ -593,7 +605,7 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 		return
 	}
 
-	peerConn, _, err := websocket.DefaultDialer.DialContext(r.Context(), peerWSURL, nil)
+	peerConn, _, err := a.wsDialer.DialContext(r.Context(), peerWSURL, nil)
 	if err != nil {
 		http.Error(w, `{"error":"failed to connect to peer terminal"}`, http.StatusBadGateway)
 		return

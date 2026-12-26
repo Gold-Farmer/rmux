@@ -123,17 +123,21 @@
     return `${wsBase}${path}`;
   }
 
+  function isSameOrigin(node) {
+    return normalizeBaseURL(node.baseURL) === location.origin;
+  }
+
   async function nodeAPI(node, path, opts = {}) {
     const base = normalizeBaseURL(node.baseURL);
-    const headers = Object.assign(
-      { Authorization: `Bearer ${node.token}` },
-      opts.headers || {}
-    );
+    const headers = Object.assign({}, opts.headers || {});
+    if (node.token) {
+      headers.Authorization = `Bearer ${node.token}`;
+    }
     if (opts.body && typeof opts.body !== "string") {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
-    const res = await fetch(`${base}${path}`, Object.assign({}, opts, { headers }));
+    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, opts, { headers }));
     if (res.status === 401) {
       showAuthModal();
       const err = new Error("unauthorized");
@@ -361,6 +365,21 @@
     if (!isRetry) node.retryAttempts = 0;
     if (!node.token || !state.nodes.includes(node)) return;
     try {
+      // Exchange token for an HttpOnly; SameSite=Strict cookie on same-origin Hub
+      // so WebSockets never need ?token= in URL query strings.
+      if (isSameOrigin(node) && node.token) {
+        const loginRes = await fetch("/api/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: node.token }),
+        });
+        if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+        if (loginRes.status === 401) {
+          showAuthModal();
+          return;
+        }
+      }
       const data = await nodeAPI(node, "/api/panes");
       if (!state.nodes.includes(node) || node.connectGen !== gen) return;
       clearNodeRetry(node);
@@ -416,7 +435,10 @@
   function connectNodeWS(node) {
     closeNodeWS(node);
     if (!state.nodes.includes(node) || !node.token) return;
-    const ws = new WebSocket(nodeWSURL(node, `/ws/events?token=${encodeURIComponent(node.token)}`));
+    const wsPath = isSameOrigin(node)
+      ? "/ws/events"
+      : `/ws/events?token=${encodeURIComponent(node.token)}`;
+    const ws = new WebSocket(nodeWSURL(node, wsPath));
     node.ws = ws;
 
     ws.onopen = () => {
@@ -741,10 +763,10 @@
     closeTerminalWS();
     const gen = state.termGen;
     const paneKey = pane._key;
-    const url = nodeWSURL(
-      pane._node,
-      `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`
-    );
+    const termPath = isSameOrigin(pane._node)
+      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}`
+      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`;
+    const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     state.termWS = ws;

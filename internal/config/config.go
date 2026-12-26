@@ -25,10 +25,19 @@ type Config struct {
 	NodeName     string // optional node display name (defaults to hostname)
 	Peers        string // comma-separated peer specs: name=http://host:7681?token=...
 	PeersFile    string // optional JSON file to persist remote rtd peers
-	HubURL       string // optional central Hub URL to auto-register with (e.g. http://100.74.23.234:7681)
+	HubURL       string // optional central Hub URL to auto-register with (e.g. https://100.74.23.234:7681)
 	AdvertiseURL string // optional externally reachable URL for this node
 	Discover     bool   // enable HMAC-signed LAN UDP auto-discovery
 	DiscoverPort int    // UDP port for LAN auto-discovery (default 7682)
+
+	// Transport Security (TLS / HTTPS / WSS)
+	TLSAuto    bool   // auto-generate & persist ECDSA P-256 TLS 1.3 certificate
+	TLSCert    string // path to TLS certificate PEM
+	TLSKey     string // path to TLS private key PEM
+	TLSDir     string // directory for auto-generated TLS cert/key
+	TLSCA      string // optional trusted CA PEM for Hub <-> Peer HTTPS/WSS
+	TLSPin     string // optional SHA-256 cert fingerprint pin for Hub <-> Peer HTTPS/WSS
+	CORSOrigin string // optional explicit allowed CORS origin (default: same-origin only)
 
 	// Event-driven detection timings
 	SyncInterval   time.Duration // Fallback topology reconciliation interval
@@ -60,6 +69,14 @@ func Load() *Config {
 	flag.StringVar(&cfg.AdvertiseURL, "advertise", os.Getenv("RTMUX_ADVERTISE"), "Optional advertise URL for this node when registering with a Hub")
 	flag.BoolVar(&cfg.Discover, "discover", os.Getenv("RTMUX_DISCOVER") == "1" || os.Getenv("RTMUX_DISCOVER") == "true", "Enable LAN UDP auto-discovery for nodes sharing the same --token")
 	flag.IntVar(&cfg.DiscoverPort, "discover-port", envIntOr("RTMUX_DISCOVER_PORT", 7682), "UDP port for LAN auto-discovery")
+
+	flag.BoolVar(&cfg.TLSAuto, "tls-auto", os.Getenv("RTMUX_TLS_AUTO") == "1" || os.Getenv("RTMUX_TLS_AUTO") == "true", "Enable built-in HTTPS/WSS with auto-generated TLS 1.3 certificate")
+	flag.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("RTMUX_TLS_CERT"), "Path to TLS certificate PEM file")
+	flag.StringVar(&cfg.TLSKey, "tls-key", os.Getenv("RTMUX_TLS_KEY"), "Path to TLS private key PEM file")
+	flag.StringVar(&cfg.TLSDir, "tls-dir", os.Getenv("RTMUX_TLS_DIR"), "Directory to store auto-generated TLS cert/key")
+	flag.StringVar(&cfg.TLSCA, "tls-ca", os.Getenv("RTMUX_TLS_CA"), "Trusted CA PEM file for Hub <-> Peer TLS verification")
+	flag.StringVar(&cfg.TLSPin, "tls-pin", os.Getenv("RTMUX_TLS_PIN"), "Pinned SHA-256 TLS certificate fingerprint for Hub <-> Peer verification")
+	flag.StringVar(&cfg.CORSOrigin, "cors-origin", os.Getenv("RTMUX_CORS_ORIGIN"), "Optional explicit CORS origin (default: same-origin only)")
 
 	syncSec := flag.Int("sync", envIntOr("RTMUX_SYNC_SEC", 10), "Fallback tmux session reconciliation interval in seconds")
 	settleMs := flag.Int("settle-ms", envIntOr("RTMUX_SETTLE_MS", 1200), "Milliseconds after %output stops before screening pane")
@@ -102,6 +119,10 @@ func Load() *Config {
 
 func (c *Config) LLMEnabled() bool {
 	return c.LLMEndpoint != "" && c.LLMModel != ""
+}
+
+func (c *Config) TLSEnabled() bool {
+	return c.TLSAuto || (c.TLSCert != "" && c.TLSKey != "")
 }
 
 func envOr(key, fallback string) string {

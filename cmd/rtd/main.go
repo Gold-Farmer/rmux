@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +15,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/server"
+	"github.com/Gold-Farmer/rmux/internal/tlsutil"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
 
@@ -28,6 +31,20 @@ func main() {
 	}
 	if host == "" {
 		host = "local"
+	}
+
+	var serverTLS *tlsutil.ServerTLS
+	if cfg.TLSEnabled() {
+		var err error
+		serverTLS, err = tlsutil.LoadOrGenerateServerTLS(cfg.TLSCert, cfg.TLSKey, cfg.TLSDir)
+		if err != nil {
+			log.Fatalf("[rtd] TLS setup error: %v", err)
+		}
+	}
+
+	clientTLS, err := tlsutil.NewClientTLSConfig(cfg.TLSCA, cfg.TLSPin)
+	if err != nil {
+		log.Fatalf("[rtd] client TLS setup error: %v", err)
 	}
 
 	mgr := tmux.NewServerManager(cfg.TmuxBin, cfg.SocketName, cfg.SocketPath)
@@ -61,7 +78,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[rtd] invalid --peers: %v", err)
 	}
-	agg := hub.NewAggregator(host, watcher, cfg.PeersFile)
+	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}
@@ -69,10 +86,10 @@ func main() {
 	listenPort := hub.ParseListenPort(cfg.ListenAddr)
 	if cfg.HubURL != "" {
 		log.Printf("[rtd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
-		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.Token, host, cfg.AdvertiseURL, listenPort)
+		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.Token, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
 	}
 	if cfg.Discover {
-		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.Token)
+		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.Token, cfg.TLSEnabled())
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore)
@@ -82,8 +99,19 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	scheme := "http"
+	if serverTLS != nil {
+		scheme = "https"
+	}
+
 	log.Printf("============================================================")
-	log.Printf("  rtd (RemoteTmux Daemon) listening on http://%s", cfg.ListenAddr)
+	log.Printf("  rtd (RemoteTmux Daemon) listening on %s://%s", scheme, cfg.ListenAddr)
+	if serverTLS != nil {
+		log.Printf("  TLS 1.3 enabled (cert=%s)", serverTLS.CertFile)
+		log.Printf("  TLS SHA-256 Pin: %s", serverTLS.Fingerprint)
+	} else {
+		log.Printf("  WARNING: Running plaintext HTTP (use --tls-auto or VPN/Tailscale/SSH tunnel!)")
+	}
 	if cfg.SocketName != "" {
 		log.Printf("  tmux server mode: pinned (-L %s)", cfg.SocketName)
 	} else if cfg.SocketPath != "" {
@@ -99,11 +127,17 @@ func main() {
 	} else {
 		log.Printf("  Auth Token: (configured via flag/env)")
 	}
-	log.Printf("  Quick URL: http://%s/?token=%s", cfg.ListenAddr, cfg.Token)
 	log.Printf("============================================================")
 
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		ln, err := net.Listen("tcp", cfg.ListenAddr)
+		if err != nil {
+			log.Fatalf("listen error: %v", err)
+		}
+		if serverTLS != nil {
+			ln = tls.NewListener(ln, serverTLS.Config)
+		}
+		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()

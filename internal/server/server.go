@@ -34,32 +34,54 @@ type Server struct {
 }
 
 func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore) *Server {
-	host, _ := os.Hostname()
+	host := cfg.NodeName
+	if host == "" {
+		host, _ = os.Hostname()
+	}
 	if host == "" {
 		host = "remote-host"
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		mgr:      mgr,
 		watcher:  watcher,
 		hub:      agg,
 		rules:    rules,
 		hostname: host,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 4096,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
 	}
+	s.upgrader = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.checkWSOrigin,
+	}
+	return s
 }
+
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (peer rtd, CLI, native SwiftUI app)
+		return true
+	}
+	if s.cfg.CORSOrigin != "" && origin == s.cfg.CORSOrigin {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+const sessionCookieName = "rtd_session"
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public health check
+	// Public health check & cookie login/logout
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 
 	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
@@ -91,14 +113,26 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.Handle("/", http.FileServer(http.FS(staticFS)))
 
-	return withCORS(mux)
+	return s.withSecurityHeaders(mux)
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if s.cfg.TLSEnabled() {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if s.cfg.CORSOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -113,12 +147,54 @@ func (s *Server) checkToken(r *http.Request) bool {
 		provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	}
 	if provided == "" {
+		if c, err := r.Cookie(sessionCookieName); err == nil {
+			provided = strings.TrimSpace(c.Value)
+		}
+	}
+	if provided == "" {
 		provided = r.URL.Query().Get("token")
 	}
 	if provided == "" {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.cfg.Token)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.cfg.Token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.TLSEnabled() || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   86400 * 30,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.TLSEnabled() || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -136,6 +212,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"service":     "rtd",
 		"mode":        "tmux-control-mode",
+		"tls":         s.cfg.TLSEnabled(),
 		"hostname":    s.hostname,
 		"sockets":     s.mgr.ActiveSockets(),
 		"peers":       s.hub.ListPeers(),

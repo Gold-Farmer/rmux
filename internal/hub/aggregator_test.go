@@ -40,10 +40,11 @@ func TestBeaconSignAndVerify(t *testing.T) {
 	now := time.Now()
 	b := udpBeacon{
 		Service: "rtd",
+		Scheme:  "https",
 		Name:    "gpu1",
 		Port:    7681,
 		TS:      now.Unix(),
-		Sig:     signBeacon("shared-secret", "gpu1", 7681, now.Unix()),
+		Sig:     signBeacon("shared-secret", "https", "gpu1", 7681, now.Unix()),
 	}
 	if !verifyBeacon("shared-secret", b, now) {
 		t.Fatalf("expected valid beacon")
@@ -53,7 +54,7 @@ func TestBeaconSignAndVerify(t *testing.T) {
 	}
 	bOld := b
 	bOld.TS = now.Unix() - 120
-	bOld.Sig = signBeacon("shared-secret", "gpu1", 7681, bOld.TS)
+	bOld.Sig = signBeacon("shared-secret", "https", "gpu1", 7681, bOld.TS)
 	if verifyBeacon("shared-secret", bOld, now) {
 		t.Fatalf("expected expired beacon to fail")
 	}
