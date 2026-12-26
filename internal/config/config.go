@@ -21,6 +21,10 @@ type Config struct {
 	IgnoreSessions string // optional regex to ignore noisy sessions
 	RulesFile      string // optional JSON file for filter/auto-action rules
 
+	// Multi-host Hub aggregation
+	Peers     string // comma-separated peer specs: name=http://host:7681?token=...
+	PeersFile string // optional JSON file to persist remote rtd peers
+
 	// Event-driven detection timings
 	SyncInterval   time.Duration // Fallback topology reconciliation interval
 	SettleDelay    time.Duration // Debounce after %output stops before inspecting pane
@@ -44,6 +48,8 @@ func Load() *Config {
 	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
 	flag.StringVar(&cfg.IgnoreSessions, "ignore-sessions", os.Getenv("RTMUX_IGNORE_SESSIONS"), "Regex of tmux session names to ignore")
 	flag.StringVar(&cfg.RulesFile, "rules", os.Getenv("RTMUX_RULES_FILE"), "Optional JSON file with custom filter/auto-action rules")
+	flag.StringVar(&cfg.Peers, "peers", os.Getenv("RTMUX_PEERS"), "Comma-separated remote rtd peers to aggregate (e.g. gpu1=http://100.64.0.2:7681?token=abc)")
+	flag.StringVar(&cfg.PeersFile, "peers-file", os.Getenv("RTMUX_PEERS_FILE"), "Optional JSON file to persist remote rtd peers")
 
 	syncSec := flag.Int("sync", envIntOr("RTMUX_SYNC_SEC", 10), "Fallback tmux session reconciliation interval in seconds")
 	settleMs := flag.Int("settle-ms", envIntOr("RTMUX_SETTLE_MS", 1200), "Milliseconds after %output stops before screening pane")

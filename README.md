@@ -24,13 +24,17 @@ go build -o rtd ./cmd/rtd
 # 零配置启动：自动发现并监听本机所有 tmux server
 ./rtd
 
-# 固定 Token + 忽略噪音会话 + 加载自定义过滤/自动处理规则
+# 固定 Token + 汇总多台远程机器（Hub 模式）
 ./rtd \
   --listen 0.0.0.0:7681 \
-  --token "your-secret" \
+  --token "hub-secret" \
+  --peers "gpu1=http://100.64.0.2:7681?token=tok1,dev2=http://100.64.0.3:7681?token=tok2" \
+  --peers-file ./peers.json \
   --ignore-sessions "^(logs|monitor)-" \
   --rules ./rules.json
 ```
+
+> **Hub 多机汇总说明**：每台被管机器照常运行 `./rtd`，中心节点通过 `--peers`、`--peers-file` 或网页端 ⚙️（`/api/peers`）接入所有远端 `rtd`；客户端（Web / iPad / macOS）只需连接中心节点这一台机器，即可统一查看所有机器的 tmux 状态、接收「需干预」提醒并透明转发终端交互（远程 Pane ID 自动带 `@<node>:` 前缀）。
 
 ### 自定义过滤 / 直接处理规则示例 (`rules.json`)
 
@@ -69,5 +73,6 @@ go build -o rtd ./cmd/rtd
 | `POST /api/panes/{id}/analyze` | 触发 LLM 立即精判当前 pane |
 | `GET /api/panes/{id}/capture?lines=100` | 通过 Control Mode 捕获 pane 纯文本 |
 | `GET / POST / DELETE /api/rules` | 动态查询、添加/更新、删除过滤与自动处理规则 |
+| `GET / POST / DELETE /api/peers` | Hub 模式：动态查询、添加、移除需要汇总的远端 `rtd` 机器 |
 | `GET /ws/events` | 实时推送状态快照（`snapshot`）、需干预告警（`attention`）与自动处理日志（`auto_handled`） |
 | `GET /ws/terminal?target=%<pane_id>` | 纯 Control Mode `%output` 转发与 `send-keys -H` 字节转发 |

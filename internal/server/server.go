@@ -8,29 +8,32 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/Gold-Farmer/rmux/web"
+	"github.com/gorilla/websocket"
 )
 
 type Server struct {
 	cfg      *config.Config
 	mgr      *tmux.ServerManager
 	watcher  *detector.Watcher
+	hub      *hub.Aggregator
 	rules    *detector.RuleStore
 	hostname string
 	upgrader websocket.Upgrader
 }
 
-func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, rules *detector.RuleStore) *Server {
+func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore) *Server {
 	host, _ := os.Hostname()
 	if host == "" {
 		host = "remote-host"
@@ -39,6 +42,7 @@ func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher,
 		cfg:      cfg,
 		mgr:      mgr,
 		watcher:  watcher,
+		hub:      agg,
 		rules:    rules,
 		hostname: host,
 		upgrader: websocket.Upgrader{
@@ -57,7 +61,7 @@ func (s *Server) Handler() http.Handler {
 	// Public health check
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 
-	// Authenticated REST API
+	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
 	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
@@ -70,7 +74,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rules", s.requireAuth(s.handleUpsertRule))
 	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
 
-	// Authenticated WebSockets (pure Control Mode forwarding, zero PTY)
+	// Multi-Host Hub Peer Management API
+	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
+	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
+	mux.HandleFunc("DELETE /api/peers/{name}", s.requireAuth(s.handleDeletePeer))
+
+	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
 	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
 	mux.HandleFunc("GET /ws/terminal", s.requireAuth(s.handleWSTerminal))
 
@@ -128,6 +137,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mode":        "tmux-control-mode",
 		"hostname":    s.hostname,
 		"sockets":     s.mgr.ActiveSockets(),
+		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
 	})
 }
@@ -138,20 +148,36 @@ func (s *Server) handleListPanes(w http.ResponseWriter, r *http.Request) {
 		"hostname":    s.hostname,
 		"mode":        "tmux-control-mode",
 		"sockets":     s.mgr.ActiveSockets(),
+		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
-		"panes":       s.watcher.Snapshot(),
+		"panes":       s.hub.Snapshot(),
 	})
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
+	}
 	var req struct {
+		Node    string `json:"node"`
 		Socket  string `json:"socket"`
 		Name    string `json:"name"`
 		Dir     string `json:"dir"`
 		Command string `json:"command"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if req.Node != "" && req.Node != s.hostname {
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), req.Node, http.MethodPost, "/api/sessions", rawBody)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
 		return
 	}
 	if err := s.mgr.NewSession(r.Context(), req.Socket, req.Name, req.Dir, req.Command); err != nil {
@@ -167,7 +193,21 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session name is required"})
 		return
 	}
+	nodeName := strings.TrimSpace(r.URL.Query().Get("node"))
 	socketName := strings.TrimSpace(r.URL.Query().Get("socket"))
+	if nodeName != "" && nodeName != s.hostname {
+		p := "/api/sessions/" + url.PathEscape(name)
+		if socketName != "" {
+			p += "?socket=" + url.QueryEscape(socketName)
+		}
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), nodeName, http.MethodDelete, p, nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
+	}
 	if err := s.mgr.KillSession(r.Context(), socketName, name); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -181,16 +221,30 @@ func (s *Server) handleSendToPane(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
 		return
 	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/panes/"+url.PathEscape(remoteID)+"/send", rawBody)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
+	}
+
 	var req struct {
 		Text  string `json:"text"`
 		Enter bool   `json:"enter"`
 		Key   string `json:"key"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	var err error
 	if req.Key != "" {
 		err = s.mgr.SendSpecialKey(r.Context(), paneID, req.Key)
 	} else {
@@ -207,6 +261,15 @@ func (s *Server) handleAnalyzePane(w http.ResponseWriter, r *http.Request) {
 	paneID := strings.TrimSpace(r.PathValue("id"))
 	if paneID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
+		return
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/panes/"+url.PathEscape(remoteID)+"/analyze", nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
 		return
 	}
 	state, err := s.watcher.AnalyzeNow(r.Context(), paneID)
@@ -226,6 +289,16 @@ func (s *Server) handleCapturePane(w http.ResponseWriter, r *http.Request) {
 	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
 	if lines <= 0 || lines > 2000 {
 		lines = 100
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		p := "/api/panes/" + url.PathEscape(remoteID) + "/capture?lines=" + strconv.Itoa(lines)
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodGet, p, nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
 	}
 	out, err := s.mgr.CapturePane(r.Context(), paneID, lines, false)
 	if err != nil {
@@ -274,6 +347,36 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
+	var cfg hub.PeerConfig
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.hub.UpsertPeer(cfg, true); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "peer name is required"})
+		return
+	}
+	if err := s.hub.RemovePeer(name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
 func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -281,13 +384,13 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	ch, cancel := s.watcher.Subscribe()
+	ch, cancel := s.hub.Subscribe()
 	defer cancel()
 
-	initEvent := detector.Event{
+	initEvent := hub.HubEvent{
 		Type:      "snapshot",
 		Timestamp: time.Now(),
-		Panes:     s.watcher.Snapshot(),
+		Panes:     s.hub.Snapshot(),
 	}
 	if err := conn.WriteJSON(initEvent); err != nil {
 		return
@@ -330,10 +433,6 @@ type termControlMsg struct {
 	Rows uint16 `json:"rows"`
 }
 
-// handleWSTerminal is a pure Control Mode forwarder (ZERO PTY, ZERO extra tmux attach):
-//  1. Hydrates the client's terminal with `capture-pane -e -p -t <pane> -S -150`
-//  2. Streams live `%output` bytes pushed by tmux server directly to WebSocket
-//  3. Forwards client keystrokes back to tmux server via `send-keys -H`
 func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	paneID := strings.TrimSpace(r.URL.Query().Get("target"))
 	if paneID == "" {
@@ -341,6 +440,12 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	if paneID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target pane id query param required"})
+		return
+	}
+
+	// Transparently proxy WebSocket terminal to remote peer rtd if target is @<peer>:<pane>
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		s.hub.ProxyTerminalWS(w, r, s.upgrader, peerName, remoteID)
 		return
 	}
 
@@ -374,7 +479,6 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 	done := make(chan struct{})
 
-	// 2. WebSocket -> tmux Control Mode (`send-keys -H`)
 	go func() {
 		defer close(done)
 		for {
@@ -397,7 +501,6 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer pingTicker.Stop()
 
-	// 3. tmux Control Mode `%output` -> WebSocket
 	for {
 		select {
 		case <-done:
@@ -492,4 +595,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
 }

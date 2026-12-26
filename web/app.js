@@ -56,6 +56,11 @@
     quickReplyForm: document.getElementById("quick-reply-form"),
     quickReplyInput: document.getElementById("quick-reply-input"),
     authModal: document.getElementById("auth-modal"),
+    hubPeersList: document.getElementById("hub-peers-list"),
+    hubPeerForm: document.getElementById("hub-peer-form"),
+    peerNameInput: document.getElementById("peer-name-input"),
+    peerUrlInput: document.getElementById("peer-url-input"),
+    peerTokenInput: document.getElementById("peer-token-input"),
     nodesList: document.getElementById("nodes-list"),
     authForm: document.getElementById("auth-form"),
     nodeUrlInput: document.getElementById("node-url-input"),
@@ -229,7 +234,7 @@
         list.push(Object.assign({}, p, {
           _node: n,
           _key: `${n.id}::${p.pane_id}`,
-          _host: n.hostname || n.baseURL,
+          _host: p.node || n.hostname || n.baseURL,
         }));
       }
     }
@@ -504,7 +509,8 @@
   }
 
   function paneTitleHTML(p, multiHost) {
-    const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const hasRemoteNode = p.node && p._node && p.node !== p._node.hostname;
+    const hostPrefix = (multiHost || hasRemoteNode) ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
     const sockPrefix = p.socket_name && p.socket_name !== "default"
       ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
       : "";
@@ -914,8 +920,41 @@
     }
   }
 
+  async function refreshHubPeersList() {
+    const node = activeNode();
+    if (!node || !node.token) {
+      els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">连接 Hub 后可管理远端汇总机器</div>`;
+      return;
+    }
+    try {
+      const data = await nodeAPI(node, "/api/peers");
+      const peers = data.peers || [];
+      if (peers.length === 0) {
+        els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">当前仅监控本机，可在下方添加远端 rtd 机器汇总。</div>`;
+        return;
+      }
+      els.hubPeersList.innerHTML = "";
+      for (const p of peers) {
+        const row = document.createElement("div");
+        row.className = "node-row";
+        row.innerHTML = `<span>${p.connected ? "🟢" : "🔴"} <b>${escapeHTML(p.name)}</b> (${escapeHTML(p.base_url)}) · ${p.pane_count} panes</span>`;
+        const del = document.createElement("button");
+        del.textContent = "移除";
+        del.onclick = async () => {
+          await nodeAPI(node, `/api/peers/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+          await refreshHubPeersList();
+        };
+        row.appendChild(del);
+        els.hubPeersList.appendChild(row);
+      }
+    } catch (err) {
+      els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">加载失败: ${escapeHTML(err.message)}</div>`;
+    }
+  }
+
   function showAuthModal() {
     renderNodesList();
+    refreshHubPeersList();
     els.nodeUrlInput.value = "";
     els.tokenInput.value = "";
     els.authModal.classList.remove("hidden");
@@ -1035,6 +1074,29 @@
     }
   });
 
+  els.hubPeerForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const node = activeNode();
+    if (!node) return;
+    try {
+      await nodeAPI(node, "/api/peers", {
+        method: "POST",
+        body: {
+          name: els.peerNameInput.value.trim(),
+          base_url: els.peerUrlInput.value.trim(),
+          token: els.peerTokenInput.value.trim(),
+        },
+      });
+      els.peerNameInput.value = "";
+      els.peerUrlInput.value = "";
+      els.peerTokenInput.value = "";
+      await refreshHubPeersList();
+      showToast("已添加远程节点", "Hub 正在连接并汇总其 tmux 会话", "auto");
+    } catch (err) {
+      alert("添加远端节点失败: " + err.message);
+    }
+  };
+
   els.authForm.onsubmit = (e) => {
     e.preventDefault();
     const baseURL = normalizeBaseURL(els.nodeUrlInput.value);
@@ -1100,7 +1162,10 @@
     if (!p) return;
     if (!confirm(`确定要结束 [${p._host}] 的 tmux 会话 "${p.session_name}" 吗？`)) return;
     try {
-      const q = p.socket_name ? `?socket=${encodeURIComponent(p.socket_name)}` : "";
+      const params = new URLSearchParams();
+      if (p.node) params.set("node", p.node);
+      if (p.socket_name) params.set("socket", p.socket_name);
+      const q = params.toString() ? `?${params.toString()}` : "";
       await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}${q}`, { method: "DELETE" });
       state.selectedKey = null;
       closeTerminalWS();

@@ -4,12 +4,14 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/server"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
@@ -19,6 +21,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "local"
+	}
 
 	mgr := tmux.NewServerManager(cfg.TmuxBin, cfg.SocketName, cfg.SocketPath)
 
@@ -47,7 +54,16 @@ func main() {
 	)
 	go watcher.Start(ctx)
 
-	srv := server.New(cfg, mgr, watcher, ruleStore)
+	initialPeers, err := hub.ParsePeersFlag(cfg.Peers)
+	if err != nil {
+		log.Fatalf("[rtd] invalid --peers: %v", err)
+	}
+	agg := hub.NewAggregator(host, watcher, cfg.PeersFile)
+	if err := agg.Start(ctx, initialPeers); err != nil {
+		log.Fatalf("[rtd] start hub aggregator error: %v", err)
+	}
+
+	srv := server.New(cfg, mgr, watcher, agg, ruleStore)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -62,6 +78,9 @@ func main() {
 		log.Printf("  tmux server mode: pinned (-S %s)", cfg.SocketPath)
 	} else {
 		log.Printf("  tmux server mode: auto-discover (%s)", tmux.DefaultSocketDir())
+	}
+	if len(initialPeers) > 0 || cfg.PeersFile != "" {
+		log.Printf("  Hub aggregation: enabled (%d initial peers)", len(initialPeers))
 	}
 	if cfg.TokenAutoGen {
 		log.Printf("  Auth Token (auto-generated): %s", cfg.Token)
