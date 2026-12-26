@@ -1,0 +1,149 @@
+import Foundation
+import UserNotifications
+
+@MainActor
+public final class RemoteTmuxStore: ObservableObject {
+    @Published public var baseURL: String {
+        didSet { UserDefaults.standard.set(baseURL, forKey: "rtmux_base_url") }
+    }
+    @Published public var token: String {
+        didSet { UserDefaults.standard.set(token, forKey: "rtmux_token") }
+    }
+    @Published public var hostname: String = ""
+    @Published public var panes: [PaneState] = []
+    @Published public var isConnected: Bool = false
+    @Published public var errorMessage: String?
+
+    private var wsTask: URLSessionWebSocketTask?
+    private let session = URLSession(configuration: .default)
+
+    public init() {
+        self.baseURL = UserDefaults.standard.string(forKey: "rtmux_base_url") ?? "http://127.0.0.1:7681"
+        self.token = UserDefaults.standard.string(forKey: "rtmux_token") ?? ""
+    }
+
+    public var attentionCount: Int {
+        panes.filter(\.needsAttention).count
+    }
+
+    public func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    public func connect() {
+        disconnect()
+        errorMessage = nil
+
+        Task {
+            await fetchPanes()
+            openEventsSocket()
+        }
+    }
+
+    public func disconnect() {
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        isConnected = false
+    }
+
+    public func fetchPanes() async {
+        guard let url = URL(string: "\(normalizedBaseURL)/api/panes") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+                errorMessage = "Token 无效，请检查认证配置"
+                return
+            }
+            let decoded = try JSONDecoder().decode(PanesResponse.self, from: data)
+            self.hostname = decoded.hostname
+            self.panes = decoded.panes
+            self.isConnected = true
+        } catch {
+            self.errorMessage = error.localizedDescription
+            self.isConnected = false
+        }
+    }
+
+    public func sendAction(paneID: String, action: QuickAction) async {
+        guard let encodedID = paneID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(normalizedBaseURL)/api/panes/\(encodedID)/send") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let payload: [String: Any] = [
+            "text": action.text ?? "",
+            "key": action.key ?? "",
+            "enter": action.enter ?? false
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await session.data(for: req)
+    }
+
+    public func sendText(paneID: String, text: String) async {
+        await sendAction(paneID: paneID, action: QuickAction(label: "Send", text: text, key: nil, enter: true))
+    }
+
+    public func terminalWebURL() -> URL? {
+        var comps = URLComponents(string: normalizedBaseURL)
+        comps?.queryItems = [URLQueryItem(name: "token", value: token)]
+        return comps?.url
+    }
+
+    private var normalizedBaseURL: String {
+        baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    private func openEventsSocket() {
+        let wsBase = normalizedBaseURL
+            .replacingOccurrences(of: "https://", with: "wss://")
+            .replacingOccurrences(of: "http://", with: "ws://")
+        guard let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "\(wsBase)/ws/events?token=\(encodedToken)") else { return }
+
+        let task = session.webSocketTask(with: url)
+        self.wsTask = task
+        task.resume()
+        self.isConnected = true
+        listenNext(task: task)
+    }
+
+    private func listenNext(task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                switch result {
+                case .success(let msg):
+                    if case .string(let text) = msg,
+                       let data = text.data(using: .utf8),
+                       let event = try? JSONDecoder().decode(WatcherEvent.self, from: data) {
+                        self.handleEvent(event)
+                    }
+                    self.listenNext(task: task)
+                case .failure:
+                    self.isConnected = false
+                }
+            }
+        }
+    }
+
+    private func handleEvent(_ event: WatcherEvent) {
+        if event.type == "snapshot", let list = event.panes {
+            self.panes = list
+        } else if event.type == "attention", let pane = event.pane {
+            scheduleLocalNotification(for: pane)
+        }
+    }
+
+    private func scheduleLocalNotification(for pane: PaneState) {
+        let content = UNMutableNotificationContent()
+        content.title = "RemoteTmux 需干预: \(pane.target)"
+        content.body = "\(pane.reason)\n\(pane.preview)"
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: pane.paneID, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+}

@@ -1,0 +1,153 @@
+package detector
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestEvaluateRules(t *testing.T) {
+	tests := []struct {
+		name            string
+		cmd             string
+		output          string
+		recentlyChanged bool
+		isQuiet         bool
+		wantStatus      Status
+	}{
+		{
+			name:            "Claude Code permission prompt",
+			cmd:             "claude",
+			output:          "Bash(rm -rf build/)\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusNeedsAttention,
+		},
+		{
+			name:            "Yes/No confirmation",
+			cmd:             "aider",
+			output:          "Apply changes to main.go? [Y/n]",
+			recentlyChanged: false,
+			isQuiet:         false,
+			wantStatus:      StatusNeedsAttention,
+		},
+		{
+			name:            "Active spinner",
+			cmd:             "node",
+			output:          "⠋ Thinking... (esc to interrupt)",
+			recentlyChanged: false,
+			isQuiet:         false,
+			wantStatus:      StatusRunning,
+		},
+		{
+			name:            "Recently changed output",
+			cmd:             "go",
+			output:          "Compiling package internal/server...",
+			recentlyChanged: true,
+			isQuiet:         false,
+			wantStatus:      StatusRunning,
+		},
+		{
+			name:            "API rate limit error",
+			cmd:             "python",
+			output:          "Error: 429 Too Many Requests - rate limit exceeded",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusError,
+		},
+		{
+			name:            "Agent waiting with question mark",
+			cmd:             "codex",
+			output:          "I found two database configs. Which one should I migrate?",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusNeedsAttention,
+		},
+		{
+			name:            "Active spinner with esc to cancel status bar",
+			cmd:             "agy",
+			output:          "⡿ 5/6 steps · Running command... 4s\n────────────────\n>\nesc to cancel   auto · Gemini Neon",
+			recentlyChanged: true,
+			isQuiet:         false,
+			wantStatus:      StatusRunning,
+		},
+		{
+			name:            "Plain idle shell",
+			cmd:             "zsh",
+			output:          "Build succeeded.\nhurricane@dev ~/code $ ",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusIdle,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateRules(tc.cmd, tc.output, tc.recentlyChanged, tc.isQuiet)
+			if got.Status != tc.wantStatus {
+				t.Fatalf("got status %q (reason: %s), want %q", got.Status, got.Reason, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestLLMClassifier(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("unexpected auth header: %q", r.Header.Get("Authorization"))
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]string{
+						"content": `{"status":"needs_attention","reason":"等待确认数据库迁移","suggested_actions":["y","n"]}`,
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	clf := NewLLMClassifier(srv.URL, "test-key", "test-model", 5*time.Second)
+	res, err := clf.Classify(context.Background(), "work", "agent", "claude", "Ready to run migration?")
+	if err != nil {
+		t.Fatalf("Classify returned error: %v", err)
+	}
+	if res.Status != StatusNeedsAttention {
+		t.Fatalf("got status %q, want %q", res.Status, StatusNeedsAttention)
+	}
+	if res.Reason != "等待确认数据库迁移" {
+		t.Fatalf("got reason %q", res.Reason)
+	}
+	if len(res.SuggestedActions) != 2 {
+		t.Fatalf("got %d actions, want 2", len(res.SuggestedActions))
+	}
+}
+
+func TestRuleStore(t *testing.T) {
+	rs, err := NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	if err := rs.Upsert(ActionRule{
+		ID:           "r1",
+		Name:         "Ignore logs",
+		Enabled:      true,
+		SessionRegex: "^logs-",
+		Pattern:      "watching",
+		Action:       "ignore",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if m := rs.Match("logs-api", "tail", "watching files..."); m == nil || m.Action != "ignore" {
+		t.Fatalf("expected ignore match, got %+v", m)
+	}
+	if m := rs.Match("agent-1", "claude", "watching files..."); m != nil {
+		t.Fatalf("expected no match for other session, got %+v", m)
+	}
+}
+

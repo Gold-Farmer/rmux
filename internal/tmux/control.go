@@ -1,0 +1,522 @@
+package tmux
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ControlOutputEvent carries live decoded bytes pushed by tmux server's %output notification.
+type ControlOutputEvent struct {
+	SessionName string
+	PaneID      string
+	Data        []byte
+	ReceivedAt  time.Time
+}
+
+// ControlTopologyEvent is emitted when tmux server reports session/window/layout changes.
+type ControlTopologyEvent struct {
+	Kind        string // e.g. "%sessions-changed", "%window-add", "%window-close", "%exit"
+	SessionName string
+	Raw         string
+}
+
+type cmdResult struct {
+	output string
+	err    error
+}
+
+type pendingCmd struct {
+	ch chan cmdResult
+}
+
+// ControlConn represents one persistent `tmux -C attach-session -f ignore-size -t <session>` pipe.
+type ControlConn struct {
+	sessionName string
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   []pendingCmd
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func dialControlConn(
+	ctx context.Context,
+	client *Client,
+	sessionName string,
+	onOutput func(ControlOutputEvent),
+	onTopology func(ControlTopologyEvent),
+) (*ControlConn, error) {
+	args := append(client.BaseArgs(), "-C", "attach-session", "-f", "ignore-size", "-t", sessionName)
+	cmd := exec.CommandContext(ctx, client.Bin, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start tmux -C for %s: %w", sessionName, err)
+	}
+
+	cc := &ControlConn{
+		sessionName: sessionName,
+		cmd:         cmd,
+		stdin:       stdin,
+		closed:      make(chan struct{}),
+	}
+
+	go cc.readLoop(stdout, onOutput, onTopology)
+	return cc, nil
+}
+
+func (c *ControlConn) readLoop(
+	r io.Reader,
+	onOutput func(ControlOutputEvent),
+	onTopology func(ControlTopologyEvent),
+) {
+	defer func() {
+		c.closeOnce.Do(func() { close(c.closed) })
+		c.failAllPending(errors.New("control connection closed"))
+		_ = c.cmd.Wait()
+		if onTopology != nil {
+			onTopology(ControlTopologyEvent{
+				Kind:        "%exit",
+				SessionName: c.sessionName,
+			})
+		}
+	}()
+
+	scanner := bufio.NewScanner(r)
+	// Allow large %output or capture-pane lines (up to 4MB).
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	inBlock := false
+	isInitialHandshake := false
+	var blockBuf strings.Builder
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		// Strip trailing \r if tmux emits CRLF
+		line = strings.TrimSuffix(line, "\r")
+
+		if strings.HasPrefix(line, "%begin ") {
+			inBlock = true
+			blockBuf.Reset()
+			// Format: %begin <time> <cmd_num> <flags>
+			// flags == "0" is tmux's initial attach handshake, not a command we queued.
+			fields := strings.Fields(line)
+			isInitialHandshake = len(fields) >= 4 && fields[3] == "0"
+			continue
+		}
+
+		if inBlock && (strings.HasPrefix(line, "%end ") || strings.HasPrefix(line, "%error ")) {
+			isErr := strings.HasPrefix(line, "%error ")
+			inBlock = false
+			if !isInitialHandshake {
+				c.resolveNextPending(blockBuf.String(), isErr)
+			}
+			blockBuf.Reset()
+			continue
+		}
+
+		if inBlock {
+			if blockBuf.Len() > 0 {
+				blockBuf.WriteByte('\n')
+			}
+			blockBuf.WriteString(line)
+			continue
+		}
+
+		// Asynchronous notifications pushed by tmux server
+		if strings.HasPrefix(line, "%output ") {
+			// Format: %output %<pane_id> <octal-escaped-bytes>
+			rest := line[len("%output "):]
+			sp := strings.IndexByte(rest, ' ')
+			if sp > 0 && onOutput != nil {
+				paneID := rest[:sp]
+				rawPayload := rest[sp+1:]
+				decoded := UnescapeOctal(rawPayload)
+				onOutput(ControlOutputEvent{
+					SessionName: c.sessionName,
+					PaneID:      paneID,
+					Data:        decoded,
+					ReceivedAt:  time.Now(),
+				})
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "%") && onTopology != nil {
+			kind := line
+			if sp := strings.IndexByte(line, ' '); sp > 0 {
+				kind = line[:sp]
+			}
+			switch kind {
+			case "%sessions-changed", "%session-changed", "%session-renamed",
+				"%window-add", "%window-close", "%window-renamed",
+				"%unlinked-window-add", "%unlinked-window-close",
+				"%layout-change", "%exit":
+				onTopology(ControlTopologyEvent{
+					Kind:        kind,
+					SessionName: c.sessionName,
+					Raw:         line,
+				})
+			}
+		}
+	}
+}
+
+func (c *ControlConn) resolveNextPending(out string, isErr bool) {
+	c.pendingMu.Lock()
+	if len(c.pending) == 0 {
+		c.pendingMu.Unlock()
+		return
+	}
+	p := c.pending[0]
+	c.pending = c.pending[1:]
+	c.pendingMu.Unlock()
+
+	if isErr {
+		p.ch <- cmdResult{err: errors.New(strings.TrimSpace(out))}
+	} else {
+		p.ch <- cmdResult{output: out}
+	}
+}
+
+func (c *ControlConn) failAllPending(err error) {
+	c.pendingMu.Lock()
+	list := c.pending
+	c.pending = nil
+	c.pendingMu.Unlock()
+	for _, p := range list {
+		p.ch <- cmdResult{err: err}
+	}
+}
+
+// Exec sends a tmux command over the Control Mode pipe and waits for its %begin/%end block.
+func (c *ControlConn) Exec(ctx context.Context, cmdLine string) (string, error) {
+	ch := make(chan cmdResult, 1)
+
+	c.writeMu.Lock()
+	select {
+	case <-c.closed:
+		c.writeMu.Unlock()
+		return "", errors.New("control connection closed")
+	default:
+	}
+
+	c.pendingMu.Lock()
+	c.pending = append(c.pending, pendingCmd{ch: ch})
+	c.pendingMu.Unlock()
+
+	_, err := io.WriteString(c.stdin, cmdLine+"\n")
+	c.writeMu.Unlock()
+	if err != nil {
+		return "", err
+	}
+
+	select {
+	case res := <-ch:
+		return res.output, res.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.closed:
+		return "", errors.New("control connection closed")
+	}
+}
+
+func (c *ControlConn) Close() {
+	c.writeMu.Lock()
+	_, _ = io.WriteString(c.stdin, "detach-client\n")
+	_ = c.stdin.Close()
+	c.writeMu.Unlock()
+	if c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+}
+
+// UnescapeOctal decodes tmux's Control Mode %output octal escapes (\NNN).
+func UnescapeOctal(s string) []byte {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) &&
+			isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			v := (s[i+1]-'0')*64 + (s[i+2]-'0')*8 + (s[i+3] - '0')
+			out = append(out, v)
+			i += 3
+			continue
+		}
+		out = append(out, s[i])
+	}
+	return out
+}
+
+func isOctal(b byte) bool {
+	return b >= '0' && b <= '7'
+}
+
+// ControlHub manages persistent `tmux -C` connections to all active sessions on a tmux server.
+// It provides zero-polling %output streaming and zero-fork command execution.
+type ControlHub struct {
+	client *Client
+
+	mu       sync.RWMutex
+	conns    map[string]*ControlConn // sessionName -> ControlConn
+	paneSubs map[string]map[chan []byte]struct{}
+
+	onOutput   func(ControlOutputEvent)
+	onTopology func(ControlTopologyEvent)
+}
+
+func NewControlHub(client *Client) *ControlHub {
+	return &ControlHub{
+		client:   client,
+		conns:    make(map[string]*ControlConn),
+		paneSubs: make(map[string]map[chan []byte]struct{}),
+	}
+}
+
+func (h *ControlHub) SetHandlers(onOutput func(ControlOutputEvent), onTopology func(ControlTopologyEvent)) {
+	h.mu.Lock()
+	h.onOutput = onOutput
+	h.onTopology = onTopology
+	h.mu.Unlock()
+}
+
+// SyncSessions ensures every active tmux session has a live Control Mode connection
+// and tears down connections for sessions that no longer exist.
+func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
+	wanted := make(map[string]bool, len(sessionNames))
+	for _, s := range sessionNames {
+		if s != "" {
+			wanted[s] = true
+		}
+	}
+
+	h.mu.Lock()
+	var toClose []*ControlConn
+	for name, conn := range h.conns {
+		if !wanted[name] {
+			delete(h.conns, name)
+			toClose = append(toClose, conn)
+		}
+	}
+	var toDial []string
+	for name := range wanted {
+		if _, exists := h.conns[name]; !exists {
+			toDial = append(toDial, name)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, c := range toClose {
+		c.Close()
+	}
+
+	for _, name := range toDial {
+		sessName := name
+		var conn *ControlConn
+		var err error
+		conn, err = dialControlConn(ctx, h.client, sessName, h.handleOutput, func(ev ControlTopologyEvent) {
+			if ev.Kind == "%exit" {
+				h.mu.Lock()
+				if cur, ok := h.conns[sessName]; ok && cur == conn {
+					delete(h.conns, sessName)
+				}
+				h.mu.Unlock()
+			}
+			h.handleTopology(ev)
+		})
+		if err != nil {
+			log.Printf("[control-hub] dial %s failed: %v", sessName, err)
+			continue
+		}
+		h.mu.Lock()
+		if _, exists := h.conns[sessName]; !exists {
+			h.conns[sessName] = conn
+		} else {
+			conn.Close()
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *ControlHub) handleOutput(ev ControlOutputEvent) {
+	// 1. Forward raw terminal bytes to any WebSocket viewers subscribed to this pane
+	h.mu.RLock()
+	subs := h.paneSubs[ev.PaneID]
+	for ch := range subs {
+		cp := make([]byte, len(ev.Data))
+		copy(cp, ev.Data)
+		select {
+		case ch <- cp:
+		default:
+		}
+	}
+	cb := h.onOutput
+	h.mu.RUnlock()
+
+	// 2. Pass to intervention filter/pipeline
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+func (h *ControlHub) handleTopology(ev ControlTopologyEvent) {
+	h.mu.RLock()
+	cb := h.onTopology
+	h.mu.RUnlock()
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+// SubscribePaneOutput subscribes to real-time raw terminal bytes for a single paneID.
+func (h *ControlHub) SubscribePaneOutput(paneID string) (chan []byte, func()) {
+	ch := make(chan []byte, 128)
+	h.mu.Lock()
+	if h.paneSubs[paneID] == nil {
+		h.paneSubs[paneID] = make(map[chan []byte]struct{})
+	}
+	h.paneSubs[paneID][ch] = struct{}{}
+	h.mu.Unlock()
+
+	cancel := func() {
+		h.mu.Lock()
+		if m := h.paneSubs[paneID]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(h.paneSubs, paneID)
+			}
+		}
+		h.mu.Unlock()
+	}
+	return ch, cancel
+}
+
+func (h *ControlHub) anyConn() *ControlConn {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, c := range h.conns {
+		return c
+	}
+	return nil
+}
+
+// Exec runs a command via an existing Control Mode pipe (zero fork/exec), or returns err if no conn exists.
+func (h *ControlHub) Exec(ctx context.Context, cmdLine string) (string, error) {
+	conn := h.anyConn()
+	if conn == nil {
+		return "", errors.New("no active control connection")
+	}
+	return conn.Exec(ctx, cmdLine)
+}
+
+// ListPanes uses an active Control Mode pipe when available (zero fork), falling back to CLI.
+func (h *ControlHub) ListPanes(ctx context.Context) ([]Pane, error) {
+	if out, err := h.Exec(ctx, "list-panes -a -F "+QuoteTmux(ListPanesFormat)); err == nil {
+		return ParsePanes(out), nil
+	}
+	return h.client.ListPanes(ctx)
+}
+
+// CapturePane captures a pane via Control Mode pipe (zero fork), falling back to CLI.
+func (h *ControlHub) CapturePane(ctx context.Context, target string, lines int, withANSI bool) (string, error) {
+	if lines <= 0 {
+		lines = 60
+	}
+	ansiFlag := ""
+	if withANSI {
+		ansiFlag = " -e"
+	}
+	cmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(target), lines)
+	if out, err := h.Exec(ctx, cmd); err == nil {
+		return out, nil
+	}
+	return h.client.CapturePane(ctx, target, lines, withANSI)
+}
+
+// SendRawBytes forwards raw client keystrokes directly to a pane using `send-keys -H` over Control Mode!
+func (h *ControlHub) SendRawBytes(ctx context.Context, target string, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	// Chunk to avoid overly long command lines on paste
+	const chunkSize = 128
+	for start := 0; start < len(data); start += chunkSize {
+		end := start + chunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		chunk := data[start:end]
+		var b strings.Builder
+		b.WriteString("send-keys -H -t ")
+		b.WriteString(QuoteTmux(target))
+		for _, ch := range chunk {
+			b.WriteByte(' ')
+			b.WriteString(hex.EncodeToString([]byte{ch}))
+		}
+		if _, err := h.Exec(ctx, b.String()); err != nil {
+			// Fallback to CLI
+			args := []string{"send-keys", "-H", "-t", target}
+			for _, ch := range chunk {
+				args = append(args, hex.EncodeToString([]byte{ch}))
+			}
+			if _, stderr, cerr := h.client.run(ctx, args...); cerr != nil {
+				return fmt.Errorf("tmux send-keys -H: %w (%s)", cerr, strings.TrimSpace(stderr))
+			}
+		}
+	}
+	return nil
+}
+
+// SendText sends literal text (+ optional Enter) over Control Mode pipe.
+func (h *ControlHub) SendText(ctx context.Context, target, text string, enter bool) error {
+	if text != "" {
+		if err := h.SendRawBytes(ctx, target, []byte(text)); err != nil {
+			return err
+		}
+	}
+	if enter {
+		return h.SendSpecialKey(ctx, target, "Enter")
+	}
+	return nil
+}
+
+// SendSpecialKey sends a validated special key over Control Mode pipe.
+func (h *ControlHub) SendSpecialKey(ctx context.Context, target, key string) error {
+	if !allowedSpecialKeys[key] {
+		return fmt.Errorf("unsupported special key: %q", key)
+	}
+	cmd := fmt.Sprintf("send-keys -t %s %s", QuoteTmux(target), key)
+	if _, err := h.Exec(ctx, cmd); err == nil {
+		return nil
+	}
+	return h.client.SendSpecialKey(ctx, target, key)
+}
+
+func (h *ControlHub) CloseAll() {
+	h.mu.Lock()
+	conns := h.conns
+	h.conns = make(map[string]*ControlConn)
+	h.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}

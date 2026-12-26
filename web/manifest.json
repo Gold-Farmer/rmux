@@ -1,0 +1,10 @@
+{
+  "name": "RemoteTmux",
+  "short_name": "RemoteTmux",
+  "description": "Cross-network remote tmux & AI coding agent monitor",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "orientation": "any"
+}

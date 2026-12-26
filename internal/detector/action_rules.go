@@ -1,0 +1,172 @@
+package detector
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"sync"
+)
+
+// ActionRule defines a user-configurable filter or direct-handling rule.
+// Action values:
+//   - "ignore": suppress intervention alerts for matching output
+//   - "notify": force needs_attention with custom reason
+//   - "reply":  automatically send ReplyText/ReplyKey to the pane (direct handling)
+type ActionRule struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Enabled      bool   `json:"enabled"`
+	SessionRegex string `json:"session_regex,omitempty"`
+	CommandRegex string `json:"command_regex,omitempty"`
+	Pattern      string `json:"pattern"`
+	Action       string `json:"action"` // "ignore", "notify", "reply"
+	Reason       string `json:"reason,omitempty"`
+	ReplyText    string `json:"reply_text,omitempty"`
+	ReplyKey     string `json:"reply_key,omitempty"`
+	ReplyEnter   bool   `json:"reply_enter,omitempty"`
+
+	reSession *regexp.Regexp
+	reCommand *regexp.Regexp
+	rePattern *regexp.Regexp
+}
+
+func (r *ActionRule) compile() error {
+	if r.Pattern == "" {
+		return fmt.Errorf("rule %q: pattern is required", r.Name)
+	}
+	var err error
+	if r.rePattern, err = regexp.Compile(r.Pattern); err != nil {
+		return fmt.Errorf("rule %q pattern: %w", r.Name, err)
+	}
+	if r.SessionRegex != "" {
+		if r.reSession, err = regexp.Compile(r.SessionRegex); err != nil {
+			return fmt.Errorf("rule %q session_regex: %w", r.Name, err)
+		}
+	}
+	if r.CommandRegex != "" {
+		if r.reCommand, err = regexp.Compile(r.CommandRegex); err != nil {
+			return fmt.Errorf("rule %q command_regex: %w", r.Name, err)
+		}
+	}
+	switch r.Action {
+	case "ignore", "notify", "reply":
+	default:
+		return fmt.Errorf("rule %q: unsupported action %q", r.Name, r.Action)
+	}
+	return nil
+}
+
+func (r *ActionRule) Matches(sessionName, currentCmd, text string) bool {
+	if !r.Enabled || r.rePattern == nil {
+		return false
+	}
+	if r.reSession != nil && !r.reSession.MatchString(sessionName) {
+		return false
+	}
+	if r.reCommand != nil && !r.reCommand.MatchString(currentCmd) {
+		return false
+	}
+	return r.rePattern.MatchString(text)
+}
+
+// RuleStore manages dynamic filter & direct-action rules in memory (optionally backed by a JSON file).
+type RuleStore struct {
+	mu       sync.RWMutex
+	filePath string
+	rules    []*ActionRule
+}
+
+func NewRuleStore(filePath string) (*RuleStore, error) {
+	rs := &RuleStore{filePath: filePath}
+	if filePath != "" {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+		} else if len(data) > 0 {
+			var list []*ActionRule
+			if err := json.Unmarshal(data, &list); err != nil {
+				return nil, fmt.Errorf("parse rules file %s: %w", filePath, err)
+			}
+			for _, r := range list {
+				if err := r.compile(); err != nil {
+					return nil, err
+				}
+			}
+			rs.rules = list
+		}
+	}
+	return rs, nil
+}
+
+func (s *RuleStore) List() []ActionRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ActionRule, 0, len(s.rules))
+	for _, r := range s.rules {
+		out = append(out, *r)
+	}
+	return out
+}
+
+func (s *RuleStore) Upsert(rule ActionRule) error {
+	if rule.ID == "" {
+		return fmt.Errorf("rule id is required")
+	}
+	rCopy := rule
+	if err := rCopy.compile(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	replaced := false
+	for i, existing := range s.rules {
+		if existing.ID == rCopy.ID {
+			s.rules[i] = &rCopy
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.rules = append(s.rules, &rCopy)
+	}
+	return s.persistLocked()
+}
+
+func (s *RuleStore) Delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.rules[:0]
+	for _, r := range s.rules {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	s.rules = next
+	return s.persistLocked()
+}
+
+func (s *RuleStore) Match(sessionName, currentCmd, text string) *ActionRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.rules {
+		if r.Matches(sessionName, currentCmd, text) {
+			cp := *r
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (s *RuleStore) persistLocked() error {
+	if s.filePath == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(s.rules, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.filePath, data, 0644)
+}

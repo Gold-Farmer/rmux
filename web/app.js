@@ -1,0 +1,690 @@
+(() => {
+  // Multi-host state: each node has { id, baseURL, token, hostname, llmEnabled, connected, panes, ws }
+  const state = {
+    nodes: [],
+    filter: "all",
+    search: "",
+    selectedKey: null, // `${nodeId}::${pane_id}`
+    fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
+    notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
+    termWS: null,
+    term: null,
+    fitAddon: null,
+    resizeObserver: null,
+  };
+
+  const els = {
+    sidebar: document.getElementById("sidebar"),
+    connDot: document.getElementById("conn-dot"),
+    hostLabel: document.getElementById("host-label"),
+    paneList: document.getElementById("pane-list"),
+    searchInput: document.getElementById("search-input"),
+    attentionSummary: document.getElementById("attention-summary"),
+    attentionCountText: document.getElementById("attention-count-text"),
+    cntAll: document.getElementById("cnt-all"),
+    cntAtt: document.getElementById("cnt-att"),
+    cntRun: document.getElementById("cnt-run"),
+    cntIdle: document.getElementById("cnt-idle"),
+    activeTarget: document.getElementById("active-target"),
+    activeStatusBadge: document.getElementById("active-status-badge"),
+    activeReason: document.getElementById("active-reason"),
+    termEmpty: document.getElementById("terminal-empty"),
+    termContainer: document.getElementById("terminal-container"),
+    touchKeybar: document.getElementById("touch-keybar"),
+    btnNotify: document.getElementById("btn-notify"),
+    btnNewSession: document.getElementById("btn-new-session"),
+    btnSettings: document.getElementById("btn-settings"),
+    btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+    btnAnalyze: document.getElementById("btn-analyze"),
+    btnFontDec: document.getElementById("btn-font-dec"),
+    btnFontInc: document.getElementById("btn-font-inc"),
+    btnToggleTouchbar: document.getElementById("btn-toggle-touchbar"),
+    btnKillSession: document.getElementById("btn-kill-session"),
+    quickReplyForm: document.getElementById("quick-reply-form"),
+    quickReplyInput: document.getElementById("quick-reply-input"),
+    authModal: document.getElementById("auth-modal"),
+    nodesList: document.getElementById("nodes-list"),
+    authForm: document.getElementById("auth-form"),
+    nodeUrlInput: document.getElementById("node-url-input"),
+    tokenInput: document.getElementById("token-input"),
+    btnCloseAuth: document.getElementById("btn-close-auth"),
+    newSessionModal: document.getElementById("new-session-modal"),
+    newSessionForm: document.getElementById("new-session-form"),
+    newSessName: document.getElementById("new-sess-name"),
+    newSessDir: document.getElementById("new-sess-dir"),
+    newSessCmd: document.getElementById("new-sess-cmd"),
+    btnCancelNew: document.getElementById("btn-cancel-new"),
+  };
+
+  function statusPriority(s) {
+    if (s === "needs_attention") return 0;
+    if (s === "error") return 1;
+    if (s === "running") return 2;
+    return 3;
+  }
+
+  function statusLabel(s) {
+    switch (s) {
+      case "needs_attention": return "需干预";
+      case "error": return "异常";
+      case "running": return "运行中";
+      default: return "空闲";
+    }
+  }
+
+  function formatIdle(sec) {
+    if (sec < 5) return "刚刚";
+    if (sec < 60) return `${sec}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+    return `${Math.floor(sec / 3600)}h`;
+  }
+
+  function normalizeBaseURL(url) {
+    const u = (url || "").trim().replace(/\/+$/, "");
+    return u || location.origin;
+  }
+
+  function nodeWSURL(node, path) {
+    const base = normalizeBaseURL(node.baseURL);
+    const wsBase = base.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+    return `${wsBase}${path}`;
+  }
+
+  async function nodeAPI(node, path, opts = {}) {
+    const base = normalizeBaseURL(node.baseURL);
+    const headers = Object.assign(
+      { Authorization: `Bearer ${node.token}` },
+      opts.headers || {}
+    );
+    if (opts.body && typeof opts.body !== "string") {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(`${base}${path}`, Object.assign({}, opts, { headers }));
+    if (res.status === 401) {
+      showAuthModal();
+      throw new Error("unauthorized");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function saveNodesConfig() {
+    const compact = state.nodes.map((n) => ({
+      id: n.id,
+      baseURL: n.baseURL,
+      token: n.token,
+    }));
+    localStorage.setItem("rtmux_nodes", JSON.stringify(compact));
+  }
+
+  function loadNodesConfig() {
+    const params = new URLSearchParams(location.search);
+    const urlToken = params.get("token");
+
+    let saved = [];
+    try {
+      saved = JSON.parse(localStorage.getItem("rtmux_nodes") || "[]");
+    } catch (_) {}
+
+    // Backward compat with single rtmux_token
+    if (saved.length === 0) {
+      const legacy = localStorage.getItem("rtmux_token");
+      if (legacy) {
+        saved = [{ id: "local", baseURL: location.origin, token: legacy }];
+      }
+    }
+
+    if (urlToken) {
+      const existing = saved.find((n) => normalizeBaseURL(n.baseURL) === location.origin);
+      if (existing) {
+        existing.token = urlToken;
+      } else {
+        saved.unshift({ id: "local", baseURL: location.origin, token: urlToken });
+      }
+      params.delete("token");
+      const clean = params.toString() ? `?${params.toString()}` : location.pathname;
+      history.replaceState({}, "", clean);
+    }
+
+    state.nodes = saved.map((n, idx) => ({
+      id: n.id || `node-${idx}-${Date.now()}`,
+      baseURL: normalizeBaseURL(n.baseURL),
+      token: n.token || "",
+      hostname: new URL(normalizeBaseURL(n.baseURL)).host,
+      llmEnabled: false,
+      connected: false,
+      panes: [],
+      ws: null,
+    }));
+    saveNodesConfig();
+  }
+
+  function allPanes() {
+    const list = [];
+    for (const n of state.nodes) {
+      for (const p of n.panes) {
+        list.push(Object.assign({}, p, {
+          _node: n,
+          _key: `${n.id}::${p.pane_id}`,
+          _host: n.hostname || n.baseURL,
+        }));
+      }
+    }
+    list.sort((a, b) => {
+      const pa = statusPriority(a.status);
+      const pb = statusPriority(b.status);
+      if (pa !== pb) return pa - pb;
+      if (a._host !== b._host) return a._host.localeCompare(b._host);
+      if (a.session_name !== b.session_name) return a.session_name.localeCompare(b.session_name);
+      if (a.window_index !== b.window_index) return a.window_index - b.window_index;
+      return a.pane_index - b.pane_index;
+    });
+    return list;
+  }
+
+  function findSelectedPane() {
+    if (!state.selectedKey) return null;
+    return allPanes().find((p) => p._key === state.selectedKey) || null;
+  }
+
+  function updateConnectionHeader() {
+    const online = state.nodes.filter((n) => n.connected);
+    els.connDot.className = "conn-dot " + (online.length > 0 ? "online" : "offline");
+    if (state.nodes.length === 0) {
+      els.hostLabel.textContent = "未配置节点";
+    } else if (state.nodes.length === 1) {
+      const n = state.nodes[0];
+      els.hostLabel.textContent = `${n.hostname} · tmux -C${n.llmEnabled ? " · AI" : ""}`;
+    } else {
+      els.hostLabel.textContent = `${online.length}/${state.nodes.length} 台远程主机在线`;
+    }
+  }
+
+  async function connectNode(node) {
+    if (!node.token) return;
+    try {
+      const data = await nodeAPI(node, "/api/panes");
+      node.hostname = data.hostname || node.hostname;
+      node.llmEnabled = !!data.llm_enabled;
+      node.panes = data.panes || [];
+      node.connected = true;
+      updateConnectionHeader();
+      renderPaneList();
+      connectNodeWS(node);
+
+      if (!state.selectedKey) {
+        const first = allPanes()[0];
+        if (first) selectPane(first);
+      }
+    } catch (err) {
+      node.connected = false;
+      updateConnectionHeader();
+      console.error("connectNode error:", node.baseURL, err);
+    }
+  }
+
+  function connectNodeWS(node) {
+    if (node.ws) {
+      try { node.ws.close(); } catch (_) {}
+    }
+    const ws = new WebSocket(nodeWSURL(node, `/ws/events?token=${encodeURIComponent(node.token)}`));
+    node.ws = ws;
+
+    ws.onopen = () => {
+      node.connected = true;
+      updateConnectionHeader();
+    };
+    ws.onclose = () => {
+      node.connected = false;
+      updateConnectionHeader();
+      setTimeout(() => {
+        if (state.nodes.includes(node) && node.token) connectNodeWS(node);
+      }, 3000);
+    };
+    ws.onmessage = (e) => {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
+          node.panes = ev.panes;
+          renderPaneList();
+          updateActiveHeader();
+        } else if (ev.type === "attention" && ev.pane) {
+          notifyAttention(node, ev.pane);
+        }
+      } catch (err) {
+        console.error("event parse error:", err);
+      }
+    };
+  }
+
+  function notifyAttention(node, pane) {
+    if (!state.notifyEnabled) return;
+    if ("Notification" in window && Notification.permission === "granted") {
+      const n = new Notification(`[${node.hostname}] 需干预: ${pane.target}`, {
+        body: `${pane.reason || "等待操作"}\n${pane.preview || ""}`,
+        tag: `${node.id}:${pane.pane_id}`,
+      });
+      n.onclick = () => {
+        window.focus();
+        const found = allPanes().find((p) => p._key === `${node.id}::${pane.pane_id}`);
+        if (found) selectPane(found);
+      };
+    }
+  }
+
+  function renderNodesList() {
+    els.nodesList.innerHTML = "";
+    for (const n of state.nodes) {
+      const row = document.createElement("div");
+      row.className = "node-row";
+      row.innerHTML = `<span>${n.connected ? "🟢" : "🔴"} <b>${escapeHTML(n.hostname)}</b> (${escapeHTML(n.baseURL)})</span>`;
+      const delBtn = document.createElement("button");
+      delBtn.textContent = "移除";
+      delBtn.onclick = () => {
+        if (n.ws) try { n.ws.close(); } catch (_) {}
+        state.nodes = state.nodes.filter((x) => x !== n);
+        saveNodesConfig();
+        renderNodesList();
+        renderPaneList();
+        updateConnectionHeader();
+      };
+      row.appendChild(delBtn);
+      els.nodesList.appendChild(row);
+    }
+  }
+
+  function showAuthModal() {
+    renderNodesList();
+    els.nodeUrlInput.value = "";
+    els.tokenInput.value = "";
+    els.authModal.classList.remove("hidden");
+    setTimeout(() => els.tokenInput.focus(), 50);
+  }
+
+  function hideAuthModal() {
+    els.authModal.classList.add("hidden");
+  }
+
+  function renderPaneList() {
+    const panes = allPanes();
+    let attCount = 0, runCount = 0, idleCount = 0;
+    for (const p of panes) {
+      if (p.status === "needs_attention" || p.status === "error") attCount++;
+      else if (p.status === "running") runCount++;
+      else idleCount++;
+    }
+
+    els.cntAll.textContent = panes.length;
+    els.cntAtt.textContent = attCount;
+    els.cntRun.textContent = runCount;
+    els.cntIdle.textContent = idleCount;
+
+    if (attCount > 0) {
+      els.attentionSummary.classList.remove("hidden");
+      els.attentionCountText.textContent = `${attCount} 个终端需要你干预`;
+      document.title = `(${attCount}) RemoteTmux`;
+    } else {
+      els.attentionSummary.classList.add("hidden");
+      document.title = "RemoteTmux — Agent Coding Console";
+    }
+
+    const q = state.search.toLowerCase();
+    const filtered = panes.filter((p) => {
+      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error")) return false;
+      if (state.filter === "running" && p.status !== "running") return false;
+      if (state.filter === "idle" && p.status !== "idle") return false;
+      if (q) {
+        const hay = `${p._host} ${p.session_name} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      els.paneList.innerHTML = `<div class="empty-state">${panes.length === 0 ? "当前没有运行中的 tmux 会话，点击右上角 ＋ 创建。" : "没有匹配的终端。"}</div>`;
+      return;
+    }
+
+    const multiHost = state.nodes.length > 1;
+    els.paneList.innerHTML = "";
+    for (const p of filtered) {
+      const card = document.createElement("div");
+      card.className = `pane-card status-${p.status}` + (p._key === state.selectedKey ? " selected" : "");
+      card.onclick = () => {
+        selectPane(p);
+        els.sidebar.classList.remove("open");
+      };
+
+      const sourceTag = p.source === "llm" ? " · AI" : p.source === "auto" ? " · 自动" : p.source === "filter" ? " · 过滤" : "";
+      const previewText = p.preview ? p.preview.split("\n").slice(-2).join("\n") : "(empty)";
+      const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+
+      card.innerHTML = `
+        <div class="pane-top">
+          <div class="pane-title">${hostPrefix}${escapeHTML(p.session_name)}:${p.window_index}.${p.pane_index} <span style="color:var(--text-muted);font-weight:400">${escapeHTML(p.window_name)}</span></div>
+          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+        </div>
+        <div class="pane-status-row">
+          <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
+          <span class="pane-reason">${escapeHTML(p.reason || "")}</span>
+          <span style="color:var(--text-muted);font-size:11px">${formatIdle(p.idle_seconds || 0)}</span>
+        </div>
+        <div class="pane-preview">${escapeHTML(previewText)}</div>
+      `;
+
+      if (Array.isArray(p.suggested_actions) && p.suggested_actions.length > 0) {
+        const actRow = document.createElement("div");
+        actRow.className = "pane-actions";
+        for (const act of p.suggested_actions) {
+          const btn = document.createElement("button");
+          btn.className = "quick-act-btn";
+          btn.textContent = act.label;
+          btn.onclick = async (ev) => {
+            ev.stopPropagation();
+            await sendToPane(p._node, p.pane_id, act);
+          };
+          actRow.appendChild(btn);
+        }
+        card.appendChild(actRow);
+      }
+
+      els.paneList.appendChild(card);
+    }
+  }
+
+  function updateActiveHeader() {
+    const p = findSelectedPane();
+    if (!p) {
+      els.activeTarget.textContent = "未选择终端";
+      els.activeStatusBadge.classList.add("hidden");
+      els.activeReason.textContent = "";
+      els.btnKillSession.classList.add("hidden");
+      els.btnAnalyze.classList.add("hidden");
+      return;
+    }
+    const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
+    els.activeTarget.textContent = `${prefix}${p.session_name}:${p.window_index}.${p.pane_index} (${p.current_command})`;
+    els.activeStatusBadge.textContent = statusLabel(p.status);
+    els.activeStatusBadge.className = `status-badge ${p.status}`;
+    els.activeReason.textContent = p.reason || "";
+    els.btnKillSession.classList.remove("hidden");
+    if (p._node.llmEnabled) {
+      els.btnAnalyze.classList.remove("hidden");
+    } else {
+      els.btnAnalyze.classList.add("hidden");
+    }
+  }
+
+  function ensureTerminal() {
+    if (state.term) return;
+    if (typeof Terminal === "undefined") {
+      els.termContainer.innerHTML = `<div class="empty-state">xterm.js 未能从 CDN 加载（离线环境）。您仍可使用下方快捷回复框和状态面板操作 tmux。</div>`;
+      return;
+    }
+    const term = new Terminal({
+      fontSize: state.fontSize,
+      fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+      cursorBlink: true,
+      scrollback: 5000,
+      theme: {
+        background: "#090c10",
+        foreground: "#e6edf3",
+        cursor: "#58a6ff",
+      },
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(els.termContainer);
+    fitAddon.fit();
+
+    term.onData((data) => {
+      if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
+        state.termWS.send(data);
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      if (!state.fitAddon || !state.term) return;
+      try { state.fitAddon.fit(); } catch (_) {}
+    });
+    ro.observe(els.termContainer);
+
+    state.term = term;
+    state.fitAddon = fitAddon;
+    state.resizeObserver = ro;
+  }
+
+  function selectPane(pane) {
+    state.selectedKey = pane._key;
+    renderPaneList();
+    updateActiveHeader();
+
+    els.termEmpty.classList.add("hidden");
+    els.termContainer.classList.remove("hidden");
+    ensureTerminal();
+
+    if (state.termWS) {
+      try { state.termWS.close(); } catch (_) {}
+      state.termWS = null;
+    }
+
+    if (state.term) {
+      state.term.reset();
+      state.fitAddon.fit();
+    }
+
+    const url = nodeWSURL(
+      pane._node,
+      `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`
+    );
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    state.termWS = ws;
+
+    ws.onopen = () => {
+      if (state.term) state.term.focus();
+    };
+    ws.onmessage = (ev) => {
+      if (!state.term) return;
+      if (ev.data instanceof ArrayBuffer) {
+        state.term.write(new Uint8Array(ev.data));
+      } else {
+        state.term.write(ev.data);
+      }
+    };
+  }
+
+  async function sendToPane(node, paneId, payload) {
+    if (!node || !paneId) return;
+    try {
+      await nodeAPI(node, `/api/panes/${encodeURIComponent(paneId)}/send`, {
+        method: "POST",
+        body: payload,
+      });
+    } catch (err) {
+      console.error("sendToPane error:", err);
+    }
+  }
+
+  function escapeHTML(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Event Bindings
+  els.searchInput.oninput = () => {
+    state.search = els.searchInput.value.trim();
+    renderPaneList();
+  };
+
+  document.querySelectorAll(".filter-pill").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".filter-pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.filter = btn.dataset.filter;
+      renderPaneList();
+    };
+  });
+
+  els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("open");
+  els.btnSettings.onclick = () => showAuthModal();
+  els.btnCloseAuth.onclick = () => hideAuthModal();
+
+  els.authForm.onsubmit = (e) => {
+    e.preventDefault();
+    const baseURL = normalizeBaseURL(els.nodeUrlInput.value);
+    const token = els.tokenInput.value.trim();
+    if (!token) return;
+
+    let node = state.nodes.find((n) => normalizeBaseURL(n.baseURL) === baseURL);
+    if (node) {
+      node.token = token;
+    } else {
+      node = {
+        id: `node-${Date.now()}`,
+        baseURL,
+        token,
+        hostname: new URL(baseURL).host,
+        llmEnabled: false,
+        connected: false,
+        panes: [],
+        ws: null,
+      };
+      state.nodes.push(node);
+    }
+    saveNodesConfig();
+    hideAuthModal();
+    connectNode(node);
+  };
+
+  els.btnNewSession.onclick = () => {
+    els.newSessionModal.classList.remove("hidden");
+    setTimeout(() => els.newSessName.focus(), 50);
+  };
+  els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
+
+  els.newSessionForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const selected = findSelectedPane();
+    const targetNode = (selected && selected._node) || state.nodes[0];
+    if (!targetNode) return;
+    try {
+      await nodeAPI(targetNode, "/api/sessions", {
+        method: "POST",
+        body: {
+          name: els.newSessName.value.trim(),
+          dir: els.newSessDir.value.trim(),
+          command: els.newSessCmd.value.trim(),
+        },
+      });
+      els.newSessName.value = "";
+      els.newSessDir.value = "";
+      els.newSessCmd.value = "";
+      els.newSessionModal.classList.add("hidden");
+    } catch (err) {
+      alert("创建失败: " + err.message);
+    }
+  };
+
+  els.btnKillSession.onclick = async () => {
+    const p = findSelectedPane();
+    if (!p) return;
+    if (!confirm(`确定要结束 [${p._host}] 的 tmux 会话 "${p.session_name}" 吗？`)) return;
+    try {
+      await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}`, { method: "DELETE" });
+      state.selectedKey = null;
+      if (state.termWS) state.termWS.close();
+      els.termContainer.classList.add("hidden");
+      els.termEmpty.classList.remove("hidden");
+      updateActiveHeader();
+    } catch (err) {
+      alert("结束失败: " + err.message);
+    }
+  };
+
+  els.btnAnalyze.onclick = async () => {
+    const p = findSelectedPane();
+    if (!p) return;
+    els.btnAnalyze.textContent = "⏳ 分析中...";
+    try {
+      await nodeAPI(p._node, `/api/panes/${encodeURIComponent(p.pane_id)}/analyze`, { method: "POST" });
+    } catch (err) {
+      alert("AI 分析失败: " + err.message);
+    } finally {
+      els.btnAnalyze.textContent = "✨ AI精判";
+    }
+  };
+
+  els.btnFontDec.onclick = () => {
+    state.fontSize = Math.max(10, state.fontSize - 1);
+    localStorage.setItem("rtmux_font", String(state.fontSize));
+    if (state.term) {
+      state.term.options.fontSize = state.fontSize;
+      state.fitAddon.fit();
+    }
+  };
+
+  els.btnFontInc.onclick = () => {
+    state.fontSize = Math.min(24, state.fontSize + 1);
+    localStorage.setItem("rtmux_font", String(state.fontSize));
+    if (state.term) {
+      state.term.options.fontSize = state.fontSize;
+      state.fitAddon.fit();
+    }
+  };
+
+  els.btnToggleTouchbar.onclick = () => {
+    els.touchKeybar.classList.toggle("hidden");
+    if (state.fitAddon) setTimeout(() => state.fitAddon.fit(), 50);
+  };
+
+  els.btnNotify.onclick = async () => {
+    if (!("Notification" in window)) {
+      alert("当前浏览器不支持桌面通知");
+      return;
+    }
+    if (Notification.permission === "default") {
+      await Notification.requestPermission();
+    }
+    state.notifyEnabled = !state.notifyEnabled && Notification.permission === "granted";
+    localStorage.setItem("rtmux_notify", state.notifyEnabled ? "1" : "0");
+    els.btnNotify.classList.toggle("active", state.notifyEnabled);
+  };
+  if (state.notifyEnabled) els.btnNotify.classList.add("active");
+
+  els.quickReplyForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const p = findSelectedPane();
+    if (!p) return;
+    const text = els.quickReplyInput.value;
+    els.quickReplyInput.value = "";
+    await sendToPane(p._node, p.pane_id, { text, enter: true });
+  };
+
+  els.touchKeybar.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = async () => {
+      const p = findSelectedPane();
+      if (!p) return;
+      if (btn.dataset.key) {
+        await sendToPane(p._node, p.pane_id, { key: btn.dataset.key });
+      } else if (btn.dataset.text !== undefined) {
+        await sendToPane(p._node, p.pane_id, {
+          text: btn.dataset.text,
+          enter: btn.dataset.enter === "true",
+        });
+      }
+    };
+  });
+
+  loadNodesConfig();
+  if (state.nodes.length === 0) {
+    showAuthModal();
+  } else {
+    state.nodes.forEach(connectNode);
+  }
+})();

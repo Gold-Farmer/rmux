@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go-test-and-e2e:
+    name: Go Test, Vet & tmux E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Go Vet
+        run: go vet ./...
+
+      - name: Unit Tests (race)
+        run: go test -race -v ./...
+
+      - name: Build rtd
+        run: go build -o rtd ./cmd/rtd
+
+      - name: End-to-End tmux Control Mode Auto-Discovery Test
+        run: |
+          set -e
+          AUTO_SOCK="rtd-ci-e2e"
+          ./rtd --listen 127.0.0.1:17683 --token citoken --settle-ms 600 --sync 2 >/tmp/rtd-ci.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true; tmux -L "$AUTO_SOCK" kill-server 2>/dev/null || true' EXIT
+
+          sleep 1
+          curl -sf http://127.0.0.1:17683/api/health | grep -q '"service":"rtd"'
+
+          tmux -L "$AUTO_SOCK" new-session -d -s worker 'sh -c "sleep 0.2; printf \"Proceed? [Y/n] \"; read ans; echo CI_OK:\$ans; sleep 15"'
+          sleep 3
+
+          PANE_ID=$(curl -sf -H "Authorization: Bearer citoken" http://127.0.0.1:17683/api/panes | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          matches = [p for p in d.get('panes', []) if p.get('socket_name') == 'rtd-ci-e2e' and p.get('status') == 'needs_attention']
+          assert matches, f'expected needs_attention pane, got: {d}'
+          print(matches[0]['pane_id'])
+          ")
+          echo "Detected pane: $PANE_ID"
+
+          ENC_ID=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PANE_ID")
+          curl -sf -X POST "http://127.0.0.1:17683/api/panes/${ENC_ID}/send" \
+            -H "Authorization: Bearer citoken" \
+            -H "Content-Type: application/json" \
+            -d '{"text":"y","enter":true}'
+
+          sleep 1
+          curl -sf -H "Authorization: Bearer citoken" "http://127.0.0.1:17683/api/panes/${ENC_ID}/capture?lines=20" | grep -q "CI_OK:y"
+          echo "CI E2E passed!"
+
+  cross-compile:
+    name: Cross-Compile Binaries
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Build rtd (${{ matrix.goos }}/${{ matrix.goarch }})
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -o "rtd-${GOOS}-${GOARCH}" ./cmd/rtd
