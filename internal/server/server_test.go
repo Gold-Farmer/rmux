@@ -807,3 +807,66 @@ func TestAlertsInitReturnsAllRetainedAlerts(t *testing.T) {
 		t.Fatalf("sse init = (type=%q unread=%d len=%d), want (init %d %d)", sseInit.Type, sseInit.UnreadCount, len(sseInit.Alerts), total, total)
 	}
 }
+
+func TestPinsAPISyncsOverWSAlerts(t *testing.T) {
+	const token = "pin-sync-token"
+	notifier, err := notify.NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	cfg := &config.Config{Token: token, NodeName: "hub-main"}
+	agg := hub.NewAggregator("hub-main", nil, "", nil)
+	srv := New(cfg, nil, nil, agg, nil, notifier)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Connect WS client to observe live pin sync
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/alerts?token=" + token
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/alerts: %v", err)
+	}
+	defer conn.Close()
+	var initEv notify.StreamEvent
+	if err := conn.ReadJSON(&initEv); err != nil {
+		t.Fatalf("read ws init: %v", err)
+	}
+	if len(initEv.Pins) != 0 {
+		t.Fatalf("expected 0 initial pins, got %+v", initEv.Pins)
+	}
+
+	// POST /api/pins (empty node defaults to Hub hostname)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/pins", strings.NewReader(`{"session":"agent-1"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/pins status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	var pinEv notify.StreamEvent
+	if err := conn.ReadJSON(&pinEv); err != nil {
+		t.Fatalf("read ws pin event: %v", err)
+	}
+	if pinEv.Type != "pins" || len(pinEv.Pins) != 1 || pinEv.Pins[0].Node != "hub-main" || pinEv.Pins[0].Session != "agent-1" {
+		t.Fatalf("unexpected ws pin event: %+v", pinEv)
+	}
+
+	// DELETE /api/pins via query params
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/pins?session=agent-1", nil)
+	delReq.Header.Set("Authorization", "Bearer "+token)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/pins status=%v err=%v", delResp, err)
+	}
+	_ = delResp.Body.Close()
+
+	var unpinEv notify.StreamEvent
+	if err := conn.ReadJSON(&unpinEv); err != nil {
+		t.Fatalf("read ws unpin event: %v", err)
+	}
+	if unpinEv.Type != "pins" || len(unpinEv.Pins) != 0 {
+		t.Fatalf("unexpected ws unpin event: %+v", unpinEv)
+	}
+}

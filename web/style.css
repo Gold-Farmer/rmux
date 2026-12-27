@@ -599,6 +599,48 @@ html, body {
 }
 .small-btn:hover { background: var(--bg-hover); }
 .small-btn.danger { color: var(--error); border-color: rgba(248, 81, 73, 0.4); }
+.small-btn.pinned {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.14);
+}
+.pin-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+.pin-btn:hover {
+  opacity: 1;
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.pin-btn.pinned {
+  opacity: 1;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.pane-card.is-pinned,
+.grid-card.is-pinned {
+  border-left: 3px solid #fbbf24;
+}
+.pin-tag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-right: 4px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
 
 /* Grid Wall View */
 .grid-view {

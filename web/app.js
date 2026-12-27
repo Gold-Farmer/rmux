@@ -73,6 +73,7 @@
     btnNewSession: document.getElementById("btn-new-session"),
     btnSettings: document.getElementById("btn-settings"),
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+    btnPinSession: document.getElementById("btn-pin-session"),
     btnAnalyze: document.getElementById("btn-analyze"),
     btnFontDec: document.getElementById("btn-font-dec"),
     btnFontInc: document.getElementById("btn-font-inc"),
@@ -227,6 +228,7 @@
       alertsReconnectTimer: null,
       alertsInitialized: false,
       alerts: [],
+      pins: [],
       unreadAlerts: 0,
       alertConfig: null,
       removed: false,
@@ -258,6 +260,7 @@
     }
     node.alertsInitialized = false;
     node.alerts = [];
+    node.pins = [];
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
@@ -308,6 +311,70 @@
     saveNodesConfig();
   }
 
+  function isPanePinned(node, pane) {
+    if (!node || !pane || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    const targetNode = pane.node || node.hostname || "";
+    const targetSocket = pane.socket_name || "default";
+    const targetSession = pane.session_name || "";
+    return node.pins.some((p) =>
+      p.session === targetSession &&
+      (!p.node || p.node === targetNode) &&
+      ((p.socket || "default") === targetSocket)
+    );
+  }
+
+  function isAlertPinned(node, alert) {
+    if (!node || !alert || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    const sess = alert.session_name || "";
+    if (!sess) return false;
+    const alertNode = alert.node || node.hostname || "";
+    const matchedPane = alert.pane_id && Array.isArray(node.panes)
+      ? node.panes.find((p) => p.pane_id === alert.pane_id)
+      : null;
+    const alertSocket = matchedPane ? (matchedPane.socket_name || "default") : "";
+    return node.pins.some((p) =>
+      p.session === sess &&
+      (!p.node || !alertNode || p.node === alertNode) &&
+      (!alertSocket || (p.socket || "default") === alertSocket)
+    );
+  }
+
+  async function togglePinPane(pane) {
+    if (!pane || !pane._node) return;
+    const node = pane._node;
+    const pinned = isPanePinned(node, pane);
+    const payload = {
+      node: pane.node || node.hostname || "",
+      socket: pane.socket_name || "default",
+      session: pane.session_name,
+    };
+    try {
+      const data = await nodeAPI(node, "/api/pins", {
+        method: pinned ? "DELETE" : "POST",
+        body: payload,
+      });
+      if (Array.isArray(data.pins)) {
+        node.pins = data.pins.slice();
+      }
+      resortPermissionQueue();
+      renderAll();
+      renderAlertsList();
+      updateActiveHeader();
+    } catch (err) {
+      showToast("Pin 操作失败", err.message || "请求失败", "attention");
+    }
+  }
+
+  function paneSortBucket(p) {
+    const pinned = !!p._pinned;
+    const urgent = p.status === "needs_attention" || p.status === "error";
+    if (pinned && urgent) return 0;
+    if (urgent) return 1;
+    if (pinned) return 2;
+    if (p.status === "running") return 3;
+    return 4;
+  }
+
   function allPanes() {
     const list = [];
     for (const n of state.nodes) {
@@ -316,14 +383,15 @@
           _node: n,
           _key: `${n.id}::${p.pane_id}`,
           _host: p.node || n.hostname || n.baseURL,
+          _pinned: isPanePinned(n, p),
         }));
       }
     }
     list.sort((a, b) => {
-      const pa = statusPriority(a.status);
-      const pb = statusPriority(b.status);
-      if (pa !== pb) return pa - pb;
-      if (pa <= 1) {
+      const ba = paneSortBucket(a);
+      const bb = paneSortBucket(b);
+      if (ba !== bb) return ba - bb;
+      if (ba <= 1) {
         const ta = paneFirstUnreadTime(a._node, a.pane_id);
         const tb = paneFirstUnreadTime(b._node, b.pane_id);
         if (ta !== tb) return ta - tb;
@@ -626,14 +694,23 @@
           node.alertConfig = ev.config;
           if (activeNode() === node) syncAlertConfigUI();
         }
+        if (Array.isArray(ev.pins)) {
+          node.pins = ev.pins.slice();
+        }
         if (ev.type === "init") {
           node.alertsInitialized = true;
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
           updateAlertBadge();
           renderAlertsList();
           renderAll();
-          // Reconcile queue against refreshed history and current pane state in FIFO order
+          updateActiveHeader();
+          // Reconcile queue against refreshed history and current pane state in Pinned-first + FIFO order
           reconcilePermissionQueue(node, { fromInit: true });
+        } else if (ev.type === "pins") {
+          resortPermissionQueue();
+          renderAlertsList();
+          renderAll();
+          updateActiveHeader();
         } else if (ev.type === "alert" && ev.alert) {
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
             node.alerts.unshift(ev.alert);
@@ -758,13 +835,18 @@
       const ackA = !!a.acked;
       const ackB = !!b.acked;
       if (ackA !== ackB) return ackA ? 1 : -1;
-      const ta = alertTimestamp(a);
-      const tb = alertTimestamp(b);
       if (!ackA) {
-        // Unread alerts: oldest unattended first (FIFO arrival order)
+        // Within unread alerts: Pinned sessions FIRST, then oldest unattended first (FIFO)
+        const pinA = !!a._pinned;
+        const pinB = !!b._pinned;
+        if (pinA !== pinB) return pinA ? -1 : 1;
+        const ta = alertTimestamp(a);
+        const tb = alertTimestamp(b);
         if (ta !== tb) return ta - tb;
       } else {
         // Read alerts: newest first
+        const ta = alertTimestamp(a);
+        const tb = alertTimestamp(b);
         if (ta !== tb) return tb - ta;
       }
       return String(a.id || "").localeCompare(String(b.id || ""));
@@ -792,6 +874,7 @@
           _node: n,
           _host: a.node || n.hostname || n.baseURL,
           _perm: detectPermissionRequest(a),
+          _pinned: isAlertPinned(n, a),
         }));
       }
     }
@@ -990,13 +1073,15 @@
 
     if (alerts.length === 0) return;
     const eligible = sortAlerts(
-      alerts.filter((a) => (
-        a &&
-        !a.acked &&
-        detectPermissionRequest(a).isPermission &&
-        !state.dismissedPermissionIDs.has(permissionItemKey(node, a)) &&
-        isPermissionAlertStillActive(node, a)
-      ))
+      alerts
+        .filter((a) => (
+          a &&
+          !a.acked &&
+          detectPermissionRequest(a).isPermission &&
+          !state.dismissedPermissionIDs.has(permissionItemKey(node, a)) &&
+          isPermissionAlertStillActive(node, a)
+        ))
+        .map((a) => Object.assign({}, a, { _pinned: isAlertPinned(node, a) }))
     );
     for (const a of eligible) {
       enqueuePermissionAlert(node, a);
@@ -1065,8 +1150,19 @@
       state.permissionQueue.unshift(entry);
     } else {
       state.permissionQueue.push(entry);
-      state.permissionQueue.sort((a, b) => (a.firstTimestamp || alertTimestamp(a.alert)) - (b.firstTimestamp || alertTimestamp(b.alert)));
+      resortPermissionQueue();
+      return;
     }
+    renderPermissionModal();
+  }
+
+  function resortPermissionQueue() {
+    state.permissionQueue.sort((a, b) => {
+      const pinA = isAlertPinned(a.node, a.alert);
+      const pinB = isAlertPinned(b.node, b.alert);
+      if (pinA !== pinB) return pinA ? -1 : 1;
+      return (a.firstTimestamp || alertTimestamp(a.alert)) - (b.firstTimestamp || alertTimestamp(b.alert));
+    });
     renderPermissionModal();
   }
 
@@ -1289,9 +1385,11 @@
     if (state.humanOnlyAlerts && !needsHumanAttention(alert)) {
       return;
     }
+    const pinned = isAlertPinned(node, alert);
+    const pinPrefix = pinned ? "📌 " : "";
     const baseTitle = perm.isPermission
-      ? `[${perm.agent.label} 权限申请] ${alert.target || alert.session_name || ""}`.trim()
-      : (alert.title || alertKindLabel(alert.kind));
+      ? `${pinPrefix}[${perm.agent.label} 权限申请] ${alert.target || alert.session_name || ""}`.trim()
+      : `${pinPrefix}${alert.title || alertKindLabel(alert.kind)}`;
     const title = (state.nodes.length > 1 || (alert.node && alert.node !== node.hostname))
       ? `[${alert.node || node.hostname}] ${baseTitle}`
       : baseTitle;
@@ -1299,7 +1397,7 @@
     if (perm.isPermission && !alert.acked) {
       enqueuePermissionAlert(node, alert);
     } else {
-      const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
+      const toastKind = (pinned || alert.kind === "needs_attention" || alert.kind === "error") ? "attention" : "auto";
       showToast(title, (alert.body || "").slice(0, 120), toastKind, () => {
         jumpToAlert(node, alert);
       });
@@ -1362,12 +1460,13 @@
         ? `<span class="host-tag">${escapeHTML(a._host)}</span>`
         : "";
       const orderTag = !a.acked ? `<span class="queue-order-tag">#${++unreadOrder}</span>` : "";
+      const pinTag = a._pinned ? `<span class="pin-tag">📌 Pin</span>` : "";
       const permTag = perm.isPermission
         ? `<span class="agent-badge agent-${perm.agent.id}" style="margin-right:4px">🔐 ${escapeHTML(perm.agent.label)}</span>`
         : "";
       row.innerHTML = `
         <div class="alert-item-head">
-          <span>${orderTag}${hostPrefix}${permTag}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
+          <span>${orderTag}${pinTag}${hostPrefix}${permTag}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
           <span class="alert-row-btns"></span>
         </div>
         <div class="alert-item-body">${escapeHTML(a.body || "")}</div>
@@ -1504,7 +1603,7 @@
     els.paneList.innerHTML = "";
     for (const p of filtered) {
       const card = document.createElement("div");
-      card.className = `pane-card status-${p.status}` + (p._key === state.selectedKey ? " selected" : "");
+      card.className = `pane-card status-${p.status}` + (p._pinned ? " is-pinned" : "") + (p._key === state.selectedKey ? " selected" : "");
       card.onclick = () => {
         setViewMode("terminal");
         selectPane(p);
@@ -1517,7 +1616,10 @@
       card.innerHTML = `
         <div class="pane-top">
           <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
-          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button type="button" class="pin-btn ${p._pinned ? "pinned" : ""}" title="${p._pinned ? "取消置顶" : "置顶并优先提醒此会话"}">📌</button>
+            <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          </div>
         </div>
         <div class="pane-status-row">
           <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
@@ -1526,6 +1628,13 @@
         </div>
         <div class="pane-preview">${escapeHTML(previewText)}</div>
       `;
+      const pinBtn = card.querySelector(".pin-btn");
+      if (pinBtn) {
+        pinBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          togglePinPane(p);
+        };
+      }
 
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
@@ -1544,7 +1653,7 @@
     els.gridContainer.innerHTML = "";
     for (const p of filtered) {
       const card = document.createElement("div");
-      card.className = `grid-card status-${p.status}`;
+      card.className = `grid-card status-${p.status}` + (p._pinned ? " is-pinned" : "");
       card.onclick = () => {
         setViewMode("terminal");
         selectPane(p);
@@ -1554,7 +1663,10 @@
       card.innerHTML = `
         <div class="pane-top">
           <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
-          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button type="button" class="pin-btn ${p._pinned ? "pinned" : ""}" title="${p._pinned ? "取消置顶" : "置顶并优先提醒此会话"}">📌</button>
+            <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          </div>
         </div>
         <div class="pane-status-row">
           <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
@@ -1563,6 +1675,13 @@
         </div>
         <div class="grid-preview">${escapeHTML(p.preview || "(empty)")}</div>
       `;
+      const pinBtn = card.querySelector(".pin-btn");
+      if (pinBtn) {
+        pinBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          togglePinPane(p);
+        };
+      }
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
       els.gridContainer.appendChild(card);
@@ -1577,6 +1696,7 @@
       els.activeReason.textContent = "";
       els.btnKillSession.classList.add("hidden");
       els.btnAnalyze.classList.add("hidden");
+      if (els.btnPinSession) els.btnPinSession.classList.add("hidden");
       return;
     }
     const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
@@ -1585,6 +1705,11 @@
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
     els.btnKillSession.classList.remove("hidden");
+    if (els.btnPinSession) {
+      els.btnPinSession.classList.remove("hidden");
+      els.btnPinSession.classList.toggle("pinned", !!p._pinned);
+      els.btnPinSession.textContent = p._pinned ? "📌 已置顶" : "📌 Pin";
+    }
     const paneLLMEnabled = p.llm_enabled !== undefined ? !!p.llm_enabled : !!(p._node && p._node.llmEnabled);
     if (paneLLMEnabled) {
       els.btnAnalyze.classList.remove("hidden");
@@ -2294,6 +2419,13 @@
       alert("结束失败: " + err.message);
     }
   };
+
+  if (els.btnPinSession) {
+    els.btnPinSession.onclick = () => {
+      const p = findSelectedPane();
+      if (p) togglePinPane(p);
+    };
+  }
 
   els.btnAnalyze.onclick = async () => {
     const p = findSelectedPane();

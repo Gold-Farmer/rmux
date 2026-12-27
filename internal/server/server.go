@@ -123,6 +123,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/alerts/stream", s.requireAuth(s.handleSSEAlerts))
 	mux.HandleFunc("GET /ws/alerts", s.requireAuth(s.handleWSAlerts))
 
+	// Hub-synced Pinned Sessions API (shared across Web / iPad / macOS clients)
+	mux.HandleFunc("GET /api/pins", s.requireAuth(s.handleListPins))
+	mux.HandleFunc("POST /api/pins", s.requireAuth(s.handlePinSession))
+	mux.HandleFunc("DELETE /api/pins", s.requireAuth(s.handleUnpinSession))
+
 	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
 	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
 	mux.HandleFunc("GET /ws/terminal", s.requireAuth(s.handleWSTerminal))
@@ -519,6 +524,7 @@ func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 		"alerts":       alerts,
 		"unread_count": unread,
 		"config":       s.notifier.GetConfig(),
+		"pins":         s.notifier.ListPins(),
 	})
 }
 
@@ -563,6 +569,54 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.notifier.GetConfig()})
 }
 
+func (s *Server) handleListPins(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"pins": s.notifier.ListPins()})
+}
+
+func (s *Server) handlePinSession(w http.ResponseWriter, r *http.Request) {
+	var req notify.PinnedSession
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.Node) == "" {
+		req.Node = s.hostname
+	}
+	pins, err := s.notifier.PinSession(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
+}
+
+func (s *Server) handleUnpinSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Node    string `json:"node"`
+		Socket  string `json:"socket"`
+		Session string `json:"session"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
+	if req.Session == "" {
+		req.Session = r.URL.Query().Get("session")
+	}
+	if req.Node == "" {
+		req.Node = r.URL.Query().Get("node")
+	}
+	if req.Socket == "" {
+		req.Socket = r.URL.Query().Get("socket")
+	}
+	if strings.TrimSpace(req.Node) == "" {
+		req.Node = s.hostname
+	}
+	pins, err := s.notifier.UnpinSession(req.Node, req.Socket, req.Session)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
+}
+
 func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -573,7 +627,7 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
+	alerts, unread, cfg, pins, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{
@@ -582,6 +636,7 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 		Alerts:      alerts,
 		UnreadCount: unread,
 		Config:      &cfg,
+		Pins:        pins,
 	}
 	if data, err := json.Marshal(initEv); err == nil {
 		_, _ = w.Write([]byte("event: init\ndata: "))
@@ -621,7 +676,7 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
+	alerts, unread, cfg, pins, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{
@@ -630,6 +685,7 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 		Alerts:      alerts,
 		UnreadCount: unread,
 		Config:      &cfg,
+		Pins:        pins,
 	}
 	if err := conn.WriteJSON(initEv); err != nil {
 		return

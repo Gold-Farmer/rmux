@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestDiffNewLines(t *testing.T) {
@@ -184,7 +185,7 @@ func TestSubscribeWithSnapshotAtomic(t *testing.T) {
 			}
 		}()
 
-		snap, unread, gotCfg, ch, unsub := m.SubscribeWithSnapshot(200)
+		snap, unread, gotCfg, _, ch, unsub := m.SubscribeWithSnapshot(200)
 		if unread != len(snap) {
 			unsub()
 			wg.Wait()
@@ -254,7 +255,7 @@ func TestBroadcastOverflowClosesSlowSubscriber(t *testing.T) {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 
-	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	_, _, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
 	// Publish more than the 32-event subscriber buffer without reading from ch.
 	for i := 0; i < 40; i++ {
 		m.Publish(Alert{
@@ -312,7 +313,7 @@ func TestSubscribeWithSnapshotReturnsFullRetainedHistory(t *testing.T) {
 		})
 	}
 
-	snap, unread, _, _, unsub := m.SubscribeWithSnapshot(0)
+	snap, unread, _, _, _, unsub := m.SubscribeWithSnapshot(0)
 	defer unsub()
 	if unread != total {
 		t.Fatalf("unread = %d, want %d", unread, total)
@@ -349,7 +350,7 @@ func TestUpdateConfigPreservesActivePolicyOnPersistError(t *testing.T) {
 		t.Fatalf("initial UpdateConfig: %v", err)
 	}
 
-	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	_, _, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
 	defer unsub()
 
 	// Point configFile beneath a regular file so os.WriteFile fails reliably regardless of UID.
@@ -383,5 +384,67 @@ func TestUpdateConfigPreservesActivePolicyOnPersistError(t *testing.T) {
 	}
 	if _, ok := m.Publish(Alert{Kind: KindNeedsAttention, PaneID: "%1", SessionName: "work", Body: "Confirm?"}); !ok {
 		t.Fatalf("expected NotifyOnAttention=true to remain active after failed UpdateConfig")
+	}
+}
+
+func TestPinSessionPersistenceAndBroadcast(t *testing.T) {
+	pinsFile := filepath.Join(t.TempDir(), "rtd", "pins.json")
+	m, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+
+	_, _, _, initPins, ch, unsub := m.SubscribeWithSnapshot(50)
+	defer unsub()
+	if len(initPins) != 0 {
+		t.Fatalf("initial pins = %v, want empty", initPins)
+	}
+
+	pins, err := m.PinSession(PinnedSession{Node: "gpu1", Session: "train"})
+	if err != nil {
+		t.Fatalf("PinSession: %v", err)
+	}
+	if len(pins) != 1 || pins[0].Node != "gpu1" || pins[0].Socket != "default" || pins[0].Session != "train" {
+		t.Fatalf("unexpected pins after pin: %+v", pins)
+	}
+
+	// Broadcast event delivered
+	select {
+	case ev := <-ch:
+		if ev.Type != "pins" || len(ev.Pins) != 1 || ev.Pins[0].Session != "train" {
+			t.Fatalf("unexpected pin broadcast: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for pin broadcast")
+	}
+
+	// Idempotent re-pin should not duplicate
+	pins, err = m.PinSession(PinnedSession{Node: "gpu1", Socket: "default", Session: "train"})
+	if err != nil || len(pins) != 1 {
+		t.Fatalf("re-pin pins=%+v err=%v, want len 1", pins, err)
+	}
+
+	// Reload from disk verifies persistence
+	m2, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("reload NewManagerWithPins: %v", err)
+	}
+	reloaded := m2.ListPins()
+	if len(reloaded) != 1 || reloaded[0].Node != "gpu1" || reloaded[0].Session != "train" {
+		t.Fatalf("reloaded pins = %+v, want gpu1/train", reloaded)
+	}
+
+	// Unpin removes and broadcasts
+	pins, err = m.UnpinSession("gpu1", "default", "train")
+	if err != nil || len(pins) != 0 {
+		t.Fatalf("UnpinSession pins=%+v err=%v, want empty", pins, err)
+	}
+	select {
+	case ev := <-ch:
+		if ev.Type != "pins" || len(ev.Pins) != 0 {
+			t.Fatalf("unexpected unpin broadcast: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for unpin broadcast")
 	}
 }
