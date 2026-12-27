@@ -72,7 +72,7 @@ func (m *ServerManager) bindHubHandlersLocked(sockName string, hub *ControlHub) 
 func DefaultSocketDir() string {
 	base := os.Getenv("TMUX_TMPDIR")
 	if base == "" {
-		base = os.TempDir()
+		base = "/tmp"
 	}
 	return filepath.Join(base, fmt.Sprintf("tmux-%d", os.Getuid()))
 }

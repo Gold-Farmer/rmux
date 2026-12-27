@@ -2,7 +2,10 @@ package tmux
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -235,4 +238,19 @@ func TestControlHubHydrationBoundary(t *testing.T) {
 	_ = outW.Close()
 	_ = inW.Close()
 	<-cc.closed
+}
+
+func TestDefaultSocketDir(t *testing.T) {
+	uidDir := fmt.Sprintf("tmux-%d", os.Getuid())
+
+	t.Setenv("TMUX_TMPDIR", "")
+	t.Setenv("TMPDIR", "/custom/tmpdir")
+	if got, want := DefaultSocketDir(), filepath.Join("/tmp", uidDir); got != want {
+		t.Fatalf("DefaultSocketDir() with unset TMUX_TMPDIR = %q, want %q", got, want)
+	}
+
+	t.Setenv("TMUX_TMPDIR", "/custom/tmux-tmp")
+	if got, want := DefaultSocketDir(), filepath.Join("/custom/tmux-tmp", uidDir); got != want {
+		t.Fatalf("DefaultSocketDir() with TMUX_TMPDIR = %q, want %q", got, want)
+	}
 }
