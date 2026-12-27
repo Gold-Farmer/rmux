@@ -1084,7 +1084,13 @@
         }
         if (ev.type === "init") {
           node.alertsInitialized = true;
+          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
+          const activeIds = new Set(
+            node.alerts.filter((a) => !a.acked && a.id).map((a) => a.id)
+          );
+          prunePermissionQueue((q) => q.node === node && (!q.alert.id || !activeIds.has(q.alert.id)));
+          resortPermissionQueue();
           updateAlertBadge();
           renderAlertsList();
           renderAll();
@@ -1093,6 +1099,7 @@
           reconcilePermissionQueue(node, { fromInit: true });
           resortPermissionQueue();
         } else if (ev.type === "pins") {
+          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
           resortPermissionQueue();
           renderAlertsList();
           renderAll();

@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +16,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/store"
+	"github.com/gorilla/websocket"
 )
 
 func TestApplyPeerConfigsReconcilesUpdatesAndRemovals(t *testing.T) {
@@ -143,15 +148,17 @@ func TestReplicatedPeerRemovalDoesNotResurrectOnLocalMutation(t *testing.T) {
 		t.Fatalf("applySnap v1 = (%v, %v)", applied, err)
 	}
 
-	// Replicate v2 removing peer-old and updating peer-a.
+	// Replicate v2 removing peer-old (via RemovedPeers tombstone) and updating peer-a.
 	p2, _ := json.Marshal([]PeerConfig{
 		{Name: "peer-a", BaseURL: "http://127.0.0.1:28002", Token: "tok2"},
 	})
+	rem2, _ := json.Marshal([]string{"peer-old"})
 	if applied, err := applySnap(store.ClusterSnapshot{
-		Version:    2,
-		UpdatedAt:  time.Now().UTC().Add(time.Second),
-		OriginNode: "hub",
-		Peers:      p2,
+		Version:      2,
+		UpdatedAt:    time.Now().UTC().Add(time.Second),
+		OriginNode:   "hub",
+		Peers:        p2,
+		RemovedPeers: rem2,
 	}); err != nil || !applied {
 		t.Fatalf("applySnap v2 = (%v, %v)", applied, err)
 	}
@@ -421,5 +428,254 @@ func TestApplySnapSerializesDBCommitAndInMemoryApplication(t *testing.T) {
 		if err != nil || applied {
 			t.Fatalf("round %d: re-applying v%d returned (applied=%v, err=%v), want (false, nil)", round, version, applied, err)
 		}
+	}
+}
+
+func TestBidirectionalPeerReplicationPreservesSenderConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	openWired := func(name string) (*store.Store, *Aggregator, *notify.Manager, func(store.ClusterSnapshot) (bool, error)) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		nm, err := notify.NewManager(50, "")
+		if err != nil {
+			t.Fatalf("NewManager(%s): %v", name, err)
+		}
+		ag := NewAggregator(name, nil, "", nil)
+		ag.watcher = newFakeLocalWatcher()
+		ag.ctx = ctx
+		_, apply := WireClusterStore(st, name, ag, nil, nm)
+		return st, ag, nm, apply
+	}
+
+	peerNames := func(ag *Aggregator) map[string]PeerConfig {
+		m := map[string]PeerConfig{}
+		for _, p := range ag.ExportPeerConfigs() {
+			m[p.Name] = p
+		}
+		return m
+	}
+
+	// 1. Bidirectional A <-> B without advertise URLs.
+	stA, aggA, _, applyA := openWired("node-a")
+	stB, aggB, nmB, applyB := openWired("node-b")
+	if err := aggA.Start(ctx, []PeerConfig{{Name: "node-b", BaseURL: "http://127.0.0.1:21002", Token: "tb"}}); err != nil {
+		t.Fatalf("aggA.Start: %v", err)
+	}
+	if err := aggB.Start(ctx, []PeerConfig{{Name: "node-a", BaseURL: "http://127.0.0.1:21001", Token: "ta"}}); err != nil {
+		t.Fatalf("aggB.Start: %v", err)
+	}
+
+	// A adds node-c; B receives v1 and MUST keep node-a while adding node-c.
+	if err := aggA.UpsertPeer(PeerConfig{Name: "node-c", BaseURL: "http://127.0.0.1:21003", Token: "tc"}, false); err != nil {
+		t.Fatalf("aggA.UpsertPeer node-c: %v", err)
+	}
+	v1, _ := stA.LoadSnapshot()
+	if applied, err := applyB(v1); err != nil || !applied {
+		t.Fatalf("applyB(v1) = (%v, %v)", applied, err)
+	}
+	gotB := peerNames(aggB)
+	if _, ok := gotB["node-a"]; !ok {
+		t.Fatalf("node-b dropped sender node-a: %+v", gotB)
+	}
+	if _, ok := gotB["node-c"]; !ok {
+		t.Fatalf("node-b did not add node-c: %+v", gotB)
+	}
+
+	// B mutates pins -> v2 (OriginNode="node-b"); A receives v2 and MUST keep node-b and node-c.
+	if _, err := nmB.PinSession(notify.PinnedSession{Node: "node-b", Session: "s1"}); err != nil {
+		t.Fatalf("nmB.PinSession: %v", err)
+	}
+	v2, _ := stB.LoadSnapshot()
+	if applied, err := applyA(v2); err != nil || !applied {
+		t.Fatalf("applyA(v2) = (%v, %v)", applied, err)
+	}
+	gotA := peerNames(aggA)
+	if _, ok := gotA["node-b"]; !ok {
+		t.Fatalf("node-a dropped node-b after pin replication: %+v", gotA)
+	}
+	if _, ok := gotA["node-c"]; !ok {
+		t.Fatalf("node-a dropped node-c after pin replication: %+v", gotA)
+	}
+
+	// A removes node-c -> B MUST remove node-c while keeping node-a.
+	if err := aggA.RemovePeer("node-c"); err != nil {
+		t.Fatalf("aggA.RemovePeer node-c: %v", err)
+	}
+	v3, _ := stA.LoadSnapshot()
+	if applied, err := applyB(v3); err != nil || !applied {
+		t.Fatalf("applyB(v3) = (%v, %v)", applied, err)
+	}
+	gotB = peerNames(aggB)
+	if _, ok := gotB["node-a"]; !ok {
+		t.Fatalf("node-b dropped node-a after removing node-c: %+v", gotB)
+	}
+	if _, ok := gotB["node-c"]; ok {
+		t.Fatalf("node-b retained explicitly removed node-c: %+v", gotB)
+	}
+
+	// A re-adds node-c -> B MUST re-add node-c while keeping node-a.
+	if err := aggA.UpsertPeer(PeerConfig{Name: "node-c", BaseURL: "http://127.0.0.1:31003", Token: "tc2"}, false); err != nil {
+		t.Fatalf("aggA re-add node-c: %v", err)
+	}
+	v4, _ := stA.LoadSnapshot()
+	if applied, err := applyB(v4); err != nil || !applied {
+		t.Fatalf("applyB(v4) = (%v, %v)", applied, err)
+	}
+	gotB = peerNames(aggB)
+	if gotB["node-c"].BaseURL != "http://127.0.0.1:31003" || gotB["node-c"].Token != "tc2" {
+		t.Fatalf("node-b did not re-add updated node-c: %+v", gotB)
+	}
+
+	// 2. Three-node star without advertise URLs: H has {P1, P2}, P1 has {H}, P2 has {}.
+	// Even after P2 mutates pins (changing OriginNode from H to P2), P1 MUST keep H!
+	stH, aggH, _, _ := openWired("hub")
+	_, aggP1, _, applyP1 := openWired("p1")
+	stP2, aggP2, nmP2, applyP2 := openWired("p2")
+	_ = aggH.Start(ctx, []PeerConfig{
+		{Name: "p1", BaseURL: "http://127.0.0.1:22001"},
+		{Name: "p2", BaseURL: "http://127.0.0.1:22002"},
+	})
+	_ = aggP1.Start(ctx, []PeerConfig{{Name: "hub", BaseURL: "http://127.0.0.1:22000"}})
+	_ = aggP2.Start(ctx, nil)
+
+	_ = aggH.UpsertPeer(PeerConfig{Name: "p3", BaseURL: "http://127.0.0.1:22003"}, false)
+	hv1, _ := stH.LoadSnapshot()
+	_, _ = applyP1(hv1)
+	_, _ = applyP2(hv1)
+	_, _ = nmP2.PinSession(notify.PinnedSession{Node: "p2", Session: "job"})
+	p2v2, _ := stP2.LoadSnapshot()
+	if applied, err := applyP1(p2v2); err != nil || !applied {
+		t.Fatalf("applyP1(p2v2) = (%v, %v)", applied, err)
+	}
+	gotP1 := peerNames(aggP1)
+	if _, ok := gotP1["hub"]; !ok {
+		t.Fatalf("p1 dropped hub after p2 pin mutation (OriginNode=p2): %+v", gotP1)
+	}
+	if _, ok := gotP1["p3"]; !ok {
+		t.Fatalf("p1 missing p3: %+v", gotP1)
+	}
+
+	// 3. SetSelfPeer includes local node in replicated directory but keeps ExportPeerConfigs remote-only.
+	stSelf, aggSelf, _, _ := openWired("origin")
+	if err := aggSelf.SetSelfPeer(PeerConfig{Name: "origin", BaseURL: "https://origin.example:7681/", Token: "tok-self"}); err != nil {
+		t.Fatalf("SetSelfPeer: %v", err)
+	}
+	_ = aggSelf.UpsertPeer(PeerConfig{Name: "worker", BaseURL: "http://127.0.0.1:23001"}, false)
+	if got := peerNames(aggSelf); len(got) != 1 || got["worker"].Name != "worker" {
+		t.Fatalf("ExportPeerConfigs must remain remote-only, got %+v", got)
+	}
+	selfSnap, _ := stSelf.LoadSnapshot()
+	var dir []PeerConfig
+	if err := json.Unmarshal(selfSnap.Peers, &dir); err != nil {
+		t.Fatalf("unmarshal directory: %v", err)
+	}
+	if len(dir) != 2 || dir[0].Name != "origin" || dir[0].BaseURL != "https://origin.example:7681" || dir[1].Name != "worker" {
+		t.Fatalf("expected node-independent directory [origin, worker], got %+v", dir)
+	}
+}
+
+func TestStartBootstrapPeersDoNotAdvanceClusterVersion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Peer holds newer cluster state v2.
+	peerPins, _ := json.Marshal([]notify.PinnedSession{{Node: "peer-1", Socket: "default", Session: "from-peer"}})
+	peerRules, _ := json.Marshal([]detector.ActionRule{{ID: "r-peer", Name: "peer-rule", Enabled: true, Pattern: "PEER", Action: "ignore"}})
+	peerSnap := store.ClusterSnapshot{
+		Version:    2,
+		UpdatedAt:  time.Now().UTC().Add(-time.Second),
+		OriginNode: "peer-1",
+		Pins:       peerPins,
+		Rules:      peerRules,
+	}
+	var peerPostCount atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "peer-1"})
+		case "/api/cluster/state":
+			if r.Method == http.MethodPost {
+				peerPostCount.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true,"applied":false}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(peerSnap)
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer peerSrv.Close()
+
+	// Restarting node has stale local SQLite state at v1.
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.SaveSections(map[string]any{
+		store.SectionPins:  []notify.PinnedSession{{Node: "local", Socket: "default", Session: "stale-local"}},
+		store.SectionRules: []detector.ActionRule{{ID: "r-stale", Name: "stale-rule", Enabled: true, Pattern: "STALE", Action: "ignore"}},
+	}, "node-restart"); err != nil {
+		t.Fatalf("seed stale v1: %v", err)
+	}
+
+	peersFile := filepath.Join(t.TempDir(), "peers.json")
+	fileData, _ := json.Marshal([]PeerConfig{{Name: "peer-file", BaseURL: "http://127.0.0.1:1"}})
+	if err := os.WriteFile(peersFile, fileData, 0600); err != nil {
+		t.Fatalf("write peersFile: %v", err)
+	}
+
+	rules, _ := detector.NewRuleStore("")
+	notifier, _ := notify.NewManager(50, "")
+	agg := NewAggregator("node-restart", nil, peersFile, nil)
+	agg.watcher = newFakeLocalWatcher()
+	WireClusterStore(st, "node-restart", agg, rules, notifier)
+
+	if err := agg.Start(ctx, []PeerConfig{{Name: "peer-1", BaseURL: peerSrv.URL}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	// Wait for recovery of peer's v2.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.LoadSnapshot()
+		if cur.Version == 2 && len(notifier.ListPins()) == 1 && notifier.ListPins()[0].Session == "from-peer" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cur, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	if cur.Version != 2 || cur.OriginNode != "peer-1" {
+		t.Fatalf("expected recovery of peer v2 (origin=peer-1), got v%d (origin=%s)", cur.Version, cur.OriginNode)
+	}
+	if pins := notifier.ListPins(); len(pins) != 1 || pins[0].Session != "from-peer" {
+		t.Fatalf("expected recovered pin from-peer, got %+v", pins)
+	}
+	if gotRules := rules.List(); len(gotRules) != 1 || gotRules[0].ID != "r-peer" {
+		t.Fatalf("expected recovered rule r-peer, got %+v", gotRules)
+	}
+	if peerPostCount.Load() != 0 {
+		t.Fatalf("stale restarting node pushed state to newer peer %d times", peerPostCount.Load())
 	}
 }

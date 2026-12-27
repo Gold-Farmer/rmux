@@ -189,4 +189,28 @@ func TestSQLiteStoreAllSectionsConcurrencyAndEdgeCases(t *testing.T) {
 	if finalSnap.Version != 10+writers {
 		t.Fatalf("final version = %d, want %d", finalSnap.Version, 10+writers)
 	}
+
+	// SaveSections persists peers + removed_peers atomically with a single version bump.
+	multiSnap, err := st.SaveSections(map[string]any{
+		SectionPeers:        []map[string]string{{"name": "node-a", "base_url": "http://10.0.0.1:7681"}},
+		SectionRemovedPeers: []string{"node-old"},
+	}, "hub-a")
+	if err != nil {
+		t.Fatalf("SaveSections: %v", err)
+	}
+	if multiSnap.Version != finalSnap.Version+1 {
+		t.Fatalf("SaveSections version = %d, want %d", multiSnap.Version, finalSnap.Version+1)
+	}
+	if string(multiSnap.RemovedPeers) != `["node-old"]` {
+		t.Fatalf("SaveSections RemovedPeers = %s, want [\"node-old\"]", string(multiSnap.RemovedPeers))
+	}
+	replica, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open replica: %v", err)
+	}
+	defer replica.Close()
+	applied, repSnap, err := replica.ApplyRemoteSnapshot(multiSnap)
+	if err != nil || !applied || string(repSnap.RemovedPeers) != `["node-old"]` {
+		t.Fatalf("ApplyRemoteSnapshot RemovedPeers = (applied=%v raw=%s err=%v)", applied, string(repSnap.RemovedPeers), err)
+	}
 }

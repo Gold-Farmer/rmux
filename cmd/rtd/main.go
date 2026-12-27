@@ -105,6 +105,11 @@ func main() {
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
+	if cfg.AdvertiseURL != "" {
+		if err := agg.SetSelfPeer(hub.PeerConfig{Name: host, BaseURL: cfg.AdvertiseURL, Token: cfg.Token}); err != nil {
+			log.Printf("[rtd] warning: invalid --advertise URL %q: %v", cfg.AdvertiseURL, err)
+		}
+	}
 	getClusterSnap, applyClusterSnap := hub.WireClusterStore(clusterDB, host, agg, ruleStore, notifier)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)

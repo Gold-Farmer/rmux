@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,37 @@ func (a *Aggregator) SetOnPeersChange(fn func([]PeerConfig)) {
 	a.mu.Lock()
 	a.onPeersChange = fn
 	a.mu.Unlock()
+}
+
+// SetOnPeerDirectoryChange registers a callback invoked with the node-independent
+// peer directory and explicit removed-peer tombstones whenever peers are added or removed.
+func (a *Aggregator) SetOnPeerDirectoryChange(fn func(peers []PeerConfig, removed []string)) {
+	a.mu.Lock()
+	a.onPeerDirChange = fn
+	a.mu.Unlock()
+}
+
+// SetSelfPeer records this node's own reachable connection metadata so replicated
+// peer directories include the originating node when known.
+func (a *Aggregator) SetSelfPeer(cfg PeerConfig) error {
+	name := sanitizePeerName(cfg.Name)
+	if name == "" {
+		name = a.localName
+	}
+	if name != a.localName {
+		return fmt.Errorf("self peer name %q does not match local node %q", name, a.localName)
+	}
+	cfg.Name = name
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid self peer base_url %q", cfg.BaseURL)
+	}
+	a.mu.Lock()
+	cp := cfg
+	a.selfPeer = &cp
+	a.mu.Unlock()
+	return nil
 }
 
 // SetClusterSync configures callbacks used to read and apply versioned cluster state
@@ -53,22 +85,85 @@ func (a *Aggregator) exportPeerConfigsLocked() []PeerConfig {
 	return list
 }
 
-// ApplyPeerConfigs reconciles the local peer map with peers (skipping self)
+func (a *Aggregator) exportPeerDirectoryLocked() []PeerConfig {
+	capHint := len(a.peers)
+	if a.selfPeer != nil {
+		capHint++
+	}
+	list := make([]PeerConfig, 0, capHint)
+	for _, rt := range a.peers {
+		list = append(list, rt.cfg)
+	}
+	if a.selfPeer != nil {
+		list = append(list, *a.selfPeer)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func (a *Aggregator) exportRemovedPeersLocked() []string {
+	list := make([]string, 0, len(a.removedPeers))
+	for name := range a.removedPeers {
+		list = append(list, name)
+	}
+	sort.Strings(list)
+	return list
+}
+
+// ApplyPeerConfigs strictly reconciles the local peer map with peers (skipping self)
 // without re-triggering onPeersChange.
 func (a *Aggregator) ApplyPeerConfigs(peers []PeerConfig) {
+	a.reconcilePeerConfigs(peers, nil, false, true)
+}
+
+// ApplyPeerDirectory applies a replicated cluster peer directory and explicit
+// removed-peer tombstones without dropping node-local connections that were not removed
+// and without re-triggering peer mutation callbacks.
+func (a *Aggregator) ApplyPeerDirectory(peers []PeerConfig, removed []string, hasRemoved bool) {
+	a.reconcilePeerConfigs(peers, removed, hasRemoved, false)
+}
+
+func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, hasRemoved bool, strictRemove bool) {
 	desired := make(map[string]PeerConfig, len(peers))
+	var selfCandidate *PeerConfig
 	for _, p := range peers {
 		name := sanitizePeerName(p.Name)
 		baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
-		if name == "" || name == a.localName || baseURL == "" {
+		if name == "" || baseURL == "" {
 			continue
 		}
 		p.Name = name
 		p.BaseURL = baseURL
+		if name == a.localName {
+			cp := p
+			selfCandidate = &cp
+			continue
+		}
 		desired[name] = p
 	}
 
-	a.mu.RLock()
+	var removedSet map[string]struct{}
+	if hasRemoved {
+		removedSet = make(map[string]struct{}, len(removed))
+		for _, rawName := range removed {
+			name := sanitizePeerName(rawName)
+			if name == "" || name == a.localName {
+				continue
+			}
+			if _, keep := desired[name]; keep {
+				continue
+			}
+			removedSet[name] = struct{}{}
+		}
+	}
+
+	a.mu.Lock()
+	if selfCandidate != nil {
+		a.selfPeer = selfCandidate
+	}
+	if hasRemoved {
+		a.removedPeers = removedSet
+	}
 	var toUpsert []PeerConfig
 	for name, p := range desired {
 		if old, exists := a.peers[name]; !exists || old.cfg != p {
@@ -77,11 +172,17 @@ func (a *Aggregator) ApplyPeerConfigs(peers []PeerConfig) {
 	}
 	var toRemove []string
 	for name := range a.peers {
-		if _, keep := desired[name]; !keep {
-			toRemove = append(toRemove, name)
+		if strictRemove {
+			if _, keep := desired[name]; !keep {
+				toRemove = append(toRemove, name)
+			}
+		} else if hasRemoved {
+			if _, drop := removedSet[name]; drop {
+				toRemove = append(toRemove, name)
+			}
 		}
 	}
-	a.mu.RUnlock()
+	a.mu.Unlock()
 
 	for _, p := range toUpsert {
 		_ = a.upsertPeerInternal(p, false, false)
@@ -242,10 +343,23 @@ func WireClusterStore(
 		if notifier != nil {
 			notifier.ApplySnapshot(snap.NotifyConfig, snap.Pins, snap.Alerts)
 		}
-		if len(snap.Peers) > 0 && agg != nil {
+		if (len(snap.Peers) > 0 || len(snap.RemovedPeers) > 0) && agg != nil {
 			var loaded []PeerConfig
-			if err := json.Unmarshal(snap.Peers, &loaded); err == nil {
-				agg.ApplyPeerConfigs(loaded)
+			hasPeers := len(snap.Peers) > 0
+			if hasPeers {
+				if err := json.Unmarshal(snap.Peers, &loaded); err != nil {
+					hasPeers = false
+				}
+			}
+			var removed []string
+			hasRemoved := len(snap.RemovedPeers) > 0
+			if hasRemoved {
+				if err := json.Unmarshal(snap.RemovedPeers, &removed); err != nil {
+					hasRemoved = false
+				}
+			}
+			if hasPeers || hasRemoved {
+				agg.ApplyPeerDirectory(loaded, removed, hasRemoved)
 			}
 		}
 	}
@@ -278,8 +392,16 @@ func WireClusterStore(
 		})
 	}
 	if agg != nil {
-		agg.SetOnPeersChange(func(peers []PeerConfig) {
-			saveAndReplicate(store.SectionPeers, peers)
+		agg.SetOnPeerDirectoryChange(func(peers []PeerConfig, removed []string) {
+			snap, err := st.SaveSections(map[string]any{
+				store.SectionPeers:        peers,
+				store.SectionRemovedPeers: removed,
+			}, localNode)
+			if err != nil {
+				log.Printf("[cluster] save peer directory error: %v", err)
+				return
+			}
+			agg.ReplicateClusterState(snap)
 		})
 	}
 

@@ -14,6 +14,7 @@ import (
 
 const (
 	SectionPeers        = "peers"
+	SectionRemovedPeers = "removed_peers"
 	SectionRules        = "rules"
 	SectionNotifyConfig = "notify_config"
 	SectionPins         = "pins"
@@ -28,6 +29,7 @@ type ClusterSnapshot struct {
 	UpdatedAt    time.Time       `json:"updated_at"`
 	OriginNode   string          `json:"origin_node,omitempty"`
 	Peers        json.RawMessage `json:"peers,omitempty"`
+	RemovedPeers json.RawMessage `json:"removed_peers,omitempty"`
 	Rules        json.RawMessage `json:"rules,omitempty"`
 	NotifyConfig json.RawMessage `json:"notify_config,omitempty"`
 	Pins         json.RawMessage `json:"pins,omitempty"`
@@ -144,6 +146,8 @@ func (s *Store) loadSnapshotLocked(q queryable) (ClusterSnapshot, error) {
 		switch sec {
 		case SectionPeers:
 			snap.Peers = raw
+		case SectionRemovedPeers:
+			snap.RemovedPeers = raw
 		case SectionRules:
 			snap.Rules = raw
 		case SectionNotifyConfig:
@@ -163,9 +167,19 @@ func (s *Store) loadSnapshotLocked(q queryable) (ClusterSnapshot, error) {
 // SaveSection atomically persists one state section, increments cluster version,
 // and returns the full resulting ClusterSnapshot for replication to peers.
 func (s *Store) SaveSection(section string, value any, originNode string) (ClusterSnapshot, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return ClusterSnapshot{}, fmt.Errorf("marshal section %s: %w", section, err)
+	return s.SaveSections(map[string]any{section: value}, originNode)
+}
+
+// SaveSections atomically persists one or more state sections, increments cluster version once,
+// and returns the full resulting ClusterSnapshot for replication to peers.
+func (s *Store) SaveSections(sections map[string]any, originNode string) (ClusterSnapshot, error) {
+	encoded := make(map[string]string, len(sections))
+	for section, value := range sections {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return ClusterSnapshot{}, fmt.Errorf("marshal section %s: %w", section, err)
+		}
+		encoded[section] = string(data)
 	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
@@ -179,12 +193,14 @@ func (s *Store) SaveSection(section string, value any, originNode string) (Clust
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(
-		`INSERT INTO cluster_sections (section, payload, updated_at) VALUES (?, ?, ?)
-		 ON CONFLICT(section) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
-		section, string(data), nowStr,
-	); err != nil {
-		return ClusterSnapshot{}, err
+	for section, payload := range encoded {
+		if _, err := tx.Exec(
+			`INSERT INTO cluster_sections (section, payload, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(section) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+			section, payload, nowStr,
+		); err != nil {
+			return ClusterSnapshot{}, err
+		}
 	}
 	if _, err := tx.Exec(
 		`UPDATE cluster_meta SET version = version + 1, updated_at = ?, origin_node = ? WHERE id = 1`,
@@ -240,6 +256,7 @@ func (s *Store) ApplyRemoteSnapshot(incoming ClusterSnapshot) (bool, ClusterSnap
 
 	sections := map[string]json.RawMessage{
 		SectionPeers:        incoming.Peers,
+		SectionRemovedPeers: incoming.RemovedPeers,
 		SectionRules:        incoming.Rules,
 		SectionNotifyConfig: incoming.NotifyConfig,
 		SectionPins:         incoming.Pins,

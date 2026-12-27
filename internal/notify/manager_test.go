@@ -779,3 +779,118 @@ func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestApplySnapshotBroadcastsConfigPinsAndAlerts(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	var onChangeCalls int
+	m.SetOnChange(func(string, any) {
+		onChangeCalls++
+	})
+
+	_, _, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	defer unsub()
+
+	readEvent := func() StreamEvent {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			return ev
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for stream event")
+			return StreamEvent{}
+		}
+	}
+
+	// 1. Config-only change emits "config" event.
+	cfg1 := DefaultConfig()
+	cfg1.NotifyOnNewText = false
+	cfg1.CooldownSeconds = 33
+	cfg1Raw, _ := json.Marshal(cfg1)
+	m.ApplySnapshot(cfg1Raw, nil, nil)
+	ev := readEvent()
+	if ev.Type != "config" || ev.Config == nil || ev.Config.CooldownSeconds != 33 || ev.Config.NotifyOnNewText {
+		t.Fatalf("unexpected config event: %+v", ev)
+	}
+
+	// 2. Pins-only change emits "pins" event.
+	pins1Raw, _ := json.Marshal([]PinnedSession{{Node: "gpu1", Socket: "default", Session: "train"}})
+	m.ApplySnapshot(cfg1Raw, pins1Raw, nil)
+	ev = readEvent()
+	if ev.Type != "pins" || len(ev.Pins) != 1 || ev.Pins[0].Session != "train" || ev.Config != nil {
+		t.Fatalf("unexpected pins event: %+v", ev)
+	}
+
+	// 3. Combined config + pins change carries both.
+	cfg2 := cfg1
+	cfg2.CooldownSeconds = 44
+	cfg2Raw, _ := json.Marshal(cfg2)
+	pins2Raw, _ := json.Marshal([]PinnedSession{
+		{Node: "gpu1", Socket: "default", Session: "train"},
+		{Node: "hub", Socket: "default", Session: "eval"},
+	})
+	m.ApplySnapshot(cfg2Raw, pins2Raw, nil)
+	ev = readEvent()
+	if ev.Type != "pins" || len(ev.Pins) != 2 || ev.Config == nil || ev.Config.CooldownSeconds != 44 {
+		t.Fatalf("unexpected combined pins+config event: %+v", ev)
+	}
+
+	// 4. New replicated alert emits "init" with alerts, unread count, config, and pins.
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	alerts1 := []Alert{{
+		ID:          "al-rep-1",
+		Kind:        KindNeedsAttention,
+		Node:        "gpu1",
+		PaneID:      "%1",
+		SessionName: "train",
+		Body:        "Proceed?",
+		CreatedAt:   now,
+	}}
+	alerts1Raw, _ := json.Marshal(alerts1)
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts1Raw)
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 1 || len(ev.Alerts) != 1 || ev.Alerts[0].ID != "al-rep-1" || ev.Config == nil || len(ev.Pins) != 2 {
+		t.Fatalf("unexpected replicated new-alert init event: %+v", ev)
+	}
+
+	// 5. Identical snapshot does not emit redundant events.
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts1Raw)
+	select {
+	case dup := <-ch:
+		t.Fatalf("unexpected event for identical snapshot: %+v", dup)
+	default:
+	}
+
+	// 6. Remotely acked alert emits "init" updating unread count and acked state.
+	ackedAt := now.Add(time.Second)
+	alerts2 := []Alert{{
+		ID:          "al-rep-1",
+		Kind:        KindNeedsAttention,
+		Node:        "gpu1",
+		PaneID:      "%1",
+		SessionName: "train",
+		Body:        "Proceed?",
+		CreatedAt:   now,
+		Acked:       true,
+		AckedAt:     &ackedAt,
+	}}
+	alerts2Raw, _ := json.Marshal(alerts2)
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts2Raw)
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 0 || len(ev.Alerts) != 1 || !ev.Alerts[0].Acked {
+		t.Fatalf("unexpected replicated ack init event: %+v", ev)
+	}
+
+	// 7. Remotely cleared alerts emit "init" with empty alerts slice.
+	m.ApplySnapshot(cfg2Raw, pins2Raw, []byte(`[]`))
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 0 || len(ev.Alerts) != 0 {
+		t.Fatalf("unexpected replicated clear init event: %+v", ev)
+	}
+
+	if onChangeCalls != 0 {
+		t.Fatalf("ApplySnapshot must never invoke onChange, got %d calls", onChangeCalls)
+	}
+}

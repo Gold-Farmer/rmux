@@ -141,11 +141,14 @@ type Aggregator struct {
 	mu               sync.RWMutex
 	persistMu        sync.Mutex
 	localLLMEnabled  bool
+	selfPeer         *PeerConfig
 	peers            map[string]*peerRuntime
+	removedPeers     map[string]struct{}
 	subs             map[chan HubEvent]struct{}
 	localSubs        map[chan HubEvent]struct{}
 	ctx              context.Context
 	onPeersChange    func([]PeerConfig)
+	onPeerDirChange  func([]PeerConfig, []string)
 	getClusterSnap   func() (store.ClusterSnapshot, error)
 	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
 }
@@ -195,12 +198,15 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		terminalPingInterval: defaultTerminalPingInterval,
 		collector:            sysinfo.NewCollector(),
 		peers:                make(map[string]*peerRuntime),
+		removedPeers:         make(map[string]struct{}),
 		subs:      make(map[chan HubEvent]struct{}),
 		localSubs: make(map[chan HubEvent]struct{}),
 	}
 }
 
 // Start launches the local watcher event forwarder and connects to all configured peers.
+// Startup peer loading is treated as bootstrap configuration so it does not advance
+// the local cluster version before peer recovery completes.
 func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error {
 	a.ctx = ctx
 
@@ -212,7 +218,7 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 				return fmt.Errorf("parse peers file %s: %w", a.peersFile, err)
 			}
 			for _, p := range filePeers {
-				_ = a.UpsertPeer(p, false)
+				_ = a.upsertPeerInternal(p, false, false)
 			}
 		} else if err != nil && !os.IsNotExist(err) {
 			return err
@@ -220,7 +226,7 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 	}
 
 	for _, p := range initialPeers {
-		if err := a.UpsertPeer(p, false); err != nil {
+		if err := a.upsertPeerInternal(p, false, false); err != nil {
 			log.Printf("[hub] invalid initial peer %q: %v", p.Name, err)
 		}
 	}
@@ -426,19 +432,32 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 		cancel: cancel,
 	}
 	a.peers[cfg.Name] = rt
+	if notifyChange && a.removedPeers != nil {
+		delete(a.removedPeers, cfg.Name)
+	}
 	var persistErr error
 	if persist {
 		persistErr = a.persistPeersLocked()
 	}
 	cb := a.onPeersChange
-	var peerSnap []PeerConfig
-	if notifyChange && persistErr == nil && cb != nil {
-		peerSnap = a.exportPeerConfigsLocked()
+	dirCB := a.onPeerDirChange
+	var (
+		peerSnap    []PeerConfig
+		removedSnap []string
+	)
+	if notifyChange && persistErr == nil && (cb != nil || dirCB != nil) {
+		peerSnap = a.exportPeerDirectoryLocked()
+		removedSnap = a.exportRemovedPeersLocked()
 	}
 	a.mu.Unlock()
 
-	if notifyChange && persistErr == nil && cb != nil {
-		cb(peerSnap)
+	if notifyChange && persistErr == nil {
+		if cb != nil {
+			cb(peerSnap)
+		}
+		if dirCB != nil {
+			dirCB(peerSnap, removedSnap)
+		}
 	}
 
 	go a.runPeerLoop(peerCtx, rt)
@@ -464,20 +483,39 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 		delete(a.peers, name)
 		removed = true
 	}
+	if notifyChange {
+		sanitized := sanitizePeerName(name)
+		if sanitized != "" && sanitized != a.localName {
+			if a.removedPeers == nil {
+				a.removedPeers = make(map[string]struct{})
+			}
+			a.removedPeers[sanitized] = struct{}{}
+		}
+	}
 	var err error
 	if persist {
 		err = a.persistPeersLocked()
 	}
 	cb := a.onPeersChange
-	var peerSnap []PeerConfig
-	if notifyChange && err == nil && cb != nil {
-		peerSnap = a.exportPeerConfigsLocked()
+	dirCB := a.onPeerDirChange
+	var (
+		peerSnap    []PeerConfig
+		removedSnap []string
+	)
+	if notifyChange && err == nil && (cb != nil || dirCB != nil) {
+		peerSnap = a.exportPeerDirectoryLocked()
+		removedSnap = a.exportRemovedPeersLocked()
 	}
 	a.mu.Unlock()
 
 	if notifyChange {
-		if err == nil && cb != nil {
-			cb(peerSnap)
+		if err == nil {
+			if cb != nil {
+				cb(peerSnap)
+			}
+			if dirCB != nil {
+				dirCB(peerSnap, removedSnap)
+			}
 		}
 		a.persistMu.Unlock()
 		a.broadcast(HubEvent{

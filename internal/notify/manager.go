@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -133,21 +134,45 @@ func (m *Manager) SetOnChange(fn func(section string, value any)) {
 // ApplySnapshot loads persisted or replicated notify_config, pins, and alerts
 // into memory without triggering onChange, and broadcasts updated state to subscribers.
 func (m *Manager) ApplySnapshot(cfgRaw, pinsRaw, alertsRaw []byte) {
+	var (
+		hasCfg    bool
+		loadedCfg Config
+		ignoreRe  *regexp.Regexp
+		onlyRe    *regexp.Regexp
+	)
 	if len(cfgRaw) > 0 {
-		var loaded Config
-		if err := json.Unmarshal(cfgRaw, &loaded); err == nil {
-			_ = m.applyConfig(loaded, false)
+		var cfg Config
+		if err := json.Unmarshal(cfgRaw, &cfg); err == nil {
+			if cfg.CooldownSeconds < 0 {
+				cfg.CooldownSeconds = 0
+			}
+			if cfg.MinNewChars < 1 {
+				cfg.MinNewChars = 1
+			}
+			var compileErr error
+			if strings.TrimSpace(cfg.IgnoreSessionRegex) != "" {
+				ignoreRe, compileErr = regexp.Compile(cfg.IgnoreSessionRegex)
+			}
+			if compileErr == nil && strings.TrimSpace(cfg.OnlySessionRegex) != "" {
+				onlyRe, compileErr = regexp.Compile(cfg.OnlySessionRegex)
+			}
+			if compileErr == nil {
+				hasCfg = true
+				loadedCfg = cfg
+			}
 		}
 	}
 
-	m.mu.Lock()
-	var pinsChanged bool
+	var (
+		hasPins    bool
+		loadedPins []PinnedSession
+	)
 	if len(pinsRaw) > 0 {
-		var loadedPins []PinnedSession
-		if err := json.Unmarshal(pinsRaw, &loadedPins); err == nil {
-			seen := make(map[string]struct{}, len(loadedPins))
-			next := make([]PinnedSession, 0, len(loadedPins))
-			for _, p := range loadedPins {
+		var rawPins []PinnedSession
+		if err := json.Unmarshal(pinsRaw, &rawPins); err == nil {
+			seen := make(map[string]struct{}, len(rawPins))
+			next := make([]PinnedSession, 0, len(rawPins))
+			for _, p := range rawPins {
 				np, ok := normalizePin(p)
 				if !ok {
 					continue
@@ -159,30 +184,113 @@ func (m *Manager) ApplySnapshot(cfgRaw, pinsRaw, alertsRaw []byte) {
 				seen[k] = struct{}{}
 				next = append(next, np)
 			}
-			m.pins = next
-			pinsChanged = true
+			hasPins = true
+			loadedPins = next
 		}
 	}
+
+	var (
+		hasAlerts    bool
+		loadedAlerts []Alert
+	)
 	if len(alertsRaw) > 0 {
-		var loadedAlerts []Alert
-		if err := json.Unmarshal(alertsRaw, &loadedAlerts); err == nil {
-			if len(loadedAlerts) > m.maxHistory {
-				loadedAlerts = loadedAlerts[:m.maxHistory]
+		var rawAlerts []Alert
+		if err := json.Unmarshal(alertsRaw, &rawAlerts); err == nil {
+			if len(rawAlerts) > m.maxHistory {
+				rawAlerts = rawAlerts[:m.maxHistory]
 			}
-			m.alerts = loadedAlerts
+			hasAlerts = true
+			loadedAlerts = rawAlerts
 		}
 	}
-	if pinsChanged {
-		pinsCopy := make([]PinnedSession, len(m.pins))
-		copy(pinsCopy, m.pins)
-		m.broadcastLocked(StreamEvent{
-			Type:        "pins",
-			Timestamp:   time.Now(),
-			UnreadCount: m.unreadCountLocked(),
-			Pins:        pinsCopy,
-		})
+
+	m.mu.Lock()
+	var cfgChanged, pinsChanged, alertsChanged bool
+	if hasCfg {
+		cfgChanged = m.cfg != loadedCfg
+		m.cfg = loadedCfg
+		m.ignoreRe = ignoreRe
+		m.onlyRe = onlyRe
+	}
+	if hasPins {
+		pinsChanged = !pinsEqual(m.pins, loadedPins)
+		m.pins = loadedPins
+	}
+	if hasAlerts {
+		alertsChanged = !alertsEqual(m.alerts, loadedAlerts)
+		m.alerts = loadedAlerts
+	}
+	if alertsChanged || pinsChanged || cfgChanged {
+		now := time.Now()
+		unread := m.unreadCountLocked()
+		cfgCopy := m.cfg
+		switch {
+		case alertsChanged:
+			alertsCopy := make([]Alert, len(m.alerts))
+			copy(alertsCopy, m.alerts)
+			pinsCopy := make([]PinnedSession, len(m.pins))
+			copy(pinsCopy, m.pins)
+			m.broadcastLocked(StreamEvent{
+				Type:        "init",
+				Timestamp:   now,
+				Alerts:      alertsCopy,
+				UnreadCount: unread,
+				Config:      &cfgCopy,
+				Pins:        pinsCopy,
+			})
+		case pinsChanged:
+			pinsCopy := make([]PinnedSession, len(m.pins))
+			copy(pinsCopy, m.pins)
+			ev := StreamEvent{
+				Type:        "pins",
+				Timestamp:   now,
+				UnreadCount: unread,
+				Pins:        pinsCopy,
+			}
+			if cfgChanged {
+				ev.Config = &cfgCopy
+			}
+			m.broadcastLocked(ev)
+		case cfgChanged:
+			m.broadcastLocked(StreamEvent{
+				Type:        "config",
+				Timestamp:   now,
+				UnreadCount: unread,
+				Config:      &cfgCopy,
+			})
+		}
 	}
 	m.mu.Unlock()
+}
+
+func pinsEqual(a, b []PinnedSession) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Node != b[i].Node ||
+			a[i].Socket != b[i].Socket ||
+			a[i].Session != b[i].Session ||
+			!a[i].PinnedAt.Equal(b[i].PinnedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func alertsEqual(a, b []Alert) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	aj, errA := json.Marshal(a)
+	bj, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(aj, bj)
 }
 
 func NewManager(maxHistory int, configFile string) (*Manager, error) {
