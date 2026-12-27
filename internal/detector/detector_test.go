@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
 
 func TestEvaluateRules(t *testing.T) {
@@ -248,6 +251,130 @@ func TestAutoReplyDeduplication(t *testing.T) {
 	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]")
 	if reply == nil || reply.ID != "r-yn" {
 		t.Fatalf("reappeared prompt: got reply %+v, want r-yn", reply)
+	}
+}
+
+func TestLLMResultInvalidatedByNewOutput(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		started <- struct{}{}
+		if n == 1 {
+			<-release
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]string{
+						"content": `{"status":"needs_attention","reason":"stale prompt","suggested_actions":["y"]}`,
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	clf := NewLLMClassifier(srv.URL, "test-key", "test-model", 5*time.Second)
+	w := NewWatcher(tmux.NewServerManager("tmux", "", ""), clf, nil, "", time.Second, time.Hour, time.Hour, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.ctx = ctx
+
+	ch, unsub := w.Subscribe()
+	defer unsub()
+
+	pane := tmux.Pane{PaneID: "%0", SessionName: "work", WindowName: "agent", CurrentCommand: "claude"}
+	output := "Ready to deploy?"
+	hash := hashText(output)
+	tr := &paneTracker{
+		state: PaneState{
+			Pane:   pane,
+			Status: StatusIdle,
+		},
+		contentHash:     hash,
+		outputSeq:       1,
+		llmInFlightHash: hash,
+		llmInFlightSeq:  1,
+	}
+	w.mu.Lock()
+	w.trackers["%0"] = tr
+	w.mu.Unlock()
+
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		w.runLLMAsync(ctx, pane, output, hash, 1)
+	}()
+
+	<-started
+
+	// New output arrives before the LLM request finishes; contentHash has not changed yet.
+	w.onControlOutput(tmux.ControlOutputEvent{PaneID: "%0", ReceivedAt: time.Now()})
+	// Drain the running snapshot broadcast caused by onControlOutput.
+	select {
+	case ev := <-ch:
+		if ev.Type != "snapshot" {
+			t.Fatalf("expected running snapshot, got %q", ev.Type)
+		}
+	default:
+		t.Fatalf("expected running snapshot from onControlOutput")
+	}
+
+	close(release)
+	<-done1
+
+	w.mu.RLock()
+	st := tr.state
+	gotSeq := tr.outputSeq
+	gotAssessment := tr.llmAssessment
+	gotInFlightHash := tr.llmInFlightHash
+	gotInFlightSeq := tr.llmInFlightSeq
+	gotCheckedHash := tr.llmCheckedHash
+	w.mu.RUnlock()
+
+	if st.Status != StatusRunning {
+		t.Fatalf("stale LLM result overwrote running status: got %q (reason %q)", st.Status, st.Reason)
+	}
+	if len(st.SuggestedActions) != 0 {
+		t.Fatalf("stale LLM result restored suggested actions: %+v", st.SuggestedActions)
+	}
+	if gotAssessment != nil || gotInFlightHash != "" || gotInFlightSeq != 0 || gotCheckedHash != "" {
+		t.Fatalf("unexpected tracker LLM state after stale result: assessment=%v inFlight=(%q,%d) checked=%q",
+			gotAssessment, gotInFlightHash, gotInFlightSeq, gotCheckedHash)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("expected no events from stale LLM result, got %+v", ev)
+	default:
+	}
+
+	// Clean up timers armed by onControlOutput before testing the fresh request path.
+	w.mu.Lock()
+	if tr.settleTimer != nil {
+		tr.settleTimer.Stop()
+	}
+	if tr.llmTimer != nil {
+		tr.llmTimer.Stop()
+	}
+	tr.llmInFlightHash = hash
+	tr.llmInFlightSeq = gotSeq
+	w.mu.Unlock()
+
+	// Fresh request matching the current outputSeq must be applied.
+	w.runLLMAsync(ctx, pane, output, hash, gotSeq)
+	<-started
+
+	w.mu.RLock()
+	freshStatus := tr.state.Status
+	freshChecked := tr.llmCheckedHash
+	w.mu.RUnlock()
+	if freshStatus != StatusNeedsAttention || freshChecked != hash {
+		t.Fatalf("fresh LLM result not applied: status=%q checked=%q (want needs_attention, %q)",
+			freshStatus, freshChecked, hash)
 	}
 }
 

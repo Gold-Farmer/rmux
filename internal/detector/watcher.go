@@ -58,14 +58,16 @@ func (e Event) MarshalJSON() ([]byte, error) {
 }
 
 type paneTracker struct {
-	state             PaneState
-	contentHash       string
-	lastChangedAt     time.Time
-	hadActivity       bool
-	settleTimer       *time.Timer
-	llmTimer          *time.Timer
-	llmCheckedHash    string
-	llmInFlightHash   string
+	state                  PaneState
+	contentHash            string
+	outputSeq              uint64
+	lastChangedAt          time.Time
+	hadActivity            bool
+	settleTimer            *time.Timer
+	llmTimer               *time.Timer
+	llmCheckedHash         string
+	llmInFlightHash        string
+	llmInFlightSeq         uint64
 	llmAssessment          *Assessment
 	activeAutoReplyRuleID  string
 	activeAutoReplyPattern string
@@ -223,6 +225,7 @@ func (w *Watcher) onControlOutput(ev tmux.ControlOutputEvent) {
 
 	tr.lastChangedAt = now
 	tr.hadActivity = true
+	tr.outputSeq++
 	tr.llmAssessment = nil
 
 	if tr.state.Status != StatusRunning {
@@ -418,7 +421,10 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 	}
 
 	prevStatus := tr.state.Status
-	tr.contentHash = hash
+	if tr.contentHash != hash {
+		tr.outputSeq++
+		tr.contentHash = hash
+	}
 	idleDur := now.Sub(tr.lastChangedAt)
 	recentlyChanged := idleDur < w.settleDelay
 	isQuiet := idleDur >= w.quietThreshold
@@ -506,7 +512,9 @@ func (w *Watcher) maybeTriggerLLM(ctx context.Context, paneID string) {
 		w.mu.Unlock()
 		return
 	}
-	if tr.llmCheckedHash == hash || tr.llmInFlightHash == hash || tr.state.Source == "filter" {
+	if tr.llmCheckedHash == hash ||
+		(tr.llmInFlightHash == hash && tr.llmInFlightSeq == tr.outputSeq) ||
+		tr.state.Source == "filter" {
 		w.mu.Unlock()
 		return
 	}
@@ -514,14 +522,16 @@ func (w *Watcher) maybeTriggerLLM(ctx context.Context, paneID string) {
 		w.mu.Unlock()
 		return
 	}
+	reqSeq := tr.outputSeq
 	tr.llmInFlightHash = hash
+	tr.llmInFlightSeq = reqSeq
 	paneCopy := tr.state.Pane
 	w.mu.Unlock()
 
-	go w.runLLMAsync(ctx, paneCopy, output, hash)
+	go w.runLLMAsync(ctx, paneCopy, output, hash, reqSeq)
 }
 
-func (w *Watcher) runLLMAsync(ctx context.Context, p tmux.Pane, output, hash string) {
+func (w *Watcher) runLLMAsync(ctx context.Context, p tmux.Pane, output, hash string, reqSeq uint64) {
 	select {
 	case w.llmSem <- struct{}{}:
 		defer func() { <-w.llmSem }()
@@ -533,29 +543,39 @@ func (w *Watcher) runLLMAsync(ctx context.Context, p tmux.Pane, output, hash str
 	if err != nil {
 		log.Printf("[watcher] llm classify %s error: %v", p.Target, err)
 		w.mu.Lock()
-		if tr, ok := w.trackers[p.PaneID]; ok && tr.llmInFlightHash == hash {
+		if tr, ok := w.trackers[p.PaneID]; ok && tr.llmInFlightHash == hash && tr.llmInFlightSeq == reqSeq {
 			tr.llmInFlightHash = ""
-			tr.llmCheckedHash = hash
+			tr.llmInFlightSeq = 0
+			if tr.outputSeq == reqSeq {
+				tr.llmCheckedHash = hash
+			}
 		}
 		w.mu.Unlock()
 		return
 	}
 
 	var alertPane *PaneState
+	applied := false
 	w.mu.Lock()
-	if tr, ok := w.trackers[p.PaneID]; ok && tr.contentHash == hash {
-		prevStatus := tr.state.Status
-		tr.llmInFlightHash = ""
-		tr.llmCheckedHash = hash
-		tr.llmAssessment = &assessment
-		tr.state.Status = assessment.Status
-		tr.state.Reason = assessment.Reason
-		tr.state.Source = assessment.Source
-		tr.state.SuggestedActions = assessment.SuggestedActions
-		tr.state.UpdatedAt = time.Now()
-		if prevStatus != assessment.Status && (assessment.Status == StatusNeedsAttention || assessment.Status == StatusError) {
-			cp := tr.state
-			alertPane = &cp
+	if tr, ok := w.trackers[p.PaneID]; ok {
+		if tr.llmInFlightHash == hash && tr.llmInFlightSeq == reqSeq {
+			tr.llmInFlightHash = ""
+			tr.llmInFlightSeq = 0
+		}
+		if tr.outputSeq == reqSeq && tr.contentHash == hash {
+			prevStatus := tr.state.Status
+			tr.llmCheckedHash = hash
+			tr.llmAssessment = &assessment
+			tr.state.Status = assessment.Status
+			tr.state.Reason = assessment.Reason
+			tr.state.Source = assessment.Source
+			tr.state.SuggestedActions = assessment.SuggestedActions
+			tr.state.UpdatedAt = time.Now()
+			applied = true
+			if prevStatus != assessment.Status && (assessment.Status == StatusNeedsAttention || assessment.Status == StatusError) {
+				cp := tr.state
+				alertPane = &cp
+			}
 		}
 	}
 	w.mu.Unlock()
@@ -567,11 +587,13 @@ func (w *Watcher) runLLMAsync(ctx context.Context, p tmux.Pane, output, hash str
 			Pane:      alertPane,
 		})
 	}
-	w.broadcast(Event{
-		Type:      "snapshot",
-		Timestamp: time.Now(),
-		Panes:     w.Snapshot(),
-	})
+	if applied {
+		w.broadcast(Event{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     w.Snapshot(),
+		})
+	}
 }
 
 // Subscribe returns a channel that receives real-time status events.

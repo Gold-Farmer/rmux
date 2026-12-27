@@ -9,6 +9,8 @@
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
     termWS: null,
+    termReconnectTimer: null,
+    termGen: 0,
     term: null,
     fitAddon: null,
     resizeObserver: null,
@@ -262,6 +264,8 @@
     if (state.viewMode !== "terminal") setViewMode("terminal");
     if (state.selectedKey !== match._key) {
       selectPane(match);
+    } else if (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING) {
+      openTerminalWS(match, { resetOnOpen: true });
     }
     return true;
   }
@@ -285,6 +289,7 @@
     state.viewMode = mode;
     localStorage.setItem("rtd_view", mode);
     if (mode === "grid") {
+      closeTerminalWS();
       els.btnViewGrid.classList.add("active");
       els.btnViewTerm.classList.remove("active");
       els.gridView.classList.remove("hidden");
@@ -349,6 +354,13 @@
     ws.onopen = () => {
       node.connected = true;
       updateConnectionHeader();
+      if (state.viewMode === "terminal") {
+        const active = findSelectedPane();
+        if (active && active._node === node &&
+            (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
+          openTerminalWS(active, { resetOnOpen: true });
+        }
+      }
     };
     ws.onclose = () => {
       node.connected = false;
@@ -597,25 +609,43 @@
     state.resizeObserver = ro;
   }
 
-  function selectPane(pane) {
-    state.selectedKey = pane._key;
-    renderPaneList();
-    updateActiveHeader();
+  function clearTermReconnect() {
+    if (state.termReconnectTimer) {
+      clearTimeout(state.termReconnectTimer);
+      state.termReconnectTimer = null;
+    }
+  }
 
-    els.termEmpty.classList.add("hidden");
-    els.termContainer.classList.remove("hidden");
-    ensureTerminal();
-
+  function closeTerminalWS() {
+    state.termGen++;
+    clearTermReconnect();
     if (state.termWS) {
-      try { state.termWS.close(); } catch (_) {}
+      const prev = state.termWS;
       state.termWS = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      try { prev.close(); } catch (_) {}
     }
+  }
 
-    if (state.term) {
-      state.term.reset();
-      state.fitAddon.fit();
-    }
+  function scheduleTermReconnect(paneKey, gen) {
+    clearTermReconnect();
+    state.termReconnectTimer = setTimeout(() => {
+      state.termReconnectTimer = null;
+      if (gen !== state.termGen) return;
+      if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
+      const current = findSelectedPane();
+      if (!current || !state.nodes.includes(current._node) || !current._node.token) return;
+      openTerminalWS(current, { resetOnOpen: true });
+    }, 2500);
+  }
 
+  function openTerminalWS(pane, { resetOnOpen = false } = {}) {
+    closeTerminalWS();
+    const gen = state.termGen;
+    const paneKey = pane._key;
     const url = nodeWSURL(
       pane._node,
       `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`
@@ -625,16 +655,50 @@
     state.termWS = ws;
 
     ws.onopen = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      clearTermReconnect();
+      if (resetOnOpen && state.term && state.fitAddon) {
+        state.term.reset();
+        state.fitAddon.fit();
+      }
       if (state.term) state.term.focus();
     };
     ws.onmessage = (ev) => {
-      if (!state.term) return;
+      if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
       if (ev.data instanceof ArrayBuffer) {
         state.term.write(new Uint8Array(ev.data));
       } else {
         state.term.write(ev.data);
       }
     };
+    ws.onerror = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      try { ws.close(); } catch (_) {}
+    };
+    ws.onclose = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      state.termWS = null;
+      if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
+      if (!state.nodes.includes(pane._node) || !pane._node.token) return;
+      scheduleTermReconnect(paneKey, gen);
+    };
+  }
+
+  function selectPane(pane) {
+    state.selectedKey = pane._key;
+    renderPaneList();
+    updateActiveHeader();
+
+    els.termEmpty.classList.add("hidden");
+    els.termContainer.classList.remove("hidden");
+    ensureTerminal();
+
+    if (state.term) {
+      state.term.reset();
+      state.fitAddon.fit();
+    }
+
+    openTerminalWS(pane, { resetOnOpen: false });
   }
 
   async function sendToPane(node, paneId, payload) {
@@ -740,7 +804,15 @@
       delBtn.textContent = "移除";
       delBtn.onclick = () => {
         if (n.ws) try { n.ws.close(); } catch (_) {}
+        const removedSelected = state.selectedKey && state.selectedKey.startsWith(`${n.id}::`);
         state.nodes = state.nodes.filter((x) => x !== n);
+        if (removedSelected) {
+          state.selectedKey = null;
+          closeTerminalWS();
+          els.termContainer.classList.add("hidden");
+          els.termEmpty.classList.remove("hidden");
+          updateActiveHeader();
+        }
         saveNodesConfig();
         renderNodesList();
         renderAll();
@@ -772,7 +844,13 @@
   }
 
   // Event Bindings
-  els.btnViewTerm.onclick = () => setViewMode("terminal");
+  els.btnViewTerm.onclick = () => {
+    setViewMode("terminal");
+    const current = findSelectedPane();
+    if (current && (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
+      openTerminalWS(current, { resetOnOpen: true });
+    }
+  };
   els.btnViewGrid.onclick = () => setViewMode("grid");
 
   els.searchInput.oninput = () => {
@@ -930,7 +1008,7 @@
       const q = p.socket_name ? `?socket=${encodeURIComponent(p.socket_name)}` : "";
       await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}${q}`, { method: "DELETE" });
       state.selectedKey = null;
-      if (state.termWS) state.termWS.close();
+      closeTerminalWS();
       els.termContainer.classList.add("hidden");
       els.termEmpty.classList.remove("hidden");
       updateActiveHeader();
