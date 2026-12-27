@@ -92,6 +92,7 @@ type peerRuntime struct {
 	cfg          PeerConfig
 	cancel       context.CancelFunc
 	connected    bool
+	readded      bool
 	syncDirty    bool
 	syncErrSeq   uint64
 	syncCh       chan struct{}
@@ -170,6 +171,7 @@ type Aggregator struct {
 	ctx              context.Context
 	onPeersChange    func([]PeerConfig) error
 	onPeerDirChange  func([]PeerConfig, []string) error
+	onPeerResolved   func()
 	onRulesApplied   func()
 	getClusterSnap   func() (store.ClusterSnapshot, error)
 	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
@@ -482,9 +484,10 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 	peerCtx, cancel := context.WithCancel(parentCtx)
 
 	rt := &peerRuntime{
-		cfg:    cfg,
-		cancel: cancel,
-		syncCh: make(chan struct{}, 1),
+		cfg:     cfg,
+		cancel:  cancel,
+		readded: notifyChange,
+		syncCh:  make(chan struct{}, 1),
 	}
 	a.peers[cfg.Name] = rt
 	_, wasRemoved := a.removedPeers[cfg.Name]
@@ -562,13 +565,27 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 		removed = true
 	}
 	sanitized := sanitizePeerName(name)
+	canonical := ""
+	if hadOld && oldRT.hostname != "" {
+		c := sanitizePeerName(oldRT.hostname)
+		if c != "" && c != sanitized && !a.isSelfNodeName(c) {
+			canonical = c
+		}
+	}
 	_, wasRemoved := a.removedPeers[sanitized]
+	_, wasCanonicalRemoved := a.removedPeers[canonical]
 	if notifyChange {
-		if sanitized != "" && sanitized != a.localName {
+		if sanitized != "" && !a.isSelfNodeName(sanitized) {
 			if a.removedPeers == nil {
 				a.removedPeers = make(map[string]struct{})
 			}
 			a.removedPeers[sanitized] = struct{}{}
+		}
+		if canonical != "" {
+			if a.removedPeers == nil {
+				a.removedPeers = make(map[string]struct{})
+			}
+			a.removedPeers[canonical] = struct{}{}
 		}
 	}
 	var err error
@@ -605,6 +622,9 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 			if !wasRemoved && sanitized != "" {
 				delete(a.removedPeers, sanitized)
 			}
+			if !wasCanonicalRemoved && canonical != "" {
+				delete(a.removedPeers, canonical)
+			}
 			if persist {
 				_ = a.persistPeersLocked()
 			}
@@ -627,6 +647,57 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 		oldRT.cancel()
 	}
 	return removed, err
+}
+
+func (a *Aggregator) clearResolvedTombstone(ctx context.Context, rt *peerRuntime, canonical string) {
+	if ctx.Err() != nil {
+		return
+	}
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+
+	a.mu.Lock()
+	cur, ok := a.peers[rt.cfg.Name]
+	if !ok || cur != rt || ctx.Err() != nil {
+		a.mu.Unlock()
+		return
+	}
+	if _, still := a.removedPeers[canonical]; !still {
+		a.mu.Unlock()
+		return
+	}
+	delete(a.removedPeers, canonical)
+	cb := a.onPeersChange
+	dirCB := a.onPeerDirChange
+	var (
+		peerSnap    []PeerConfig
+		removedSnap []string
+	)
+	if cb != nil || dirCB != nil {
+		peerSnap = a.exportPeerDirectoryLocked()
+		removedSnap = a.exportRemovedPeersLocked()
+	}
+	a.mu.Unlock()
+
+	var cbErr error
+	if cb != nil {
+		cbErr = cb(peerSnap)
+	}
+	if cbErr == nil && dirCB != nil {
+		cbErr = dirCB(peerSnap, removedSnap)
+	}
+	if cbErr != nil {
+		log.Printf("[hub] clear canonical tombstone %q for re-added peer %q failed: %v", canonical, rt.cfg.Name, cbErr)
+		a.mu.Lock()
+		if a.removedPeers == nil {
+			a.removedPeers = make(map[string]struct{})
+		}
+		a.removedPeers[canonical] = struct{}{}
+		if cur, ok := a.peers[rt.cfg.Name]; ok && cur == rt {
+			rt.readded = true
+		}
+		a.mu.Unlock()
+	}
 }
 
 func (a *Aggregator) persistPeersLocked() error {
@@ -947,14 +1018,33 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				log.Printf("[hub] replaced duplicate peer alias %q (%s -> node %q) with %q", otherName, other.cfg.BaseURL, info.Hostname, rt.cfg.Name)
 			}
 		}
-		if info.Hostname != "" {
+		hostnameChanged := false
+		if info.Hostname != "" && info.Hostname != rt.hostname {
 			rt.hostname = info.Hostname
+			hostnameChanged = true
 		}
 		if info.InstanceID != "" {
 			rt.instanceID = info.InstanceID
 		}
 		rt.llmEnabled = info.LLMEnabled
+		resolvedCB := a.onPeerResolved
+		var clearCanonical string
+		if rt.readded && info.Hostname != "" {
+			c := sanitizePeerName(info.Hostname)
+			if c != "" && !a.isSelfNodeName(c) {
+				if _, tombstoned := a.removedPeers[c]; tombstoned {
+					clearCanonical = c
+				}
+			}
+			rt.readded = false
+		}
 		a.mu.Unlock()
+		if clearCanonical != "" {
+			go a.clearResolvedTombstone(ctx, rt, clearCanonical)
+		}
+		if hostnameChanged && resolvedCB != nil {
+			go resolvedCB()
+		}
 	}
 
 	wsURL, err := toWSURL(rt.cfg.BaseURL, "/ws/events?scope=local", rt.cfg.Token)

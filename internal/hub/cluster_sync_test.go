@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1904,5 +1905,387 @@ func TestReconcileDeduplicatesPeerAliasByResolvedNodeIdentity(t *testing.T) {
 	}
 	if wsDials.Load() != 0 {
 		t.Fatalf("duplicate peer opened /ws/events %d times", wsDials.Load())
+	}
+}
+
+func TestPeerTombstoneMatchesCanonicalNodeIdentity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Hub A tracks worker as "gpu1" (hostname "worker"); Hub B tracks it as "worker".
+	// Removing "worker" on Hub B replicates a tombstone that must remove "gpu1" on Hub A.
+	stA, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+	hubA := NewAggregator("hub-a", nil, "", nil)
+	hubA.watcher = newFakeLocalWatcher()
+	hubA.ctx = ctx
+	_, cancelGPU := context.WithCancel(ctx)
+	defer cancelGPU()
+	hubA.peers["gpu1"] = &peerRuntime{
+		cfg:       PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		cancel:    cancelGPU,
+		connected: true,
+		hostname:  "worker",
+	}
+	_, applyA := WireClusterStore(stA, "hub-a", hubA, nil, nil)
+
+	stB, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+	hubB := NewAggregator("hub-b", nil, "", nil)
+	hubB.watcher = newFakeLocalWatcher()
+	hubB.ctx = ctx
+	_, cancelW := context.WithCancel(ctx)
+	defer cancelW()
+	hubB.peers["worker"] = &peerRuntime{
+		cfg:       PeerConfig{Name: "worker", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		cancel:    cancelW,
+		connected: true,
+		hostname:  "worker",
+	}
+	WireClusterStore(stB, "hub-b", hubB, nil, nil)
+
+	if err := hubB.RemovePeer("worker"); err != nil {
+		t.Fatalf("hubB.RemovePeer(worker): %v", err)
+	}
+	snapB, err := stB.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("stB.LoadSnapshot: %v", err)
+	}
+	if applied, err := applyA(snapB); err != nil || !applied {
+		t.Fatalf("applyA(snapB) = (%v, %v)", applied, err)
+	}
+	if got := hubA.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("expected hubA to drop alias gpu1 on worker tombstone, got %+v", got)
+	}
+
+	// A later peer mutation on Hub A must not re-export gpu1.
+	if err := hubA.UpsertPeer(PeerConfig{Name: "peer-2", BaseURL: "http://10.0.0.9:7681"}, false); err != nil {
+		t.Fatalf("hubA.UpsertPeer(peer-2): %v", err)
+	}
+	dirA := hubA.ExportPeerDirectory()
+	for _, p := range dirA {
+		if p.Name == "gpu1" || p.NodeName == "worker" {
+			t.Fatalf("removed worker alias resurfaced in hubA directory: %+v", dirA)
+		}
+	}
+
+	// 2. Reverse direction: Hub C removes alias "gpu1" (hostname "worker"); Hub D tracking "worker" must remove it too.
+	stC, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open C: %v", err)
+	}
+	defer stC.Close()
+	hubC := NewAggregator("hub-c", nil, "", nil)
+	hubC.watcher = newFakeLocalWatcher()
+	hubC.ctx = ctx
+	hubC.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		hostname: "worker",
+	}
+	WireClusterStore(stC, "hub-c", hubC, nil, nil)
+	if err := hubC.RemovePeer("gpu1"); err != nil {
+		t.Fatalf("hubC.RemovePeer(gpu1): %v", err)
+	}
+	snapC, _ := stC.LoadSnapshot()
+
+	hubD := NewAggregator("hub-d", nil, "", nil)
+	hubD.watcher = newFakeLocalWatcher()
+	hubD.ctx = ctx
+	hubD.peers["worker"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "worker", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		hostname: "worker",
+	}
+	stD, _ := store.Open(":memory:")
+	defer stD.Close()
+	_, applyD := WireClusterStore(stD, "hub-d", hubD, nil, nil)
+	if applied, err := applyD(snapC); err != nil || !applied {
+		t.Fatalf("applyD(snapC) = (%v, %v)", applied, err)
+	}
+	if got := hubD.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("expected hubD to drop worker on aliased tombstone from hubC, got %+v", got)
+	}
+
+	// 3. Re-adding under alias carrying NodeName="worker" supersedes the canonical "worker" tombstone.
+	hubA.ApplyPeerDirectory(
+		[]PeerConfig{{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok2", NodeName: "worker"}},
+		[]string{"worker"},
+		true,
+	)
+	var found bool
+	for _, p := range hubA.ExportPeerConfigs() {
+		if p.Name == "gpu1" && p.Token == "tok2" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected live alias re-add to supersede canonical tombstone, got %+v", hubA.ExportPeerConfigs())
+	}
+}
+
+func TestReaddedAliasDoesNotSelfDestructAfterHealthResolve(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		healthHits atomic.Int32
+		wsDials    atomic.Int32
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			healthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"hostname": "worker"})
+		case "/ws/events":
+			wsDials.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	nm, _ := notify.NewManager(50, "")
+	hubC := NewAggregator("hub-c", nil, "", nil)
+	hubC.watcher = newFakeLocalWatcher()
+	hubC.ctx = ctx
+	hubC.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: workerSrv.URL},
+		hostname: "worker",
+	}
+	_, applyC := WireClusterStore(st, "hub-c", hubC, nil, nm)
+
+	// 1. Removing alias "gpu1" records both "gpu1" and canonical "worker" tombstones.
+	if err := hubC.RemovePeer("gpu1"); err != nil {
+		t.Fatalf("RemovePeer(gpu1): %v", err)
+	}
+	afterRemove, _ := st.LoadSnapshot()
+	if !strings.Contains(string(afterRemove.RemovedPeers), `"gpu1"`) || !strings.Contains(string(afterRemove.RemovedPeers), `"worker"`) {
+		t.Fatalf("expected both gpu1 and worker tombstones, got %s", string(afterRemove.RemovedPeers))
+	}
+
+	// 2. Re-adding "gpu1" without NodeName resolves hostname="worker" via /api/health.
+	// It must NOT self-destruct and must clear the orphaned "worker" tombstone from SQLite.
+	if err := hubC.UpsertPeer(PeerConfig{Name: "gpu1", BaseURL: workerSrv.URL}, false); err != nil {
+		t.Fatalf("UpsertPeer(gpu1): %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := st.LoadSnapshot()
+		if healthHits.Load() >= 1 && wsDials.Load() >= 1 && string(snap.RemovedPeers) == "[]" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snap, _ := st.LoadSnapshot()
+	if string(snap.RemovedPeers) != "[]" {
+		t.Fatalf("expected orphaned worker tombstone cleared after /api/health, got %s", string(snap.RemovedPeers))
+	}
+	if got := hubC.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "gpu1" {
+		t.Fatalf("re-added gpu1 self-destructed after /api/health: %+v", got)
+	}
+
+	// 3. A newer replicated snapshot still carrying stale removed_peers=["worker"] alongside live "gpu1"
+	// must keep "gpu1" connected and clear "worker".
+	peersJSON, _ := json.Marshal([]PeerConfig{{Name: "gpu1", BaseURL: workerSrv.URL}})
+	pinsJSON, _ := json.Marshal([]notify.PinnedSession{{Node: "worker", Socket: "default", Session: "after-readd"}})
+	if applied, err := applyC(store.ClusterSnapshot{
+		Version:      snap.Version + 1,
+		UpdatedAt:    time.Now().UTC().Add(time.Second),
+		OriginNode:   "hub-d",
+		Peers:        peersJSON,
+		RemovedPeers: json.RawMessage(`["worker"]`),
+		Pins:         pinsJSON,
+	}); err != nil || !applied {
+		t.Fatalf("applyC(stale canonical tombstone) = (%v, %v)", applied, err)
+	}
+	if got := hubC.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "gpu1" {
+		t.Fatalf("gpu1 was dropped by stale canonical tombstone while present in desired: %+v", got)
+	}
+	if rem := hubC.ExportRemovedPeers(); len(rem) != 0 {
+		t.Fatalf("expected stale canonical tombstone cleared, got %+v", rem)
+	}
+	if pins := nm.ListPins(); len(pins) != 1 || pins[0].Node != "gpu1" || pins[0].Session != "after-readd" {
+		t.Fatalf("expected pin translated to gpu1/after-readd, got %+v", pins)
+	}
+
+	// 4. An authoritative removal that omits "gpu1" and tombstones "worker" must still remove "gpu1".
+	if applied, err := applyC(store.ClusterSnapshot{
+		Version:      snap.Version + 2,
+		UpdatedAt:    time.Now().UTC().Add(2 * time.Second),
+		OriginNode:   "hub-d",
+		Peers:        json.RawMessage(`[]`),
+		RemovedPeers: json.RawMessage(`["worker"]`),
+	}); err != nil || !applied {
+		t.Fatalf("applyC(authoritative removal) = (%v, %v)", applied, err)
+	}
+	if got := hubC.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("expected gpu1 dropped on authoritative worker removal, got %+v", got)
+	}
+}
+
+func TestPinnedSessionOwnershipTranslatesAcrossPeerAliases(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	openWired := func(name string) (*store.Store, *Aggregator, *notify.Manager, func(store.ClusterSnapshot) (bool, error)) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		nm, err := notify.NewManager(50, "")
+		if err != nil {
+			t.Fatalf("NewManager(%s): %v", name, err)
+		}
+		ag := NewAggregator(name, nil, "", nil)
+		ag.watcher = newFakeLocalWatcher()
+		ag.ctx = ctx
+		_, apply := WireClusterStore(st, name, ag, nil, nm)
+		return st, ag, nm, apply
+	}
+
+	stWorker, _, nmWorker, applyWorker := openWired("worker")
+	stHub1, hub1, nmHub1, applyHub1 := openWired("hub1")
+	_, hub2, nmHub2, applyHub2 := openWired("hub2")
+
+	hub1.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681"},
+		hostname: "worker",
+	}
+	hub2.peers["ml-box"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "ml-box", BaseURL: "http://10.0.0.5:7681"},
+		hostname: "worker",
+	}
+
+	// 1. Pin created on worker ("train") -> canonical SQLite stores Node="worker".
+	// Translated to "gpu1" on hub1 and "ml-box" on hub2.
+	if _, err := nmWorker.PinSession(notify.PinnedSession{Node: "worker", Socket: "default", Session: "train"}); err != nil {
+		t.Fatalf("worker PinSession(train): %v", err)
+	}
+	wSnap, _ := stWorker.LoadSnapshot()
+	if applied, err := applyHub1(wSnap); err != nil || !applied {
+		t.Fatalf("applyHub1(wSnap) = (%v, %v)", applied, err)
+	}
+	if applied, err := applyHub2(wSnap); err != nil || !applied {
+		t.Fatalf("applyHub2(wSnap) = (%v, %v)", applied, err)
+	}
+	if got := nmHub1.ListPins(); len(got) != 1 || got[0].Node != "gpu1" || got[0].Session != "train" {
+		t.Fatalf("hub1 pins = %+v, want [{Node:gpu1 Session:train}]", got)
+	}
+	if got := nmHub2.ListPins(); len(got) != 1 || got[0].Node != "ml-box" || got[0].Session != "train" {
+		t.Fatalf("hub2 pins = %+v, want [{Node:ml-box Session:train}]", got)
+	}
+
+	// 2. Pin created on hub1 for alias "gpu1" ("eval") -> persisted canonically as Node="worker".
+	// Hub1 keeps "gpu1", worker receives "worker", hub2 receives "ml-box".
+	if _, err := nmHub1.PinSession(notify.PinnedSession{Node: "gpu1", Socket: "default", Session: "eval"}); err != nil {
+		t.Fatalf("hub1 PinSession(eval): %v", err)
+	}
+	h1Snap, _ := stHub1.LoadSnapshot()
+	var dbPins []notify.PinnedSession
+	if err := json.Unmarshal(h1Snap.Pins, &dbPins); err != nil {
+		t.Fatalf("unmarshal hub1 db pins: %v", err)
+	}
+	for _, p := range dbPins {
+		if p.Node != "worker" {
+			t.Fatalf("expected canonical pin ownership Node=worker in SQLite, got %+v", dbPins)
+		}
+	}
+	if applied, err := applyWorker(h1Snap); err != nil || !applied {
+		t.Fatalf("applyWorker(h1Snap) = (%v, %v)", applied, err)
+	}
+	if applied, err := applyHub2(h1Snap); err != nil || !applied {
+		t.Fatalf("applyHub2(h1Snap) = (%v, %v)", applied, err)
+	}
+	if got := nmHub1.ListPins(); len(got) != 2 || got[0].Node != "gpu1" || got[1].Node != "gpu1" {
+		t.Fatalf("hub1 pins after eval = %+v, want both Node=gpu1", got)
+	}
+	if got := nmWorker.ListPins(); len(got) != 2 || got[0].Node != "worker" || got[1].Node != "worker" {
+		t.Fatalf("worker pins after eval = %+v, want both Node=worker", got)
+	}
+	if got := nmHub2.ListPins(); len(got) != 2 || got[0].Node != "ml-box" || got[1].Node != "ml-box" {
+		t.Fatalf("hub2 pins after eval = %+v, want both Node=ml-box", got)
+	}
+
+	// 3. Unpinning "gpu1"/"train" on hub1 removes canonical "worker"/"train" everywhere.
+	if _, err := nmHub1.UnpinSession("gpu1", "default", "train"); err != nil {
+		t.Fatalf("hub1 UnpinSession(train): %v", err)
+	}
+	h1After, _ := stHub1.LoadSnapshot()
+	_, _ = applyWorker(h1After)
+	_, _ = applyHub2(h1After)
+	if got := nmWorker.ListPins(); len(got) != 1 || got[0].Session != "eval" || got[0].Node != "worker" {
+		t.Fatalf("worker pins after unpin = %+v, want only worker/eval", got)
+	}
+	if got := nmHub2.ListPins(); len(got) != 1 || got[0].Session != "eval" || got[0].Node != "ml-box" {
+		t.Fatalf("hub2 pins after unpin = %+v, want only ml-box/eval", got)
+	}
+
+	// 4. Deferred resolution: pin arriving before /api/health resolves alias hostname is re-localized once resolved.
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"hostname": "worker"})
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	stLate, hubLate, nmLate, applyLate := openWired("hub-late")
+	if applied, err := applyLate(h1After); err != nil || !applied {
+		t.Fatalf("applyLate(h1After) = (%v, %v)", applied, err)
+	}
+	beforeVer, _ := stLate.LoadSnapshot()
+	if got := nmLate.ListPins(); len(got) != 1 || got[0].Node != "worker" {
+		t.Fatalf("expected unresolved hubLate pin to stay Node=worker initially, got %+v", got)
+	}
+	if err := hubLate.Start(ctx, []PeerConfig{{Name: "gpu1", BaseURL: workerSrv.URL}}); err != nil {
+		t.Fatalf("hubLate.Start: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := nmLate.ListPins(); len(got) == 1 && got[0].Node == "gpu1" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := nmLate.ListPins(); len(got) != 1 || got[0].Node != "gpu1" || got[0].Session != "eval" {
+		t.Fatalf("expected hubLate pin re-localized to gpu1/eval after /api/health, got %+v", got)
+	}
+	afterVer, _ := stLate.LoadSnapshot()
+	if afterVer.Version != beforeVer.Version {
+		t.Fatalf("re-localization must not bump DB version: before=%d after=%d", beforeVer.Version, afterVer.Version)
 	}
 }
