@@ -599,8 +599,8 @@
           node.alertConfig = ev.config;
           if (activeNode() === node) syncAlertConfigUI();
         }
-        if (ev.type === "init" && Array.isArray(ev.alerts)) {
-          node.alerts = ev.alerts.slice(0, 200);
+        if (ev.type === "init") {
+          node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice(0, 200) : [];
           renderAlertsList();
         } else if (ev.type === "alert" && ev.alert) {
           node.alerts.unshift(ev.alert);

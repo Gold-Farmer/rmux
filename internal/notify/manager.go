@@ -106,7 +106,7 @@ func NewManager(maxHistory int, configFile string) (*Manager, error) {
 			if err := json.Unmarshal(data, &loaded); err != nil {
 				return nil, fmt.Errorf("parse notify config %s: %w", configFile, err)
 			}
-			if err := m.UpdateConfig(loaded); err != nil {
+			if err := m.applyConfig(loaded, false); err != nil {
 				return nil, err
 			}
 		} else if err != nil && !os.IsNotExist(err) {
@@ -123,6 +123,10 @@ func (m *Manager) GetConfig() Config {
 }
 
 func (m *Manager) UpdateConfig(cfg Config) error {
+	return m.applyConfig(cfg, true)
+}
+
+func (m *Manager) applyConfig(cfg Config, persist bool) error {
 	if cfg.CooldownSeconds < 0 {
 		cfg.CooldownSeconds = 0
 	}
@@ -149,20 +153,22 @@ func (m *Manager) UpdateConfig(cfg Config) error {
 	m.onlyRe = onlyRe
 	unread := m.unreadCountLocked()
 	var persistErr error
-	if m.configFile != "" {
+	if persist && m.configFile != "" {
 		if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 			persistErr = os.WriteFile(m.configFile, data, 0644)
 		}
 	}
 	m.mu.Unlock()
 
-	cfgCopy := cfg
-	m.broadcast(StreamEvent{
-		Type:        "config",
-		Timestamp:   time.Now(),
-		UnreadCount: unread,
-		Config:      &cfgCopy,
-	})
+	if persist {
+		cfgCopy := cfg
+		m.broadcast(StreamEvent{
+			Type:        "config",
+			Timestamp:   time.Now(),
+			UnreadCount: unread,
+			Config:      &cfgCopy,
+		})
+	}
 	return persistErr
 }
 

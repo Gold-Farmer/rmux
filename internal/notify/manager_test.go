@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -79,5 +81,52 @@ func TestManagerPublishFilterAndAck(t *testing.T) {
 	_, unread = m.List(true, 10)
 	if unread != 0 {
 		t.Fatalf("expected 0 unread, got %d", unread)
+	}
+}
+
+func TestNewManagerLoadsReadOnlyConfigWithoutRewriting(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "notify.json")
+	raw := `{"notify_on_new_text":true,"cooldown_seconds":-5,"min_new_chars":0,"ignore_session_regex":"^logs-"}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0444); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatalf("Chmod dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0755)
+		_ = os.Chmod(cfgPath, 0644)
+	})
+
+	m, err := NewManager(50, cfgPath)
+	if err != nil {
+		t.Fatalf("NewManager on read-only config failed: %v", err)
+	}
+
+	got := m.GetConfig()
+	if !got.NotifyOnNewText || got.CooldownSeconds != 0 || got.MinNewChars != 1 {
+		t.Fatalf("unexpected normalized config: %+v", got)
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "logs-1", Body: "hello world"}); ok {
+		t.Fatalf("expected loaded ignore_session_regex to filter alert")
+	}
+
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile after load: %v", err)
+	}
+	if string(after) != raw {
+		t.Fatalf("config file was rewritten on load: got %q, want %q", string(after), raw)
+	}
+
+	// Verify invalid regex is still rejected without touching file.
+	badDir := t.TempDir()
+	badPath := filepath.Join(badDir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"ignore_session_regex":"[invalid"}`), 0444); err != nil {
+		t.Fatalf("WriteFile bad config: %v", err)
+	}
+	if _, err := NewManager(50, badPath); err == nil {
+		t.Fatalf("expected NewManager to reject invalid ignore_session_regex")
 	}
 }
