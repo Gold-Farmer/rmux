@@ -372,10 +372,12 @@
 
   const PINS_STORAGE_KEY = "rtmux_pinned_sessions_v1";
 
-  function loadClientPins() {
+  function loadClientPins(fallback = []) {
     try {
-      const raw = JSON.parse(localStorage.getItem(PINS_STORAGE_KEY) || "[]");
-      if (!Array.isArray(raw)) return [];
+      const rawItem = localStorage.getItem(PINS_STORAGE_KEY);
+      if (rawItem === null) return [];
+      const raw = JSON.parse(rawItem);
+      if (!Array.isArray(raw)) return fallback;
       return raw.filter((p) => p && typeof p.session === "string" && p.session.trim() !== "").map((p) => ({
         hub: typeof p.hub === "string" ? p.hub : "",
         node: typeof p.node === "string" ? p.node : "",
@@ -383,7 +385,7 @@
         session: p.session,
       }));
     } catch (_) {
-      return [];
+      return fallback;
     }
   }
 
@@ -447,17 +449,36 @@
     const targetNode = pane.node || node.hostname || "";
     const targetSocket = pane.socket_name || "default";
     const targetSession = pane.session_name;
+
+    // Compute whether pane is currently pinned before reloading latest storage state
     const pinned = isPanePinned(node, pane);
+
+    // Reload latest persisted state to prevent overwriting updates from other tabs, preserving in-memory pins on storage error
+    clientPins = loadClientPins(clientPins);
+
     if (pinned) {
       clientPins = clientPins.filter((p) => !pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession));
     } else {
-      clientPins.push({
-        hub: hubURL,
-        node: targetNode,
-        socket: targetSocket,
-        session: targetSession,
-      });
+      if (!clientPins.some((p) => pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession))) {
+        clientPins.push({
+          hub: hubURL,
+          node: targetNode,
+          socket: targetSocket,
+          session: targetSession,
+        });
+      }
     }
+
+    // Deduplicate pins to maintain clean list
+    const seen = new Set();
+    clientPins = clientPins.filter((p) => {
+      if (!p || typeof p.session !== "string" || p.session.trim() === "") return false;
+      const key = `${p.hub || ""}::${p.node || ""}::${p.socket || "default"}::${p.session}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
     saveClientPins();
     resortPermissionQueue();
     renderAll();
@@ -3226,6 +3247,16 @@
         });
       }
     };
+  });
+
+  window.addEventListener("storage", (e) => {
+    if (e.key === PINS_STORAGE_KEY || e.key === null) {
+      clientPins = loadClientPins();
+      if (typeof resortPermissionQueue === "function") resortPermissionQueue();
+      if (typeof renderAll === "function") renderAll();
+      if (typeof renderAlertsList === "function") renderAlertsList();
+      if (typeof updateActiveHeader === "function") updateActiveHeader();
+    }
   });
 
   setViewMode(state.viewMode);
