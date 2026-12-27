@@ -1,0 +1,862 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/gorilla/websocket"
+)
+
+// PeerConfig configures one remote rtd node to aggregate.
+type PeerConfig struct {
+	Name    string `json:"name"`
+	BaseURL string `json:"base_url"`
+	Token   string `json:"token,omitempty"`
+}
+
+// PeerStatus is the public (token-free) runtime status of a remote peer.
+type PeerStatus struct {
+	Name       string    `json:"name"`
+	BaseURL    string    `json:"base_url"`
+	Hostname   string    `json:"hostname,omitempty"`
+	Connected  bool      `json:"connected"`
+	LLMEnabled bool      `json:"llm_enabled"`
+	PaneCount  int       `json:"pane_count"`
+	LastError  string    `json:"last_error,omitempty"`
+	LastSyncAt time.Time `json:"last_sync_at,omitempty"`
+}
+
+// AggregatedPane extends detector.PaneState with the owning node name and LLM capability.
+type AggregatedPane struct {
+	detector.PaneState
+	Node       string `json:"node"`
+	LLMEnabled bool   `json:"llm_enabled"`
+}
+
+// HubEvent is the unified event pushed by the Hub's /ws/events.
+type HubEvent struct {
+	Type      string           `json:"type"` // "snapshot", "attention", "auto_handled"
+	Timestamp time.Time        `json:"timestamp"`
+	Panes     []AggregatedPane `json:"panes,omitempty"`
+	Pane      *AggregatedPane  `json:"pane,omitempty"`
+	Message   string           `json:"message,omitempty"`
+}
+
+// MarshalJSON ensures snapshot events always include a "panes" JSON array (even when empty),
+// while non-snapshot events omit "panes" when unset.
+func (e HubEvent) MarshalJSON() ([]byte, error) {
+	type eventAlias HubEvent
+	if e.Type == "snapshot" {
+		panes := e.Panes
+		if panes == nil {
+			panes = []AggregatedPane{}
+		}
+		return json.Marshal(struct {
+			eventAlias
+			Panes []AggregatedPane `json:"panes"`
+		}{
+			eventAlias: eventAlias(e),
+			Panes:      panes,
+		})
+	}
+	return json.Marshal(eventAlias(e))
+}
+
+type peerRuntime struct {
+	cfg        PeerConfig
+	cancel     context.CancelFunc
+	connected  bool
+	hostname   string
+	llmEnabled bool
+	lastError  string
+	lastSyncAt time.Time
+	panes      []AggregatedPane
+}
+
+type localWatcher interface {
+	Snapshot() []detector.PaneState
+	Subscribe() (chan detector.Event, func())
+}
+
+const defaultTerminalPingInterval = 25 * time.Second
+
+// Aggregator combines local watcher panes with any number of remote rtd peers
+// into a single unified view and transparently proxies terminal/API calls.
+type Aggregator struct {
+	localName            string
+	watcher              localWatcher
+	peersFile            string
+	httpClient           *http.Client
+	forwardClient        *http.Client
+	wsDialer             *websocket.Dialer
+	terminalPingInterval time.Duration
+
+	mu              sync.RWMutex
+	localLLMEnabled bool
+	peers           map[string]*peerRuntime
+	subs            map[chan HubEvent]struct{}
+	localSubs       map[chan HubEvent]struct{}
+	ctx             context.Context
+}
+
+// SetLocalLLMEnabled records whether this node has an LLM classifier enabled.
+func (a *Aggregator) SetLocalLLMEnabled(enabled bool) {
+	a.mu.Lock()
+	a.localLLMEnabled = enabled
+	a.mu.Unlock()
+}
+
+func (a *Aggregator) isLocalLLMEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.localLLMEnabled
+}
+
+func NewAggregator(localName string, watcher *detector.Watcher, peersFile string, clientTLS *tls.Config) *Aggregator {
+	if localName == "" {
+		localName = "local"
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if clientTLS != nil {
+		transport.TLSClientConfig = clientTLS
+	}
+	dialer := *websocket.DefaultDialer
+	if clientTLS != nil {
+		dialer.TLSClientConfig = clientTLS
+	}
+	return &Aggregator{
+		localName: localName,
+		watcher:   watcher,
+		peersFile: peersFile,
+		httpClient: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: transport,
+		},
+		forwardClient: &http.Client{
+			Timeout:   0,
+			Transport: transport,
+		},
+		wsDialer:             &dialer,
+		terminalPingInterval: defaultTerminalPingInterval,
+		peers:                make(map[string]*peerRuntime),
+		subs:      make(map[chan HubEvent]struct{}),
+		localSubs: make(map[chan HubEvent]struct{}),
+	}
+}
+
+// Start launches the local watcher event forwarder and connects to all configured peers.
+func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error {
+	a.ctx = ctx
+
+	// Load persisted peers file if present
+	if a.peersFile != "" {
+		if data, err := os.ReadFile(a.peersFile); err == nil && len(data) > 0 {
+			var filePeers []PeerConfig
+			if err := json.Unmarshal(data, &filePeers); err != nil {
+				return fmt.Errorf("parse peers file %s: %w", a.peersFile, err)
+			}
+			for _, p := range filePeers {
+				_ = a.UpsertPeer(p, false)
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	for _, p := range initialPeers {
+		if err := a.UpsertPeer(p, false); err != nil {
+			log.Printf("[hub] invalid initial peer %q: %v", p.Name, err)
+		}
+	}
+
+	// Forward local watcher events into the unified Hub broadcast
+	go a.forwardLocalEvents(ctx)
+	return nil
+}
+
+func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
+	ch, cancel := a.watcher.Subscribe()
+	defer cancel()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			switch ev.Type {
+			case "snapshot":
+				a.broadcast(HubEvent{
+					Type:      "snapshot",
+					Timestamp: ev.Timestamp,
+					Panes:     a.Snapshot(),
+				})
+				a.broadcastLocal(HubEvent{
+					Type:      "snapshot",
+					Timestamp: ev.Timestamp,
+					Panes:     a.LocalSnapshot(),
+				})
+			case "attention":
+				if ev.Pane != nil {
+					ap := AggregatedPane{
+						PaneState:  *ev.Pane,
+						Node:       a.localName,
+						LLMEnabled: a.isLocalLLMEnabled(),
+					}
+					hubEv := HubEvent{
+						Type:      "attention",
+						Timestamp: ev.Timestamp,
+						Pane:      &ap,
+					}
+					a.broadcast(hubEv)
+					a.broadcastLocal(hubEv)
+				}
+			case "auto_handled":
+				hubEv := HubEvent{
+					Type:      "auto_handled",
+					Timestamp: ev.Timestamp,
+					Message:   "[" + a.localName + "] " + ev.Message,
+				}
+				a.broadcast(hubEv)
+				a.broadcastLocal(hubEv)
+			}
+		}
+	}
+}
+
+// ParsePeersFlag parses comma-separated specs like:
+//
+//	gpu1=http://100.64.0.2:7681?token=abc,dev2=http://100.64.0.3:7681?token=def
+func ParsePeersFlag(raw string) ([]PeerConfig, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []PeerConfig
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		var name, rawURL string
+		if eq := strings.IndexByte(entry, '='); eq > 0 && !strings.HasPrefix(entry, "http://") && !strings.HasPrefix(entry, "https://") {
+			name = strings.TrimSpace(entry[:eq])
+			rawURL = strings.TrimSpace(entry[eq+1:])
+		} else {
+			rawURL = entry
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("invalid peer URL %q", entry)
+		}
+		q := u.Query()
+		token := q.Get("token")
+		q.Del("token")
+		u.RawQuery = q.Encode()
+		u.Path = strings.TrimRight(u.Path, "/")
+		if name == "" {
+			name = u.Hostname()
+		}
+		out = append(out, PeerConfig{
+			Name:    sanitizePeerName(name),
+			BaseURL: u.String(),
+			Token:   token,
+		})
+	}
+	return out, nil
+}
+
+func sanitizePeerName(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, " ", "-")
+	s = strings.ReplaceAll(s, ":", "-")
+	s = strings.ReplaceAll(s, "/", "-")
+	s = strings.ReplaceAll(s, "@", "")
+	return s
+}
+
+// QualifyPeerPaneID prefixes a remote peer's pane ID with "@<peerName>/".
+// "/" cannot appear in POSIX tmux socket names, avoiding collisions with local
+// socket-qualified IDs such as "@work:%0".
+func QualifyPeerPaneID(peerName, remotePaneID string) string {
+	return "@" + peerName + "/" + remotePaneID
+}
+
+// SplitNodePaneID parses "@<peerName>/<remotePaneID>".
+func SplitNodePaneID(id string) (peerName string, remotePaneID string, isRemote bool) {
+	if !strings.HasPrefix(id, "@") {
+		return "", id, false
+	}
+	rest := id[1:]
+	idx := strings.IndexByte(rest, '/')
+	if idx <= 0 || idx+1 >= len(rest) {
+		return "", id, false
+	}
+	return rest[:idx], rest[idx+1:], true
+}
+
+// UpsertPeer adds or updates a remote rtd peer and starts its live /ws/events subscriber.
+func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
+	cfg.Name = sanitizePeerName(cfg.Name)
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if cfg.Name == "" || cfg.Name == a.localName {
+		return fmt.Errorf("invalid peer name %q", cfg.Name)
+	}
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid peer base_url %q", cfg.BaseURL)
+	}
+
+	a.mu.Lock()
+	if old, exists := a.peers[cfg.Name]; exists {
+		if old.cfg == cfg && old.connected {
+			var persistErr error
+			if persist {
+				persistErr = a.persistPeersLocked()
+			}
+			a.mu.Unlock()
+			return persistErr
+		}
+		if old.cancel != nil {
+			old.cancel()
+		}
+	}
+
+	parentCtx := a.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	peerCtx, cancel := context.WithCancel(parentCtx)
+
+	rt := &peerRuntime{
+		cfg:    cfg,
+		cancel: cancel,
+	}
+	a.peers[cfg.Name] = rt
+	var persistErr error
+	if persist {
+		persistErr = a.persistPeersLocked()
+	}
+	a.mu.Unlock()
+
+	go a.runPeerLoop(peerCtx, rt)
+	return persistErr
+}
+
+// RemovePeer disconnects and removes a remote rtd peer.
+func (a *Aggregator) RemovePeer(name string) error {
+	a.mu.Lock()
+	if old, exists := a.peers[name]; exists {
+		if old.cancel != nil {
+			old.cancel()
+		}
+		delete(a.peers, name)
+	}
+	err := a.persistPeersLocked()
+	a.mu.Unlock()
+
+	a.broadcast(HubEvent{
+		Type:      "snapshot",
+		Timestamp: time.Now(),
+		Panes:     a.Snapshot(),
+	})
+	return err
+}
+
+func (a *Aggregator) persistPeersLocked() error {
+	if a.peersFile == "" {
+		return nil
+	}
+	list := make([]PeerConfig, 0, len(a.peers))
+	for _, rt := range a.peers {
+		list = append(list, rt.cfg)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(a.peersFile, data, 0600)
+}
+
+func (a *Aggregator) ListPeers() []PeerStatus {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make([]PeerStatus, 0, len(a.peers))
+	for _, rt := range a.peers {
+		out = append(out, PeerStatus{
+			Name:       rt.cfg.Name,
+			BaseURL:    rt.cfg.BaseURL,
+			Hostname:   rt.hostname,
+			Connected:  rt.connected,
+			LLMEnabled: rt.llmEnabled,
+			PaneCount:  len(rt.panes),
+			LastError:  rt.lastError,
+			LastSyncAt: rt.lastSyncAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
+	backoff := 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := a.connectPeerOnce(ctx, rt)
+		if ctx.Err() != nil {
+			return
+		}
+		a.mu.Lock()
+		rt.connected = false
+		if err != nil {
+			rt.lastError = err.Error()
+		}
+		a.mu.Unlock()
+
+		a.broadcast(HubEvent{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     a.Snapshot(),
+		})
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 10*time.Second {
+				backoff += 2 * time.Second
+			}
+		}
+	}
+}
+
+func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error {
+	// Fetch health/hostname and LLM capability first
+	if info, err := a.fetchPeerHealth(ctx, rt.cfg); err == nil {
+		a.mu.Lock()
+		if info.Hostname != "" {
+			rt.hostname = info.Hostname
+		}
+		rt.llmEnabled = info.LLMEnabled
+		a.mu.Unlock()
+	}
+
+	wsURL, err := toWSURL(rt.cfg.BaseURL, "/ws/events?scope=local", rt.cfg.Token)
+	if err != nil {
+		return err
+	}
+
+	conn, _, err := a.wsDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	a.mu.Lock()
+	rt.connected = true
+	rt.lastError = ""
+	rt.lastSyncAt = time.Now()
+	a.mu.Unlock()
+	log.Printf("[hub] connected to peer %q (%s)", rt.cfg.Name, rt.cfg.BaseURL)
+
+	connDone := make(chan struct{})
+	defer close(connDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-connDone:
+		}
+	}()
+
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		var ev HubEvent
+		if err := json.Unmarshal(msg, &ev); err != nil {
+			continue
+		}
+
+		now := time.Now()
+		switch ev.Type {
+		case "snapshot":
+			a.mu.RLock()
+			peerLLM := rt.llmEnabled
+			a.mu.RUnlock()
+			mapped := make([]AggregatedPane, 0, len(ev.Panes))
+			for _, p := range ev.Panes {
+				if isRemoteAggregatedPane(p) {
+					continue
+				}
+				mapped = append(mapped, a.qualifyPeerPane(rt.cfg.Name, p.PaneState, peerLLM || p.LLMEnabled))
+			}
+			a.mu.Lock()
+			rt.panes = mapped
+			rt.lastSyncAt = now
+			a.mu.Unlock()
+
+			a.broadcast(HubEvent{
+				Type:      "snapshot",
+				Timestamp: now,
+				Panes:     a.Snapshot(),
+			})
+		case "attention":
+			if ev.Pane != nil && !isRemoteAggregatedPane(*ev.Pane) {
+				a.mu.RLock()
+				peerLLM := rt.llmEnabled
+				a.mu.RUnlock()
+				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
+				a.broadcast(HubEvent{
+					Type:      "attention",
+					Timestamp: now,
+					Pane:      &ap,
+				})
+			}
+		case "auto_handled":
+			a.broadcast(HubEvent{
+				Type:      "auto_handled",
+				Timestamp: now,
+				Message:   "[" + rt.cfg.Name + "] " + ev.Message,
+			})
+		}
+	}
+}
+
+func isRemoteAggregatedPane(p AggregatedPane) bool {
+	_, _, isRemote := SplitNodePaneID(p.PaneID)
+	return isRemote
+}
+
+func (a *Aggregator) qualifyPeerPane(peerName string, p detector.PaneState, llmEnabled bool) AggregatedPane {
+	cp := p
+	cp.PaneID = QualifyPeerPaneID(peerName, p.PaneID)
+	cp.Target = peerName + "/" + p.Target
+	return AggregatedPane{
+		PaneState:  cp,
+		Node:       peerName,
+		LLMEnabled: llmEnabled,
+	}
+}
+
+type peerHealth struct {
+	Hostname   string `json:"hostname"`
+	LLMEnabled bool   `json:"llm_enabled"`
+}
+
+func (a *Aggregator) fetchPeerHealth(ctx context.Context, cfg PeerConfig) (peerHealth, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.BaseURL+"/api/health", nil)
+	if err != nil {
+		return peerHealth{}, err
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return peerHealth{}, err
+	}
+	defer resp.Body.Close()
+	var h peerHealth
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<14)).Decode(&h); err != nil {
+		return peerHealth{}, err
+	}
+	return h, nil
+}
+
+// LocalSnapshot returns only local watcher panes, sorted by urgency.
+func (a *Aggregator) LocalSnapshot() []AggregatedPane {
+	local := a.watcher.Snapshot()
+	llmEnabled := a.isLocalLLMEnabled()
+	out := make([]AggregatedPane, 0, len(local))
+	for _, p := range local {
+		out = append(out, AggregatedPane{
+			PaneState:  p,
+			Node:       a.localName,
+			LLMEnabled: llmEnabled,
+		})
+	}
+	sortPanes(out)
+	return out
+}
+
+// Snapshot returns the unified, urgency-sorted pane list across local + all connected remote peers.
+func (a *Aggregator) Snapshot() []AggregatedPane {
+	out := a.LocalSnapshot()
+
+	a.mu.RLock()
+	for _, rt := range a.peers {
+		if rt.connected {
+			out = append(out, rt.panes...)
+		}
+	}
+	a.mu.RUnlock()
+
+	sortPanes(out)
+	return out
+}
+
+func sortPanes(out []AggregatedPane) {
+	sort.Slice(out, func(i, j int) bool {
+		pi := statusPriority(out[i].Status)
+		pj := statusPriority(out[j].Status)
+		if pi != pj {
+			return pi < pj
+		}
+		if out[i].Node != out[j].Node {
+			return out[i].Node < out[j].Node
+		}
+		if out[i].SessionName != out[j].SessionName {
+			return out[i].SessionName < out[j].SessionName
+		}
+		if out[i].WindowIndex != out[j].WindowIndex {
+			return out[i].WindowIndex < out[j].WindowIndex
+		}
+		return out[i].PaneIndex < out[j].PaneIndex
+	})
+}
+
+func statusPriority(s detector.Status) int {
+	switch s {
+	case detector.StatusNeedsAttention:
+		return 0
+	case detector.StatusError:
+		return 1
+	case detector.StatusRunning:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (a *Aggregator) Subscribe() (chan HubEvent, func()) {
+	ch := make(chan HubEvent, 32)
+	a.mu.Lock()
+	a.subs[ch] = struct{}{}
+	a.mu.Unlock()
+	return ch, func() {
+		a.mu.Lock()
+		delete(a.subs, ch)
+		a.mu.Unlock()
+	}
+}
+
+func (a *Aggregator) SubscribeLocal() (chan HubEvent, func()) {
+	ch := make(chan HubEvent, 32)
+	a.mu.Lock()
+	a.localSubs[ch] = struct{}{}
+	a.mu.Unlock()
+	return ch, func() {
+		a.mu.Lock()
+		delete(a.localSubs, ch)
+		a.mu.Unlock()
+	}
+}
+
+func (a *Aggregator) broadcast(ev HubEvent) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	broadcastTo(a.subs, ev)
+}
+
+func (a *Aggregator) broadcastLocal(ev HubEvent) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	broadcastTo(a.localSubs, ev)
+}
+
+func broadcastTo(subs map[chan HubEvent]struct{}, ev HubEvent) {
+	for ch := range subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (a *Aggregator) getPeerConfig(name string) (PeerConfig, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	rt, ok := a.peers[name]
+	if !ok {
+		return PeerConfig{}, false
+	}
+	return rt.cfg, true
+}
+
+// ForwardHTTP forwards a REST API request to a remote peer rtd node.
+func (a *Aggregator) ForwardHTTP(ctx context.Context, peerName, method, pathWithQuery string, body []byte) (int, []byte, error) {
+	cfg, ok := a.getPeerConfig(peerName)
+	if !ok {
+		return http.StatusNotFound, nil, fmt.Errorf("peer %q not found", peerName)
+	}
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, cfg.BaseURL+pathWithQuery, bodyReader)
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	if cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := a.httpClient
+	if isAnalyzeForward(method, pathWithQuery) {
+		client = a.forwardClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return resp.StatusCode, respBytes, err
+}
+
+func isAnalyzeForward(method, pathWithQuery string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	pathOnly := pathWithQuery
+	if idx := strings.IndexByte(pathOnly, '?'); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	return strings.HasPrefix(pathOnly, "/api/panes/") && strings.HasSuffix(pathOnly, "/analyze")
+}
+
+// ProxyTerminalWS transparently bridges a client WebSocket to a remote peer's /ws/terminal.
+func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upgrader websocket.Upgrader, peerName, remotePaneID string) {
+	cfg, ok := a.getPeerConfig(peerName)
+	if !ok {
+		http.Error(w, `{"error":"peer not found"}`, http.StatusNotFound)
+		return
+	}
+
+	peerWSURL, err := toWSURL(cfg.BaseURL, "/ws/terminal?target="+url.QueryEscape(remotePaneID), cfg.Token)
+	if err != nil {
+		http.Error(w, `{"error":"invalid peer url"}`, http.StatusBadGateway)
+		return
+	}
+
+	peerConn, _, err := a.wsDialer.DialContext(r.Context(), peerWSURL, nil)
+	if err != nil {
+		http.Error(w, `{"error":"failed to connect to peer terminal"}`, http.StatusBadGateway)
+		return
+	}
+	defer peerConn.Close()
+
+	clientConn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+
+	var clientWriteMu sync.Mutex
+	writeClient := func(mt int, data []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		_ = clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return clientConn.WriteMessage(mt, data)
+	}
+
+	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// peer -> client
+	go func() {
+		defer wg.Done()
+		defer func() { done <- struct{}{} }()
+		for {
+			mt, data, err := peerConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := writeClient(mt, data); err != nil {
+				return
+			}
+		}
+	}()
+
+	// client -> peer
+	go func() {
+		defer wg.Done()
+		defer func() { done <- struct{}{} }()
+		for {
+			mt, data, err := clientConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := peerConn.WriteMessage(mt, data); err != nil {
+				return
+			}
+		}
+	}()
+
+	defer func() {
+		_ = peerConn.Close()
+		_ = clientConn.Close()
+		wg.Wait()
+	}()
+
+	interval := a.terminalPingInterval
+	if interval <= 0 {
+		interval = defaultTerminalPingInterval
+	}
+	pingTicker := time.NewTicker(interval)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-done:
+			return
+		case <-pingTicker.C:
+			if err := writeClient(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func toWSURL(baseURL, pathAndQuery, token string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	pq, err := url.Parse(pathAndQuery)
+	if err != nil {
+		return "", err
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + pq.Path
+	q := pq.Query()
+	if token != "" {
+		q.Set("token", token)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}

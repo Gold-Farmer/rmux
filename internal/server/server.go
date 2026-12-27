@@ -1,63 +1,97 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/Gold-Farmer/rmux/web"
+	"github.com/gorilla/websocket"
 )
 
 type Server struct {
 	cfg      *config.Config
 	mgr      *tmux.ServerManager
 	watcher  *detector.Watcher
+	hub      *hub.Aggregator
 	rules    *detector.RuleStore
 	hostname string
 	upgrader websocket.Upgrader
 }
 
-func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, rules *detector.RuleStore) *Server {
-	host, _ := os.Hostname()
+func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore) *Server {
+	host := cfg.NodeName
+	if host == "" {
+		host, _ = os.Hostname()
+	}
 	if host == "" {
 		host = "remote-host"
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		mgr:      mgr,
 		watcher:  watcher,
+		hub:      agg,
 		rules:    rules,
 		hostname: host,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 4096,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
 	}
+	s.upgrader = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.checkWSOrigin,
+	}
+	return s
+}
+
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (peer rtd, CLI, native SwiftUI app)
+		return true
+	}
+	if s.cfg.CORSOrigin != "" && origin == s.cfg.CORSOrigin {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+const sessionCookiePrefix = "rtd_session_"
+
+func (s *Server) sessionCookieName() string {
+	sum := sha256.Sum256([]byte("rtd-session-cookie:" + s.cfg.Token))
+	return sessionCookiePrefix + hex.EncodeToString(sum[:6])
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public health check
+	// Public health check & cookie login/logout
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 
-	// Authenticated REST API
+	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
 	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
@@ -70,7 +104,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rules", s.requireAuth(s.handleUpsertRule))
 	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
 
-	// Authenticated WebSockets (pure Control Mode forwarding, zero PTY)
+	// Multi-Host Hub Peer Management & Auto-Registration API
+	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
+	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
+	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
+	mux.HandleFunc("DELETE /api/peers/{name}", s.requireAuth(s.handleDeletePeer))
+
+	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
 	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
 	mux.HandleFunc("GET /ws/terminal", s.requireAuth(s.handleWSTerminal))
 
@@ -81,14 +121,26 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.Handle("/", http.FileServer(http.FS(staticFS)))
 
-	return withCORS(mux)
+	return s.withSecurityHeaders(mux)
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if s.cfg.TLSEnabled() {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if s.cfg.CORSOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -97,18 +149,62 @@ func withCORS(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) sessionCookieValue() string {
+	return base64.RawURLEncoding.EncodeToString([]byte(s.cfg.Token))
+}
+
 func (s *Server) checkToken(r *http.Request) bool {
-	var provided string
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if provided := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); provided != "" {
+			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+		}
 	}
-	if provided == "" {
-		provided = r.URL.Query().Get("token")
+	if provided := r.URL.Query().Get("token"); provided != "" {
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 	}
-	if provided == "" {
-		return false
+	if c, err := r.Cookie(s.sessionCookieName()); err == nil {
+		if provided := strings.TrimSpace(c.Value); provided != "" {
+			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.sessionCookieValue())) == 1
+		}
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+	return false
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.cfg.Token)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.sessionCookieName(),
+		Value:    s.sessionCookieValue(),
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.TLSEnabled() || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   86400 * 30,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.sessionCookieName(),
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.TLSEnabled() || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -126,8 +222,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"service":     "rtd",
 		"mode":        "tmux-control-mode",
+		"tls":         s.cfg.TLSEnabled(),
 		"hostname":    s.hostname,
 		"sockets":     s.mgr.ActiveSockets(),
+		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
 	})
 }
@@ -138,20 +236,43 @@ func (s *Server) handleListPanes(w http.ResponseWriter, r *http.Request) {
 		"hostname":    s.hostname,
 		"mode":        "tmux-control-mode",
 		"sockets":     s.mgr.ActiveSockets(),
+		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
-		"panes":       s.watcher.Snapshot(),
+		"panes":       s.hub.Snapshot(),
 	})
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Socket  string `json:"socket"`
-		Name    string `json:"name"`
-		Dir     string `json:"dir"`
-		Command string `json:"command"`
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	var req struct {
+		Node    string `json:"node,omitempty"`
+		Socket  string `json:"socket,omitempty"`
+		Name    string `json:"name"`
+		Dir     string `json:"dir,omitempty"`
+		Command string `json:"command,omitempty"`
+	}
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if req.Node != "" && req.Node != s.hostname {
+		peerName := req.Node
+		req.Node = ""
+		forwardBody, err := json.Marshal(req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode request failed"})
+			return
+		}
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/sessions", forwardBody)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
 		return
 	}
 	if err := s.mgr.NewSession(r.Context(), req.Socket, req.Name, req.Dir, req.Command); err != nil {
@@ -167,7 +288,21 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session name is required"})
 		return
 	}
+	nodeName := strings.TrimSpace(r.URL.Query().Get("node"))
 	socketName := strings.TrimSpace(r.URL.Query().Get("socket"))
+	if nodeName != "" && nodeName != s.hostname {
+		p := "/api/sessions/" + url.PathEscape(name)
+		if socketName != "" {
+			p += "?socket=" + url.QueryEscape(socketName)
+		}
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), nodeName, http.MethodDelete, p, nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
+	}
 	if err := s.mgr.KillSession(r.Context(), socketName, name); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -181,16 +316,30 @@ func (s *Server) handleSendToPane(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
 		return
 	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read body failed"})
+		return
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/panes/"+url.PathEscape(remoteID)+"/send", rawBody)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
+	}
+
 	var req struct {
 		Text  string `json:"text"`
 		Enter bool   `json:"enter"`
 		Key   string `json:"key"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	var err error
 	if req.Key != "" {
 		err = s.mgr.SendSpecialKey(r.Context(), paneID, req.Key)
 	} else {
@@ -207,6 +356,15 @@ func (s *Server) handleAnalyzePane(w http.ResponseWriter, r *http.Request) {
 	paneID := strings.TrimSpace(r.PathValue("id"))
 	if paneID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
+		return
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/panes/"+url.PathEscape(remoteID)+"/analyze", nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
 		return
 	}
 	state, err := s.watcher.AnalyzeNow(r.Context(), paneID)
@@ -226,6 +384,16 @@ func (s *Server) handleCapturePane(w http.ResponseWriter, r *http.Request) {
 	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
 	if lines <= 0 || lines > 2000 {
 		lines = 100
+	}
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		p := "/api/panes/" + url.PathEscape(remoteID) + "/capture?lines=" + strconv.Itoa(lines)
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodGet, p, nil)
+		if ferr != nil {
+			writeJSON(w, status, map[string]string{"error": ferr.Error()})
+			return
+		}
+		writeRawJSON(w, status, respBytes)
+		return
 	}
 	out, err := s.mgr.CapturePane(r.Context(), paneID, lines, false)
 	if err != nil {
@@ -274,6 +442,62 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
+	var cfg hub.PeerConfig
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.hub.UpsertPeer(cfg, true); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
+func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
+	var req hub.RegisterRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	baseURL, err := hub.ResolveRemotePeerURL(req, r.RemoteAddr)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	tok := req.Token
+	if tok == "" {
+		tok = s.cfg.Token
+	}
+	if err := s.hub.UpsertPeer(hub.PeerConfig{
+		Name:    req.Name,
+		BaseURL: baseURL,
+		Token:   tok,
+	}, false); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL})
+}
+
+func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "peer name is required"})
+		return
+	}
+	if err := s.hub.RemovePeer(name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
+}
+
 func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -281,13 +505,24 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	ch, cancel := s.watcher.Subscribe()
+	var (
+		ch     chan hub.HubEvent
+		cancel func()
+		panes  []hub.AggregatedPane
+	)
+	if r.URL.Query().Get("scope") == "local" {
+		ch, cancel = s.hub.SubscribeLocal()
+		panes = s.hub.LocalSnapshot()
+	} else {
+		ch, cancel = s.hub.Subscribe()
+		panes = s.hub.Snapshot()
+	}
 	defer cancel()
 
-	initEvent := detector.Event{
+	initEvent := hub.HubEvent{
 		Type:      "snapshot",
 		Timestamp: time.Now(),
-		Panes:     s.watcher.Snapshot(),
+		Panes:     panes,
 	}
 	if err := conn.WriteJSON(initEvent); err != nil {
 		return
@@ -330,10 +565,6 @@ type termControlMsg struct {
 	Rows uint16 `json:"rows"`
 }
 
-// handleWSTerminal is a pure Control Mode forwarder (ZERO PTY, ZERO extra tmux attach):
-//  1. Hydrates the client's terminal with `capture-pane -e -p -t <pane> -S -150`
-//  2. Streams live `%output` bytes pushed by tmux server directly to WebSocket
-//  3. Forwards client keystrokes back to tmux server via `send-keys -H`
 func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	paneID := strings.TrimSpace(r.URL.Query().Get("target"))
 	if paneID == "" {
@@ -341,6 +572,12 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	if paneID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target pane id query param required"})
+		return
+	}
+
+	// Transparently proxy WebSocket terminal to remote peer rtd if target is @<peer>/<pane>
+	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		s.hub.ProxyTerminalWS(w, r, s.upgrader, peerName, remoteID)
 		return
 	}
 
@@ -374,7 +611,6 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 	done := make(chan struct{})
 
-	// 2. WebSocket -> tmux Control Mode (`send-keys -H`)
 	go func() {
 		defer close(done)
 		for {
@@ -397,7 +633,6 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer pingTicker.Stop()
 
-	// 3. tmux Control Mode `%output` -> WebSocket
 	for {
 		select {
 		case <-done:
@@ -492,4 +727,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
 }

@@ -56,6 +56,11 @@
     quickReplyForm: document.getElementById("quick-reply-form"),
     quickReplyInput: document.getElementById("quick-reply-input"),
     authModal: document.getElementById("auth-modal"),
+    hubPeersList: document.getElementById("hub-peers-list"),
+    hubPeerForm: document.getElementById("hub-peer-form"),
+    peerNameInput: document.getElementById("peer-name-input"),
+    peerUrlInput: document.getElementById("peer-url-input"),
+    peerTokenInput: document.getElementById("peer-token-input"),
     nodesList: document.getElementById("nodes-list"),
     authForm: document.getElementById("auth-form"),
     nodeUrlInput: document.getElementById("node-url-input"),
@@ -118,19 +123,26 @@
     return `${wsBase}${path}`;
   }
 
+  function isSameOrigin(node) {
+    return normalizeBaseURL(node.baseURL) === location.origin;
+  }
+
   async function nodeAPI(node, path, opts = {}) {
+    const { skipAuthModal = false, ...fetchOpts } = opts;
     const base = normalizeBaseURL(node.baseURL);
-    const headers = Object.assign(
-      { Authorization: `Bearer ${node.token}` },
-      opts.headers || {}
-    );
-    if (opts.body && typeof opts.body !== "string") {
-      headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(opts.body);
+    const headers = Object.assign({}, fetchOpts.headers || {});
+    if (node.token) {
+      headers.Authorization = `Bearer ${node.token}`;
     }
-    const res = await fetch(`${base}${path}`, Object.assign({}, opts, { headers }));
+    if (fetchOpts.body && typeof fetchOpts.body !== "string") {
+      headers["Content-Type"] = "application/json";
+      fetchOpts.body = JSON.stringify(fetchOpts.body);
+    }
+    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, fetchOpts, { headers }));
     if (res.status === 401) {
-      showAuthModal();
+      node.connected = false;
+      updateConnectionHeader();
+      if (!skipAuthModal) showAuthModal();
       const err = new Error("unauthorized");
       err.status = 401;
       throw err;
@@ -229,7 +241,7 @@
         list.push(Object.assign({}, p, {
           _node: n,
           _key: `${n.id}::${p.pane_id}`,
-          _host: n.hostname || n.baseURL,
+          _host: p.node || n.hostname || n.baseURL,
         }));
       }
     }
@@ -356,6 +368,23 @@
     if (!isRetry) node.retryAttempts = 0;
     if (!node.token || !state.nodes.includes(node)) return;
     try {
+      // Exchange token for an HttpOnly; SameSite=Strict cookie on same-origin Hub
+      // so WebSockets never need ?token= in URL query strings.
+      if (isSameOrigin(node) && node.token) {
+        const loginRes = await fetch("/api/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: node.token }),
+        });
+        if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+        if (loginRes.status === 401) {
+          node.connected = false;
+          updateConnectionHeader();
+          showAuthModal();
+          return;
+        }
+      }
       const data = await nodeAPI(node, "/api/panes");
       if (!state.nodes.includes(node) || node.connectGen !== gen) return;
       clearNodeRetry(node);
@@ -411,7 +440,10 @@
   function connectNodeWS(node) {
     closeNodeWS(node);
     if (!state.nodes.includes(node) || !node.token) return;
-    const ws = new WebSocket(nodeWSURL(node, `/ws/events?token=${encodeURIComponent(node.token)}`));
+    const wsPath = isSameOrigin(node)
+      ? "/ws/events"
+      : `/ws/events?token=${encodeURIComponent(node.token)}`;
+    const ws = new WebSocket(nodeWSURL(node, wsPath));
     node.ws = ws;
 
     ws.onopen = () => {
@@ -504,7 +536,8 @@
   }
 
   function paneTitleHTML(p, multiHost) {
-    const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const hasRemoteNode = p.node && p._node && p.node !== p._node.hostname;
+    const hostPrefix = (multiHost || hasRemoteNode) ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
     const sockPrefix = p.socket_name && p.socket_name !== "default"
       ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
       : "";
@@ -642,7 +675,8 @@
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
     els.btnKillSession.classList.remove("hidden");
-    if (p._node.llmEnabled) {
+    const paneLLMEnabled = p.llm_enabled !== undefined ? !!p.llm_enabled : !!(p._node && p._node.llmEnabled);
+    if (paneLLMEnabled) {
       els.btnAnalyze.classList.remove("hidden");
     } else {
       els.btnAnalyze.classList.add("hidden");
@@ -735,10 +769,10 @@
     closeTerminalWS();
     const gen = state.termGen;
     const paneKey = pane._key;
-    const url = nodeWSURL(
-      pane._node,
-      `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`
-    );
+    const termPath = isSameOrigin(pane._node)
+      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}`
+      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`;
+    const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     state.termWS = ws;
@@ -914,12 +948,48 @@
     }
   }
 
+  async function refreshHubPeersList() {
+    const node = activeNode();
+    if (!node || !node.token || !node.connected) {
+      els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">连接 Hub 后可管理远端汇总机器</div>`;
+      return;
+    }
+    try {
+      const data = await nodeAPI(node, "/api/peers", { skipAuthModal: true });
+      const peers = data.peers || [];
+      if (peers.length === 0) {
+        els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">当前仅监控本机，可在下方添加远端 rtd 机器汇总。</div>`;
+        return;
+      }
+      els.hubPeersList.innerHTML = "";
+      for (const p of peers) {
+        const row = document.createElement("div");
+        row.className = "node-row";
+        row.innerHTML = `<span>${p.connected ? "🟢" : "🔴"} <b>${escapeHTML(p.name)}</b> (${escapeHTML(p.base_url)}) · ${p.pane_count} panes</span>`;
+        const del = document.createElement("button");
+        del.textContent = "移除";
+        del.onclick = async () => {
+          await nodeAPI(node, `/api/peers/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+          await refreshHubPeersList();
+        };
+        row.appendChild(del);
+        els.hubPeersList.appendChild(row);
+      }
+    } catch (err) {
+      els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">加载失败: ${escapeHTML(err.message)}</div>`;
+    }
+  }
+
   function showAuthModal() {
+    const wasHidden = els.authModal.classList.contains("hidden");
     renderNodesList();
-    els.nodeUrlInput.value = "";
-    els.tokenInput.value = "";
-    els.authModal.classList.remove("hidden");
-    setTimeout(() => els.tokenInput.focus(), 50);
+    refreshHubPeersList();
+    if (wasHidden) {
+      els.nodeUrlInput.value = "";
+      els.tokenInput.value = "";
+      els.authModal.classList.remove("hidden");
+      setTimeout(() => els.tokenInput.focus(), 50);
+    }
   }
 
   function hideAuthModal() {
@@ -1035,6 +1105,29 @@
     }
   });
 
+  els.hubPeerForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const node = activeNode();
+    if (!node) return;
+    try {
+      await nodeAPI(node, "/api/peers", {
+        method: "POST",
+        body: {
+          name: els.peerNameInput.value.trim(),
+          base_url: els.peerUrlInput.value.trim(),
+          token: els.peerTokenInput.value.trim(),
+        },
+      });
+      els.peerNameInput.value = "";
+      els.peerUrlInput.value = "";
+      els.peerTokenInput.value = "";
+      await refreshHubPeersList();
+      showToast("已添加远程节点", "Hub 正在连接并汇总其 tmux 会话", "auto");
+    } catch (err) {
+      alert("添加远端节点失败: " + err.message);
+    }
+  };
+
   els.authForm.onsubmit = (e) => {
     e.preventDefault();
     const baseURL = normalizeBaseURL(els.nodeUrlInput.value);
@@ -1100,7 +1193,10 @@
     if (!p) return;
     if (!confirm(`确定要结束 [${p._host}] 的 tmux 会话 "${p.session_name}" 吗？`)) return;
     try {
-      const q = p.socket_name ? `?socket=${encodeURIComponent(p.socket_name)}` : "";
+      const params = new URLSearchParams();
+      if (p.node) params.set("node", p.node);
+      if (p.socket_name) params.set("socket", p.socket_name);
+      const q = params.toString() ? `?${params.toString()}` : "";
       await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}${q}`, { method: "DELETE" });
       state.selectedKey = null;
       closeTerminalWS();
