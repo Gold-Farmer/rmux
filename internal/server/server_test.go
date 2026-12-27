@@ -17,6 +17,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
+	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/gorilla/websocket"
 )
@@ -77,7 +78,11 @@ func newTestServer(t *testing.T, nodeName, token string) (*Server, *hub.Aggregat
 	}
 	watcher := detector.NewWatcher(mgr, nil, rules, "", time.Second, time.Second, time.Second, time.Second)
 	agg := hub.NewAggregator(nodeName, watcher, "", nil)
-	srv := New(cfg, mgr, watcher, agg, rules)
+	notifier, err := notify.NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	srv := New(cfg, mgr, watcher, agg, rules, notifier)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return srv, agg, ts

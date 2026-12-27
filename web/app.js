@@ -14,9 +14,6 @@
     term: null,
     fitAddon: null,
     resizeObserver: null,
-    alerts: [],
-    unreadAlerts: 0,
-    alertConfig: null,
     cmdkIdx: 0,
     cmdkItems: [],
   };
@@ -193,6 +190,59 @@
     localStorage.setItem("rtmux_nodes", JSON.stringify(compact));
   }
 
+  function createNodeState({ id, baseURL, token }) {
+    const normalized = normalizeBaseURL(baseURL);
+    return {
+      id,
+      baseURL: normalized,
+      token: token || "",
+      hostname: new URL(normalized).host,
+      sockets: [],
+      llmEnabled: false,
+      connected: false,
+      panes: [],
+      ws: null,
+      wsRetryTimer: null,
+      retryTimer: null,
+      retryAttempts: 0,
+      connectGen: 0,
+      alertsWS: null,
+      alertsReconnectTimer: null,
+      alerts: [],
+      unreadAlerts: 0,
+      alertConfig: null,
+      removed: false,
+    };
+  }
+
+  function isNodeActive(node) {
+    return !!node && !node.removed && state.nodes.includes(node);
+  }
+
+  function disconnectNode(node) {
+    node.removed = true;
+    node.connected = false;
+    node.connectGen = (node.connectGen || 0) + 1;
+    clearNodeRetry(node);
+    closeNodeWS(node);
+    if (node.alertsReconnectTimer) {
+      clearTimeout(node.alertsReconnectTimer);
+      node.alertsReconnectTimer = null;
+    }
+    if (node.alertsWS) {
+      const ws = node.alertsWS;
+      node.alertsWS = null;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(); } catch (_) {}
+    }
+    node.alerts = [];
+    node.unreadAlerts = 0;
+    node.alertConfig = null;
+  }
+
   function loadNodesConfig() {
     const params = new URLSearchParams(location.search);
     const urlToken = params.get("token");
@@ -230,20 +280,10 @@
       history.replaceState({}, "", clean);
     }
 
-    state.nodes = saved.map((n, idx) => ({
+    state.nodes = saved.map((n, idx) => createNodeState({
       id: n.id || `node-${idx}-${Date.now()}`,
-      baseURL: normalizeBaseURL(n.baseURL),
-      token: n.token || "",
-      hostname: new URL(normalizeBaseURL(n.baseURL)).host,
-      sockets: [],
-      llmEnabled: false,
-      connected: false,
-      panes: [],
-      ws: null,
-      wsRetryTimer: null,
-      retryTimer: null,
-      retryAttempts: 0,
-      connectGen: 0,
+      baseURL: n.baseURL,
+      token: n.token,
     }));
     saveNodesConfig();
   }
@@ -398,9 +438,10 @@
           showAuthModal();
           return;
         }
+        if (!isNodeActive(node)) return;
       }
       const data = await nodeAPI(node, "/api/panes");
-      if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+      if (!isNodeActive(node) || node.connectGen !== gen) return;
       clearNodeRetry(node);
       node.retryAttempts = 0;
       node.hostname = data.hostname || node.hostname;
@@ -454,7 +495,7 @@
 
   function connectNodeWS(node) {
     closeNodeWS(node);
-    if (!state.nodes.includes(node) || !node.token) return;
+    if (!isNodeActive(node) || !node.token) return;
     const wsPath = isSameOrigin(node)
       ? "/ws/events"
       : `/ws/events?token=${encodeURIComponent(node.token)}`;
@@ -462,7 +503,7 @@
     node.ws = ws;
 
     ws.onopen = () => {
-      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      if (node.ws !== ws || !isNodeActive(node)) return;
       clearNodeWSRetry(node);
       node.connected = true;
       updateConnectionHeader();
@@ -473,25 +514,29 @@
           openTerminalWS(active, { resetOnOpen: true });
         }
       }
+      const alertsReady = node.alertsWS && (node.alertsWS.readyState === WebSocket.OPEN || node.alertsWS.readyState === WebSocket.CONNECTING);
+      if (!alertsReady) {
+        connectNodeAlertsWS(node);
+      }
     };
     ws.onerror = () => {
       if (node.ws !== ws || !state.nodes.includes(node)) return;
       try { ws.close(); } catch (_) {}
     };
     ws.onclose = () => {
-      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      if (node.ws !== ws || !isNodeActive(node)) return;
       node.ws = null;
       node.connected = false;
       updateConnectionHeader();
       clearNodeWSRetry(node);
       node.wsRetryTimer = setTimeout(() => {
         node.wsRetryTimer = null;
-        if (!state.nodes.includes(node) || !node.token || node.ws) return;
+        if (!isNodeActive(node) || !node.token || node.ws) return;
         connectNodeWS(node);
       }, 3000);
     };
     ws.onmessage = (e) => {
-      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      if (node.ws !== ws || !isNodeActive(node)) return;
       try {
         const ev = JSON.parse(e.data);
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
@@ -508,9 +553,28 @@
     };
   }
 
+  function scheduleAlertsReconnect(node) {
+    if (!isNodeActive(node) || !node.token || node.alertsReconnectTimer) return;
+    node.alertsReconnectTimer = setTimeout(() => {
+      node.alertsReconnectTimer = null;
+      if (!isNodeActive(node) || !node.token) return;
+      if (node.alertsWS && (node.alertsWS.readyState === WebSocket.OPEN || node.alertsWS.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      connectNodeAlertsWS(node);
+    }, 4000);
+  }
+
   function connectNodeAlertsWS(node) {
+    if (!isNodeActive(node)) return;
+    if (node.alertsReconnectTimer) {
+      clearTimeout(node.alertsReconnectTimer);
+      node.alertsReconnectTimer = null;
+    }
     if (node.alertsWS) {
-      try { node.alertsWS.close(); } catch (_) {}
+      const prev = node.alertsWS;
+      node.alertsWS = null;
+      try { prev.close(); } catch (_) {}
     }
     const wsPath = isSameOrigin(node)
       ? "/ws/alerts"
@@ -519,40 +583,41 @@
     node.alertsWS = ws;
 
     ws.onclose = () => {
-      setTimeout(() => {
-        if (state.nodes.includes(node) && node.connected) connectNodeAlertsWS(node);
-      }, 4000);
+      if (!isNodeActive(node) || node.alertsWS !== ws) return;
+      node.alertsWS = null;
+      scheduleAlertsReconnect(node);
     };
     ws.onmessage = (e) => {
+      if (!isNodeActive(node) || node.alertsWS !== ws) return;
       try {
         const ev = JSON.parse(e.data);
         if (typeof ev.unread_count === "number") {
-          state.unreadAlerts = ev.unread_count;
+          node.unreadAlerts = ev.unread_count;
           updateAlertBadge();
         }
         if (ev.config) {
-          state.alertConfig = ev.config;
-          syncAlertConfigUI();
+          node.alertConfig = ev.config;
+          if (activeNode() === node) syncAlertConfigUI();
         }
         if (ev.type === "init" && Array.isArray(ev.alerts)) {
-          state.alerts = ev.alerts;
+          node.alerts = ev.alerts.slice(0, 200);
           renderAlertsList();
         } else if (ev.type === "alert" && ev.alert) {
-          state.alerts.unshift(ev.alert);
-          if (state.alerts.length > 200) state.alerts.pop();
+          node.alerts.unshift(ev.alert);
+          if (node.alerts.length > 200) node.alerts.pop();
           renderAlertsList();
           onLiveAlert(node, ev.alert);
         } else if (ev.type === "ack" && ev.alert_id) {
-          const item = state.alerts.find((a) => a.id === ev.alert_id);
+          const item = node.alerts.find((a) => a.id === ev.alert_id);
           if (item) item.acked = true;
           renderAlertsList();
         } else if (ev.type === "ack_all") {
-          state.alerts.forEach((a) => {
+          node.alerts.forEach((a) => {
             if (!ev.pane_id || a.pane_id === ev.pane_id) a.acked = true;
           });
           renderAlertsList();
         } else if (ev.type === "cleared") {
-          state.alerts = [];
+          node.alerts = [];
           renderAlertsList();
         }
       } catch (err) {
@@ -561,9 +626,32 @@
     };
   }
 
+  function allAlerts() {
+    const list = [];
+    for (const n of state.nodes) {
+      for (const a of n.alerts || []) {
+        list.push(Object.assign({}, a, {
+          _node: n,
+          _host: a.node || n.hostname || n.baseURL,
+        }));
+      }
+    }
+    list.sort((a, b) => {
+      const ta = a.created_at ? Date.parse(a.created_at) : 0;
+      const tb = b.created_at ? Date.parse(b.created_at) : 0;
+      return (isNaN(tb) ? 0 : tb) - (isNaN(ta) ? 0 : ta);
+    });
+    return list;
+  }
+
+  function totalUnreadAlerts() {
+    return state.nodes.reduce((sum, n) => sum + (n.unreadAlerts || 0), 0);
+  }
+
   function updateAlertBadge() {
-    if (state.unreadAlerts > 0) {
-      els.alertBadge.textContent = state.unreadAlerts > 99 ? "99+" : String(state.unreadAlerts);
+    const total = totalUnreadAlerts();
+    if (total > 0) {
+      els.alertBadge.textContent = total > 99 ? "99+" : String(total);
       els.alertBadge.classList.remove("hidden");
     } else {
       els.alertBadge.classList.add("hidden");
@@ -571,10 +659,17 @@
   }
 
   function syncAlertConfigUI() {
-    if (!state.alertConfig) return;
-    els.cfgNewText.checked = !!state.alertConfig.notify_on_new_text;
-    els.cfgAttention.checked = !!state.alertConfig.notify_on_attention;
-    els.cfgCooldown.value = String(state.alertConfig.cooldown_seconds ?? 5);
+    const node = activeNode();
+    const cfg = node ? node.alertConfig : null;
+    els.cfgNewText.disabled = !cfg;
+    els.cfgAttention.disabled = !cfg;
+    els.cfgCooldown.disabled = !cfg;
+    els.btnSaveAlertCfg.disabled = !cfg;
+    els.btnSaveAlertCfg.title = node ? `保存到 ${node.hostname}` : "";
+    if (!cfg) return;
+    els.cfgNewText.checked = !!cfg.notify_on_new_text;
+    els.cfgAttention.checked = !!cfg.notify_on_attention;
+    els.cfgCooldown.value = String(cfg.cooldown_seconds ?? 5);
   }
 
   function alertKindLabel(kind) {
@@ -588,14 +683,19 @@
   }
 
   function onLiveAlert(node, alert) {
+    if (!isNodeActive(node)) return;
+    const baseTitle = alert.title || alertKindLabel(alert.kind);
+    const title = (state.nodes.length > 1 || (alert.node && alert.node !== node.hostname))
+      ? `[${alert.node || node.hostname}] ${baseTitle}`
+      : baseTitle;
     const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
-    showToast(alert.title || alertKindLabel(alert.kind), (alert.body || "").slice(0, 120), toastKind, () => {
+    showToast(title, (alert.body || "").slice(0, 120), toastKind, () => {
       jumpToAlert(node, alert);
     });
     if (state.notifyEnabled && "Notification" in window && Notification.permission === "granted") {
-      const n = new Notification(alert.title || "RemoteTmux 提醒", {
+      const n = new Notification(title || "RemoteTmux 提醒", {
         body: alert.body || alert.reason || "",
-        tag: alert.pane_id || alert.id,
+        tag: `${node.id}:${alert.pane_id || alert.id}`,
       });
       n.onclick = () => {
         window.focus();
@@ -606,6 +706,7 @@
 
   async function jumpToAlert(node, alert) {
     els.alertsModal.classList.add("hidden");
+    if (!isNodeActive(node)) return;
     if (alert.id && !alert.acked) {
       nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
     }
@@ -619,37 +720,42 @@
   }
 
   function renderAlertsList() {
-    const node = activeNode();
-    if (!state.alerts || state.alerts.length === 0) {
+    const alerts = allAlerts();
+    if (alerts.length === 0) {
       els.alertsList.innerHTML = `<div class="empty-state" style="padding:16px">暂无提醒记录。当终端出现新文本或需要干预时会实时显示在这里。</div>`;
       return;
     }
+    const multiHost = state.nodes.length > 1;
     els.alertsList.innerHTML = "";
-    for (const a of state.alerts) {
+    for (const a of alerts) {
+      const owner = a._node;
       const row = document.createElement("div");
       row.className = `alert-item kind-${a.kind}` + (a.acked ? " acked" : "");
       const t = a.created_at ? new Date(a.created_at).toLocaleTimeString() : "";
+      const hostPrefix = (multiHost || (a.node && owner && a.node !== owner.hostname))
+        ? `<span class="host-tag">${escapeHTML(a._host)}</span>`
+        : "";
       row.innerHTML = `
         <div class="alert-item-head">
-          <span><b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
+          <span>${hostPrefix}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
           <span class="alert-row-btns"></span>
         </div>
         <div class="alert-item-body">${escapeHTML(a.body || "")}</div>
       `;
       const btns = row.querySelector(".alert-row-btns");
-      if (a.pane_id && node) {
+      if (a.pane_id && owner) {
         const go = document.createElement("button");
         go.className = "small-btn";
         go.textContent = "查看";
-        go.onclick = () => jumpToAlert(node, a);
+        go.onclick = () => jumpToAlert(owner, a);
         btns.appendChild(go);
       }
-      if (!a.acked && node) {
+      if (!a.acked && owner) {
         const ack = document.createElement("button");
         ack.className = "small-btn";
         ack.style.marginLeft = "4px";
         ack.textContent = "已读";
-        ack.onclick = () => nodeAPI(node, `/api/alerts/${encodeURIComponent(a.id)}/ack`, { method: "POST" }).catch(() => {});
+        ack.onclick = () => nodeAPI(owner, `/api/alerts/${encodeURIComponent(a.id)}/ack`, { method: "POST" }).catch(() => {});
         btns.appendChild(ack);
       }
       els.alertsList.appendChild(row);
@@ -970,6 +1076,7 @@
     state.selectedKey = pane._key;
     renderPaneList();
     updateActiveHeader();
+    syncAlertConfigUI();
 
     els.termEmpty.classList.add("hidden");
     els.termContainer.classList.remove("hidden");
@@ -1085,22 +1192,23 @@
       const delBtn = document.createElement("button");
       delBtn.textContent = "移除";
       delBtn.onclick = () => {
-        n.connectGen = (n.connectGen || 0) + 1;
-        clearNodeRetry(n);
-        closeNodeWS(n);
         const removedSelected = state.selectedKey && state.selectedKey.startsWith(`${n.id}::`);
         state.nodes = state.nodes.filter((x) => x !== n);
+        disconnectNode(n);
         if (removedSelected) {
           state.selectedKey = null;
           closeTerminalWS();
           els.termContainer.classList.add("hidden");
           els.termEmpty.classList.remove("hidden");
-          updateActiveHeader();
         }
         saveNodesConfig();
         renderNodesList();
         renderAll();
         updateConnectionHeader();
+        updateActiveHeader();
+        updateAlertBadge();
+        renderAlertsList();
+        syncAlertConfigUI();
       };
       row.appendChild(delBtn);
       els.nodesList.appendChild(row);
@@ -1297,21 +1405,11 @@
     if (node) {
       node.token = token;
     } else {
-      node = {
+      node = createNodeState({
         id: `node-${Date.now()}`,
         baseURL,
         token,
-        hostname: new URL(baseURL).host,
-        sockets: [],
-        llmEnabled: false,
-        connected: false,
-        panes: [],
-        ws: null,
-        wsRetryTimer: null,
-        retryTimer: null,
-        retryAttempts: 0,
-        connectGen: 0,
-      };
+      });
       state.nodes.push(node);
     }
     saveNodesConfig();
@@ -1429,21 +1527,25 @@
   };
 
   els.btnAckAll.onclick = async () => {
-    const node = activeNode();
-    if (!node) return;
-    await nodeAPI(node, "/api/alerts/ack-all", { method: "POST", body: {} }).catch(() => {});
+    await Promise.all(
+      state.nodes.slice().map((node) =>
+        nodeAPI(node, "/api/alerts/ack-all", { method: "POST", body: {} }).catch(() => {})
+      )
+    );
   };
 
   els.btnClearAlerts.onclick = async () => {
-    const node = activeNode();
-    if (!node) return;
-    await nodeAPI(node, "/api/alerts", { method: "DELETE" }).catch(() => {});
+    await Promise.all(
+      state.nodes.slice().map((node) =>
+        nodeAPI(node, "/api/alerts", { method: "DELETE" }).catch(() => {})
+      )
+    );
   };
 
   els.btnSaveAlertCfg.onclick = async () => {
     const node = activeNode();
-    if (!node) return;
-    const base = state.alertConfig || {};
+    if (!isNodeActive(node) || !node.alertConfig) return;
+    const base = node.alertConfig;
     const nextCfg = Object.assign({}, base, {
       notify_on_new_text: els.cfgNewText.checked,
       notify_on_attention: els.cfgAttention.checked,
