@@ -111,6 +111,29 @@ type RuleStore struct {
 	mu       sync.RWMutex
 	filePath string
 	rules    []*ActionRule
+	onChange func([]ActionRule)
+}
+
+func (s *RuleStore) SetOnChange(fn func([]ActionRule)) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+// ReplaceAll replaces all in-memory rules from a persisted or replicated cluster snapshot
+// without triggering onChange.
+func (s *RuleStore) ReplaceAll(rules []ActionRule) {
+	compiled := make([]*ActionRule, 0, len(rules))
+	for _, r := range rules {
+		rc := r
+		if err := rc.compile(); err != nil {
+			continue
+		}
+		compiled = append(compiled, &rc)
+	}
+	s.mu.Lock()
+	s.rules = compiled
+	s.mu.Unlock()
 }
 
 func NewRuleStore(filePath string) (*RuleStore, error) {
@@ -156,7 +179,6 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	replaced := false
 	for i, existing := range s.rules {
 		if existing.ID == rCopy.ID {
@@ -168,12 +190,24 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 	if !replaced {
 		s.rules = append(s.rules, &rCopy)
 	}
-	return s.persistLocked()
+	err := s.persistLocked()
+	cb := s.onChange
+	var snap []ActionRule
+	if err == nil && cb != nil {
+		snap = make([]ActionRule, 0, len(s.rules))
+		for _, r := range s.rules {
+			snap = append(snap, *r)
+		}
+	}
+	s.mu.Unlock()
+	if err == nil && cb != nil {
+		cb(snap)
+	}
+	return err
 }
 
 func (s *RuleStore) Delete(id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	next := s.rules[:0]
 	for _, r := range s.rules {
 		if r.ID != id {
@@ -181,7 +215,20 @@ func (s *RuleStore) Delete(id string) error {
 		}
 	}
 	s.rules = next
-	return s.persistLocked()
+	err := s.persistLocked()
+	cb := s.onChange
+	var snap []ActionRule
+	if err == nil && cb != nil {
+		snap = make([]ActionRule, 0, len(s.rules))
+		for _, r := range s.rules {
+			snap = append(snap, *r)
+		}
+	}
+	s.mu.Unlock()
+	if err == nil && cb != nil {
+		cb(snap)
+	}
+	return err
 }
 
 func (s *RuleStore) Match(sessionName, currentCmd, text string) *ActionRule {

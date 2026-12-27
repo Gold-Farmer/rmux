@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/store"
 	"github.com/Gold-Farmer/rmux/internal/sysinfo"
 	"github.com/gorilla/websocket"
 )
@@ -137,12 +138,15 @@ type Aggregator struct {
 	terminalPingInterval time.Duration
 	collector            *sysinfo.Collector
 
-	mu              sync.RWMutex
-	localLLMEnabled bool
-	peers           map[string]*peerRuntime
-	subs            map[chan HubEvent]struct{}
-	localSubs       map[chan HubEvent]struct{}
-	ctx             context.Context
+	mu               sync.RWMutex
+	localLLMEnabled  bool
+	peers            map[string]*peerRuntime
+	subs             map[chan HubEvent]struct{}
+	localSubs        map[chan HubEvent]struct{}
+	ctx              context.Context
+	onPeersChange    func([]PeerConfig)
+	getClusterSnap   func() (store.ClusterSnapshot, error)
+	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
 }
 
 // SetLocalLLMEnabled records whether this node has an LLM classifier enabled.
@@ -376,6 +380,10 @@ func SplitNodePaneID(id string) (peerName string, remotePaneID string, isRemote 
 
 // UpsertPeer adds or updates a remote rtd peer and starts its live /ws/events subscriber.
 func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
+	return a.upsertPeerInternal(cfg, persist, true)
+}
+
+func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChange bool) error {
 	cfg.Name = sanitizePeerName(cfg.Name)
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if cfg.Name == "" || cfg.Name == a.localName {
@@ -416,7 +424,16 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 	if persist {
 		persistErr = a.persistPeersLocked()
 	}
+	cb := a.onPeersChange
+	var peerSnap []PeerConfig
+	if notifyChange && persistErr == nil && cb != nil {
+		peerSnap = a.exportPeerConfigsLocked()
+	}
 	a.mu.Unlock()
+
+	if notifyChange && persistErr == nil && cb != nil {
+		cb(peerSnap)
+	}
 
 	go a.runPeerLoop(peerCtx, rt)
 	return persistErr
@@ -432,7 +449,16 @@ func (a *Aggregator) RemovePeer(name string) error {
 		delete(a.peers, name)
 	}
 	err := a.persistPeersLocked()
+	cb := a.onPeersChange
+	var peerSnap []PeerConfig
+	if err == nil && cb != nil {
+		peerSnap = a.exportPeerConfigsLocked()
+	}
 	a.mu.Unlock()
+
+	if err == nil && cb != nil {
+		cb(peerSnap)
+	}
 
 	a.broadcast(HubEvent{
 		Type:      "snapshot",
@@ -733,8 +759,11 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 	rt.connected = true
 	rt.lastError = ""
 	rt.lastSyncAt = time.Now()
+	peerCfgCopy := rt.cfg
 	a.mu.Unlock()
 	log.Printf("[hub] connected to peer %q (%s)", rt.cfg.Name, rt.cfg.BaseURL)
+
+	go a.syncClusterStateWithPeer(ctx, peerCfgCopy)
 
 	connDone := make(chan struct{})
 	defer close(connDone)

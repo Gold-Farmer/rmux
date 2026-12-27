@@ -20,6 +20,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/notify"
+	"github.com/Gold-Farmer/rmux/internal/store"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/gorilla/websocket"
 )
@@ -1206,5 +1207,109 @@ func TestNodesAPISessionDetailsPreservesSockets(t *testing.T) {
 	}
 	if len(peer.SessionDetails) != len(wantDetails) || peer.SessionDetails[0] != wantDetails[0] || peer.SessionDetails[1] != wantDetails[1] {
 		t.Fatalf("peer.SessionDetails = %+v, want %+v", peer.SessionDetails, wantDetails)
+	}
+}
+
+func TestClusterStateReplicationAndRecovery(t *testing.T) {
+	const token = "cluster-sync-token"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Start a Peer node with its own SQLite DB (starts empty at v0)
+	peerDB, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open peerDB: %v", err)
+	}
+	defer peerDB.Close()
+	peerRules, _ := detector.NewRuleStore("")
+	peerNotify, _ := notify.NewManager(50, "")
+	peerAgg := hub.NewAggregator("peer-1", nil, "", nil)
+	pGet, pApply := hub.WireClusterStore(peerDB, "peer-1", peerAgg, peerRules, peerNotify)
+	peerSrv := New(&config.Config{Token: token, NodeName: "peer-1"}, nil, nil, peerAgg, peerRules, peerNotify)
+	peerSrv.SetClusterStateHandlers(pGet, pApply)
+	peerTS := httptest.NewServer(peerSrv.Handler())
+	defer peerTS.Close()
+
+	// 2. Start Hub #1 with its own SQLite DB connected to peer-1
+	hub1DB, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open hub1DB: %v", err)
+	}
+	defer hub1DB.Close()
+	hub1Rules, _ := detector.NewRuleStore("")
+	hub1Notify, _ := notify.NewManager(50, "")
+	hub1Agg := hub.NewAggregator("hub-1", nil, "", nil)
+	h1Get, h1Apply := hub.WireClusterStore(hub1DB, "hub-1", hub1Agg, hub1Rules, hub1Notify)
+	if err := hub1Agg.Start(ctx, []hub.PeerConfig{{Name: "peer-1", BaseURL: peerTS.URL, Token: token}}); err != nil {
+		t.Fatalf("hub1Agg.Start: %v", err)
+	}
+	hub1Srv := New(&config.Config{Token: token, NodeName: "hub-1"}, nil, nil, hub1Agg, hub1Rules, hub1Notify)
+	hub1Srv.SetClusterStateHandlers(h1Get, h1Apply)
+
+	// Wait for hub-1 to connect to peer-1
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		peers := hub1Agg.ListPeers()
+		if len(peers) == 1 && peers[0].Connected {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Mutate state on Hub #1 (pin a session + add a rule) -> should replicate to peer-1's SQLite DB
+	if _, err := hub1Notify.PinSession(notify.PinnedSession{Node: "peer-1", Session: "critical-job"}); err != nil {
+		t.Fatalf("PinSession: %v", err)
+	}
+	if err := hub1Rules.Upsert(detector.ActionRule{ID: "r1", Name: "ignore-logs", Enabled: true, Action: "ignore", Pattern: "DEBUG"}); err != nil {
+		t.Fatalf("Upsert rule: %v", err)
+	}
+
+	// Wait for peer-1 to receive replicated state
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := peerDB.LoadSnapshot()
+		if snap.Version >= 2 && len(peerNotify.ListPins()) == 1 && len(peerRules.List()) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	peerSnap, _ := peerDB.LoadSnapshot()
+	if peerSnap.Version < 2 || len(peerNotify.ListPins()) != 1 || len(peerRules.List()) != 1 {
+		t.Fatalf("peer-1 did not receive replicated state: ver=%d pins=%d rules=%d",
+			peerSnap.Version, len(peerNotify.ListPins()), len(peerRules.List()))
+	}
+
+	// 3. Simulate wiped Hub: start brand-new Hub #2 with an EMPTY SQLite DB (v0) connecting to peer-1.
+	// Hub #2 must automatically recover pins & rules from peer-1!
+	hub2DB, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open hub2DB: %v", err)
+	}
+	defer hub2DB.Close()
+	hub2Rules, _ := detector.NewRuleStore("")
+	hub2Notify, _ := notify.NewManager(50, "")
+	hub2Agg := hub.NewAggregator("hub-2", nil, "", nil)
+	hub.WireClusterStore(hub2DB, "hub-2", hub2Agg, hub2Rules, hub2Notify)
+	if err := hub2Agg.Start(ctx, []hub.PeerConfig{{Name: "peer-1", BaseURL: peerTS.URL, Token: token}}); err != nil {
+		t.Fatalf("hub2Agg.Start: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := hub2DB.LoadSnapshot()
+		if snap.Version == peerSnap.Version && len(hub2Notify.ListPins()) == 1 && len(hub2Rules.List()) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	h2Snap, _ := hub2DB.LoadSnapshot()
+	if h2Snap.Version != peerSnap.Version {
+		t.Fatalf("hub-2 version = %d, want recovered %d", h2Snap.Version, peerSnap.Version)
+	}
+	if pins := hub2Notify.ListPins(); len(pins) != 1 || pins[0].Session != "critical-job" {
+		t.Fatalf("hub-2 recovered pins = %+v, want critical-job", pins)
+	}
+	if rules := hub2Rules.List(); len(rules) != 1 || rules[0].ID != "r1" {
+		t.Fatalf("hub-2 recovered rules = %+v, want r1", rules)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/server"
+	"github.com/Gold-Farmer/rmux/internal/store"
 	"github.com/Gold-Farmer/rmux/internal/tlsutil"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
@@ -63,6 +64,12 @@ func main() {
 		log.Fatalf("[rtd] load notify/pins config error: %v", err)
 	}
 
+	clusterDB, err := store.Open(cfg.DBFile)
+	if err != nil {
+		log.Fatalf("[rtd] open sqlite state db %s error: %v", cfg.DBFile, err)
+	}
+	defer clusterDB.Close()
+
 	var llm *detector.LLMClassifier
 	if cfg.LLMEnabled() {
 		llm = detector.NewLLMClassifier(cfg.LLMEndpoint, cfg.LLMAPIKey, cfg.LLMModel, cfg.LLMTimeout)
@@ -89,6 +96,7 @@ func main() {
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
+	getClusterSnap, applyClusterSnap := hub.WireClusterStore(clusterDB, host, agg, ruleStore, notifier)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}
@@ -178,6 +186,7 @@ func main() {
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore, notifier)
+	srv.SetClusterStateHandlers(getClusterSnap, applyClusterSnap)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
