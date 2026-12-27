@@ -2,6 +2,7 @@ package sysinfo
 
 import (
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -181,4 +182,68 @@ func parseDarwinNetstat(out string) (rx, tx uint64, ok bool) {
 		ok = true
 	}
 	return rx, tx, ok
+}
+
+// parseDarwinDF parses `df -kP` output on macOS, returning real mounted volumes
+// (keeping "/" and "/Volumes/*", deduplicating by device).
+func parseDarwinDF(out string) []DiskMetric {
+	lines := strings.Split(out, "\n")
+	if len(lines) < 2 {
+		return nil
+	}
+	seenDev := make(map[string]struct{})
+	var disks []DiskMetric
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		dev := fields[0]
+		if !strings.HasPrefix(dev, "/dev/") {
+			continue
+		}
+		// Mount point may contain spaces (everything from column 5 onward).
+		mp := strings.Join(fields[5:], " ")
+		if mp != "/" && !strings.HasPrefix(mp, "/Volumes/") {
+			continue
+		}
+		if _, dup := seenDev[dev]; dup {
+			continue
+		}
+		totalKB, err1 := strconv.ParseUint(fields[1], 10, 64)
+		usedKB, err2 := strconv.ParseUint(fields[2], 10, 64)
+		availKB, err3 := strconv.ParseUint(fields[3], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil || totalKB == 0 {
+			continue
+		}
+		seenDev[dev] = struct{}{}
+		total := totalKB * 1024
+		// Match df usage against usable capacity (used + avail) when APFS shares container space
+		denom := (usedKB + availKB) * 1024
+		used := usedKB * 1024
+		if denom == 0 {
+			denom = total
+		}
+		disks = append(disks, DiskMetric{
+			Device:     dev,
+			MountPoint: mp,
+			TotalBytes: total,
+			UsedBytes:  used,
+			Percent:    clampPct(float64(used) / float64(denom) * 100.0),
+		})
+	}
+	sort.Slice(disks, func(i, j int) bool {
+		if disks[i].MountPoint == "/" {
+			return true
+		}
+		if disks[j].MountPoint == "/" {
+			return false
+		}
+		return disks[i].MountPoint < disks[j].MountPoint
+	})
+	return disks
 }

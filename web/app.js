@@ -595,6 +595,37 @@
       const diskPct = m ? (m.disk_percent || 0) : 0;
       const osTag = m && m.os ? `${m.os}/${m.arch || ""}` : "";
 
+      let disksHTML = "";
+      if (m) {
+        const diskList = Array.isArray(m.disks) && m.disks.length > 0
+          ? m.disks
+          : (m.disk_total_bytes ? [{
+              mount_point: m.disk_path || "/",
+              total_bytes: m.disk_total_bytes,
+              used_bytes: m.disk_used_bytes,
+              percent: diskPct,
+            }] : []);
+        if (diskList.length > 0) {
+          disksHTML = diskList.map((d) => {
+            const pct = Number(d.percent) || 0;
+            return `
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>磁盘 <code>${escapeHTML(d.mount_point || "/")}</code></span>
+              <strong>${formatBytes(d.used_bytes)} / ${formatBytes(d.total_bytes)} (${pct.toFixed(1)}%)</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(pct)}" style="width:${Math.min(100, pct)}%"></div></div>
+          </div>`;
+          }).join("");
+        } else {
+          disksHTML = `
+          <div class="metric-row">
+            <div class="metric-row-top"><span>磁盘</span><strong>N/A</strong></div>
+            <div class="metric-bar-track"><div class="metric-bar-fill" style="width:0%"></div></div>
+          </div>`;
+        }
+      }
+
       const metricsHTML = m ? `
         <div class="metric-bars">
           <div class="metric-row">
@@ -611,13 +642,7 @@
             </div>
             <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(memPct)}" style="width:${Math.min(100, memPct)}%"></div></div>
           </div>
-          <div class="metric-row">
-            <div class="metric-row-top">
-              <span>磁盘 (${escapeHTML(m.disk_path || "/")})</span>
-              <strong>${m.disk_total_bytes ? `${formatBytes(m.disk_used_bytes)} / ${formatBytes(m.disk_total_bytes)} (${diskPct.toFixed(1)}%)` : "N/A"}</strong>
-            </div>
-            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(diskPct)}" style="width:${Math.min(100, diskPct)}%"></div></div>
-          </div>
+          ${disksHTML}
           <div class="node-net-row">
             <span>网络吞吐</span>
             <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>

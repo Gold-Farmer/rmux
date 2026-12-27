@@ -6,25 +6,36 @@ import (
 	"time"
 )
 
+// DiskMetric represents usage of a single mounted physical/data filesystem.
+type DiskMetric struct {
+	Device     string  `json:"device,omitempty"`
+	MountPoint string  `json:"mount_point"`
+	FSType     string  `json:"fs_type,omitempty"`
+	TotalBytes uint64  `json:"total_bytes"`
+	UsedBytes  uint64  `json:"used_bytes"`
+	Percent    float64 `json:"percent"`
+}
+
 // Metrics is a lightweight point-in-time snapshot of host resource usage.
 type Metrics struct {
-	CPUPercent      float64   `json:"cpu_percent"`
-	CPUCores        int       `json:"cpu_cores"`
-	LoadAvg1m       float64   `json:"load_avg_1m,omitempty"`
-	MemTotalBytes   uint64    `json:"mem_total_bytes"`
-	MemUsedBytes    uint64    `json:"mem_used_bytes"`
-	MemPercent      float64   `json:"mem_percent"`
-	DiskPath        string    `json:"disk_path,omitempty"`
-	DiskTotalBytes  uint64    `json:"disk_total_bytes"`
-	DiskUsedBytes   uint64    `json:"disk_used_bytes"`
-	DiskPercent     float64   `json:"disk_percent"`
-	NetRxBytesPerS  float64   `json:"net_rx_bytes_per_sec"`
-	NetTxBytesPerS  float64   `json:"net_tx_bytes_per_sec"`
-	NetRxTotalBytes uint64    `json:"net_rx_total_bytes"`
-	NetTxTotalBytes uint64    `json:"net_tx_total_bytes"`
-	OS              string    `json:"os"`
-	Arch            string    `json:"arch"`
-	CollectedAt     time.Time `json:"collected_at"`
+	CPUPercent      float64      `json:"cpu_percent"`
+	CPUCores        int          `json:"cpu_cores"`
+	LoadAvg1m       float64      `json:"load_avg_1m,omitempty"`
+	MemTotalBytes   uint64       `json:"mem_total_bytes"`
+	MemUsedBytes    uint64       `json:"mem_used_bytes"`
+	MemPercent      float64      `json:"mem_percent"`
+	DiskPath        string       `json:"disk_path,omitempty"`
+	DiskTotalBytes  uint64       `json:"disk_total_bytes"`
+	DiskUsedBytes   uint64       `json:"disk_used_bytes"`
+	DiskPercent     float64      `json:"disk_percent"`
+	Disks           []DiskMetric `json:"disks,omitempty"`
+	NetRxBytesPerS  float64      `json:"net_rx_bytes_per_sec"`
+	NetTxBytesPerS  float64      `json:"net_tx_bytes_per_sec"`
+	NetRxTotalBytes uint64       `json:"net_rx_total_bytes"`
+	NetTxTotalBytes uint64       `json:"net_tx_total_bytes"`
+	OS              string       `json:"os"`
+	Arch            string       `json:"arch"`
+	CollectedAt     time.Time    `json:"collected_at"`
 }
 
 // Collector samples host CPU, memory, disk, and network usage with delta tracking

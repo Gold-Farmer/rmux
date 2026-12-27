@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,21 +50,37 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 		}
 	}
 
-	// Disk via statfs("/")
-	var st syscall.Statfs_t
-	if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
-		bsize := uint64(st.Bsize)
-		total := st.Blocks * bsize
-		avail := st.Bavail * bsize
-		var used uint64
-		if total >= avail {
-			used = total - avail
+	// Disks: enumerate all mounted real block/data filesystems via /proc/mounts
+	disks := readLinuxDisks()
+	if len(disks) > 0 {
+		m.Disks = disks
+		var aggTotal, aggUsed uint64
+		for _, d := range disks {
+			aggTotal += d.TotalBytes
+			aggUsed += d.UsedBytes
 		}
-		m.DiskPath = "/"
-		m.DiskTotalBytes = total
-		m.DiskUsedBytes = used
-		if total > 0 {
-			m.DiskPercent = clampPercent(float64(used) / float64(total) * 100.0)
+		m.DiskPath = disks[0].MountPoint
+		m.DiskTotalBytes = aggTotal
+		m.DiskUsedBytes = aggUsed
+		if aggTotal > 0 {
+			m.DiskPercent = clampPercent(float64(aggUsed) / float64(aggTotal) * 100.0)
+		}
+	} else {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
+			bsize := uint64(st.Bsize)
+			total := st.Blocks * bsize
+			avail := st.Bavail * bsize
+			var used uint64
+			if total >= avail {
+				used = total - avail
+			}
+			m.DiskPath = "/"
+			m.DiskTotalBytes = total
+			m.DiskUsedBytes = used
+			if total > 0 {
+				m.DiskPercent = clampPercent(float64(used) / float64(total) * 100.0)
+			}
 		}
 	}
 
@@ -212,4 +229,100 @@ func clampPercent(v float64) float64 {
 
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+var linuxPseudoFS = map[string]bool{
+	"tmpfs": true, "devtmpfs": true, "proc": true, "sysfs": true,
+	"cgroup": true, "cgroup2": true, "overlay": true, "squashfs": true,
+	"efivarfs": true, "autofs": true, "debugfs": true, "tracefs": true,
+	"securityfs": true, "pstore": true, "mqueue": true, "hugetlbfs": true,
+	"fusectl": true, "configfs": true, "ramfs": true, "devpts": true,
+	"nsfs": true, "rpc_pipefs": true, "binfmt_misc": true, "bpf": true,
+	"selinuxfs": true, "fuse.portal": true, "fuse.gvfsd-fuse": true,
+}
+
+func isIgnoredLinuxMount(mountPoint string) bool {
+	if mountPoint == "/boot" || strings.HasPrefix(mountPoint, "/boot/") {
+		return true
+	}
+	for _, prefix := range []string{"/proc", "/sys", "/dev", "/run", "/snap"} {
+		if mountPoint == prefix || strings.HasPrefix(mountPoint, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeMountPath(p string) string {
+	r := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	return r.Replace(p)
+}
+
+func readLinuxDisks() []DiskMetric {
+	f, err := os.Open("/proc/mounts")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	// Deduplicate by device, keeping the shortest mount point (avoid double-counting bind mounts).
+	type candidate struct {
+		device     string
+		mountPoint string
+		fsType     string
+	}
+	byDev := make(map[string]candidate)
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 3 {
+			continue
+		}
+		dev := fields[0]
+		mp := unescapeMountPath(fields[1])
+		fsType := fields[2]
+		if linuxPseudoFS[fsType] || isIgnoredLinuxMount(mp) {
+			continue
+		}
+		if !strings.HasPrefix(dev, "/") && !strings.Contains(dev, ":") {
+			continue
+		}
+		if prev, exists := byDev[dev]; !exists || len(mp) < len(prev.mountPoint) {
+			byDev[dev] = candidate{device: dev, mountPoint: mp, fsType: fsType}
+		}
+	}
+
+	out := make([]DiskMetric, 0, len(byDev))
+	for _, c := range byDev {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(c.mountPoint, &st); err != nil || st.Blocks == 0 {
+			continue
+		}
+		bsize := uint64(st.Bsize)
+		total := st.Blocks * bsize
+		avail := st.Bavail * bsize
+		var used uint64
+		if total >= avail {
+			used = total - avail
+		}
+		out = append(out, DiskMetric{
+			Device:     c.device,
+			MountPoint: c.mountPoint,
+			FSType:     c.fsType,
+			TotalBytes: total,
+			UsedBytes:  used,
+			Percent:    clampPercent(float64(used) / float64(total) * 100.0),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MountPoint == "/" {
+			return true
+		}
+		if out[j].MountPoint == "/" {
+			return false
+		}
+		return out[i].MountPoint < out[j].MountPoint
+	})
+	return out
 }

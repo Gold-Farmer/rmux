@@ -50,21 +50,39 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 		}
 	}
 
-	// Disk usage via statfs("/")
-	var st syscall.Statfs_t
-	if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
-		bsize := uint64(st.Bsize)
-		total := st.Blocks * bsize
-		avail := st.Bavail * bsize
-		var used uint64
-		if total >= avail {
-			used = total - avail
+	// Disks via `df -kP` (covers "/" and "/Volumes/*"), fallback to statfs("/")
+	if out, err := runCmdQuick(500*time.Millisecond, "df", "-kP"); err == nil {
+		if disks := parseDarwinDF(out); len(disks) > 0 {
+			m.Disks = disks
+			var aggTotal, aggUsed uint64
+			for _, d := range disks {
+				aggTotal += d.TotalBytes
+				aggUsed += d.UsedBytes
+			}
+			m.DiskPath = disks[0].MountPoint
+			m.DiskTotalBytes = aggTotal
+			m.DiskUsedBytes = aggUsed
+			if aggTotal > 0 {
+				m.DiskPercent = clampPct(float64(aggUsed) / float64(aggTotal) * 100.0)
+			}
 		}
-		m.DiskPath = "/"
-		m.DiskTotalBytes = total
-		m.DiskUsedBytes = used
-		if total > 0 {
-			m.DiskPercent = clampPct(float64(used) / float64(total) * 100.0)
+	}
+	if len(m.Disks) == 0 {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
+			bsize := uint64(st.Bsize)
+			total := st.Blocks * bsize
+			avail := st.Bavail * bsize
+			var used uint64
+			if total >= avail {
+				used = total - avail
+			}
+			m.DiskPath = "/"
+			m.DiskTotalBytes = total
+			m.DiskUsedBytes = used
+			if total > 0 {
+				m.DiskPercent = clampPct(float64(used) / float64(total) * 100.0)
+			}
 		}
 	}
 

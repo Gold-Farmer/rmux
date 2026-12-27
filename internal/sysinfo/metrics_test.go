@@ -65,4 +65,14 @@ utun3      1280  <Link#18>                         2000     0    1000000     150
 	if !ok || rx != 13345678 || tx != 9265432 {
 		t.Fatalf("parseDarwinNetstat = (%d, %d, %v), want (13345678, 9265432, true)", rx, tx, ok)
 	}
+
+	dfOut := `Filesystem   1024-blocks      Used Available Capacity  Mounted on
+/dev/disk3s1s1 971350180  15000000 400000000     4%    /
+devfs                200       200         0   100%    /dev
+/dev/disk4s1  3900000000 100000000 3800000000    3%    /Volumes/External SSD
+`
+	disks := parseDarwinDF(dfOut)
+	if len(disks) != 2 || disks[0].MountPoint != "/" || disks[1].MountPoint != "/Volumes/External SSD" {
+		t.Fatalf("parseDarwinDF = %+v, want 2 volumes (/ and /Volumes/External SSD)", disks)
+	}
 }
