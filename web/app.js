@@ -111,6 +111,8 @@
     newSessNode: document.getElementById("new-sess-node"),
     newSessName: document.getElementById("new-sess-name"),
     newSessDir: document.getElementById("new-sess-dir"),
+    newSessDirList: document.getElementById("new-sess-dir-list"),
+    newSessDirChips: document.getElementById("new-sess-dir-chips"),
     newSessCmd: document.getElementById("new-sess-cmd"),
     btnCancelNew: document.getElementById("btn-cancel-new"),
   };
@@ -1742,6 +1744,101 @@
 
   let newSessionModalGen = 0;
 
+  function loadRecentDirsMap() {
+    try {
+      const raw = JSON.parse(localStorage.getItem("rtd_recent_dirs") || "{}");
+      return raw && typeof raw === "object" ? raw : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function recentDirKey(hubNode, peerName) {
+    const machine = peerName || (hubNode && hubNode.hostname) || "local";
+    return `${(hubNode && hubNode.id) || "default"}::${machine}`;
+  }
+
+  function recordRecentDir(hubNode, peerName, dir) {
+    const clean = (dir || "").trim();
+    if (!clean || !hubNode) return;
+    const map = loadRecentDirsMap();
+    const key = recentDirKey(hubNode, peerName);
+    const prev = Array.isArray(map[key]) ? map[key] : [];
+    map[key] = [clean, ...prev.filter((d) => d !== clean)].slice(0, 8);
+    try {
+      localStorage.setItem("rtd_recent_dirs", JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  function dirSuggestionsForMachine(hubNode, peerName) {
+    if (!hubNode) return [];
+    const items = [];
+    const seen = new Set();
+    const targetMachine = peerName || hubNode.hostname;
+
+    // 1. Prioritize currently selected pane's path if it belongs to this machine
+    const sel = findSelectedPane();
+    if (sel && sel._node === hubNode && sel.current_path) {
+      const selMachine = sel.node || hubNode.hostname;
+      if (selMachine === targetMachine && !seen.has(sel.current_path)) {
+        seen.add(sel.current_path);
+        items.push({ path: sel.current_path, source: "pane" });
+      }
+    }
+
+    // 2. All active tmux panes' current_path on the target machine
+    for (const p of hubNode.panes || []) {
+      const pMachine = p.node || hubNode.hostname;
+      if (pMachine !== targetMachine) continue;
+      const cp = (p.current_path || "").trim();
+      if (!cp || seen.has(cp)) continue;
+      seen.add(cp);
+      items.push({ path: cp, source: "pane" });
+    }
+
+    // 3. Recently used directories on this machine (localStorage)
+    const map = loadRecentDirsMap();
+    const recent = map[recentDirKey(hubNode, peerName)] || [];
+    for (const d of recent) {
+      const clean = String(d || "").trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      items.push({ path: clean, source: "recent" });
+    }
+    return items;
+  }
+
+  function shortDirLabel(fullPath) {
+    const parts = String(fullPath || "").split("/").filter(Boolean);
+    if (parts.length <= 2) return fullPath;
+    return `…/${parts.slice(-2).join("/")}`;
+  }
+
+  function renderNewSessionDirSuggestions(hubNode, peerName) {
+    if (!els.newSessDirChips || !els.newSessDirList) return;
+    const suggestions = dirSuggestionsForMachine(hubNode, peerName);
+    els.newSessDirList.innerHTML = "";
+    els.newSessDirChips.innerHTML = "";
+
+    const currentVal = (els.newSessDir.value || "").trim();
+    for (const item of suggestions) {
+      const opt = document.createElement("option");
+      opt.value = item.path;
+      els.newSessDirList.appendChild(opt);
+
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "dir-chip" + (currentVal === item.path ? " active" : "");
+      chip.title = item.path;
+      chip.innerHTML = `<span class="dir-chip-path">${escapeHTML(shortDirLabel(item.path))}</span><span class="dir-chip-tag ${item.source === "recent" ? "recent" : ""}">${item.source === "recent" ? "最近" : "会话"}</span>`;
+      chip.onclick = () => {
+        els.newSessDir.value = item.path;
+        renderNewSessionDirSuggestions(hubNode, peerName);
+      };
+      els.newSessDirChips.appendChild(chip);
+    }
+  }
+
   function renderNewSessionNodeOptions(hubNode, peers, defaultPeerName) {
     if (!els.newSessNode || !hubNode) return;
     const prevVal = els.newSessNode.value;
@@ -1769,6 +1866,25 @@
     } else {
       els.newSessNode.value = "";
     }
+    renderNewSessionDirSuggestions(hubNode, els.newSessNode.value);
+  }
+
+  if (els.newSessNode) {
+    els.newSessNode.onchange = () => {
+      const hubNode = activeNode();
+      if (!hubNode) return;
+      renderNewSessionDirSuggestions(hubNode, els.newSessNode.value);
+    };
+  }
+  if (els.newSessDir) {
+    els.newSessDir.oninput = () => {
+      const hubNode = activeNode();
+      if (!hubNode || !els.newSessNode) return;
+      const cur = els.newSessDir.value.trim();
+      els.newSessDirChips.querySelectorAll(".dir-chip").forEach((c) => {
+        c.classList.toggle("active", c.title === cur);
+      });
+    };
   }
 
   els.btnNewSession.onclick = async () => {
@@ -1817,6 +1933,9 @@
         method: "POST",
         body,
       });
+      if (body.dir) {
+        recordRecentDir(targetNode, peerName, body.dir);
+      }
       const hostName = peerName || targetNode.hostname;
       showToast("会话已创建", `[${hostName}] ${body.name}`, "auto");
       els.newSessName.value = "";

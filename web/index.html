@@ -268,8 +268,10 @@
         <select id="new-sess-node"></select>
         <label>会话名称</label>
         <input id="new-sess-name" type="text" placeholder="例如: agent-backend" required />
-        <label>工作目录 (可选)</label>
-        <input id="new-sess-dir" type="text" placeholder="例如: /home/user/project" />
+        <label>工作目录 (可选，点击下方已有目录或手动输入)</label>
+        <input id="new-sess-dir" type="text" list="new-sess-dir-list" placeholder="例如: /home/user/project" autocomplete="off" />
+        <datalist id="new-sess-dir-list"></datalist>
+        <div id="new-sess-dir-chips" class="dir-chips"></div>
         <label>启动命令 (可选)</label>
         <input id="new-sess-cmd" type="text" placeholder="例如: claude 或 codex" />
         <div class="modal-actions">

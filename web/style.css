@@ -893,6 +893,56 @@ html, body {
   font-size: 13px;
 }
 
+.dir-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+.dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  cursor: pointer;
+}
+.dir-chip:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+.dir-chip.active {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.16);
+}
+.dir-chip-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.dir-chip-tag {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(88, 166, 255, 0.14);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.dir-chip-tag.recent {
+  background: rgba(139, 148, 158, 0.2);
+  color: var(--text-muted);
+}
+
 .hidden { display: none !important; }
 .mobile-only { display: none; }
 
