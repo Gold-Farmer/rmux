@@ -696,24 +696,39 @@ func (a *Aggregator) pushClusterStateToPeer(ctx context.Context, cfg PeerConfig,
 	return nil
 }
 
-func canonicalizeAlertsForCluster(alerts []notify.Alert, localNode string) []notify.Alert {
+func canonicalizeAlertsForCluster(alerts []notify.Alert, agg *Aggregator, localNode string) []notify.Alert {
 	out := make([]notify.Alert, len(alerts))
 	for i, a := range alerts {
-		out[i] = canonicalizeAlert(a, localNode)
+		out[i] = canonicalizeAlert(a, agg, localNode)
 	}
 	return out
 }
 
-func canonicalizeAlert(a notify.Alert, defaultNode string) notify.Alert {
+func canonicalizeAlert(a notify.Alert, agg *Aggregator, defaultNode string) notify.Alert {
+	resolveCanonical := func(owner string) string {
+		if agg != nil {
+			return agg.canonicalPeerNodeName(owner)
+		}
+		return owner
+	}
 	if a.PaneID == "" {
-		if strings.TrimSpace(a.Node) == "" && strings.TrimSpace(defaultNode) != "" {
-			a.Node = strings.TrimSpace(defaultNode)
+		owner := strings.TrimSpace(a.Node)
+		if owner == "" {
+			owner = strings.TrimSpace(defaultNode)
+		}
+		if owner != "" {
+			a.Node = resolveCanonical(owner)
 		}
 		return a
 	}
 	if targetNode, rawPaneID, isQualified := SplitNodePaneID(a.PaneID); isQualified {
-		a.Node = targetNode
-		a.PaneID = QualifyPeerPaneID(targetNode, rawPaneID)
+		canonical := resolveCanonical(targetNode)
+		a.Node = canonical
+		if san := sanitizePeerName(canonical); san != "" {
+			a.PaneID = QualifyPeerPaneID(san, rawPaneID)
+		} else {
+			a.PaneID = QualifyPeerPaneID(targetNode, rawPaneID)
+		}
 		return a
 	}
 	owner := strings.TrimSpace(a.Node)
@@ -723,14 +738,15 @@ func canonicalizeAlert(a notify.Alert, defaultNode string) notify.Alert {
 	if owner == "" {
 		return a
 	}
-	a.Node = owner
-	if sanitized := sanitizePeerName(owner); sanitized != "" {
+	canonical := resolveCanonical(owner)
+	a.Node = canonical
+	if sanitized := sanitizePeerName(canonical); sanitized != "" {
 		a.PaneID = QualifyPeerPaneID(sanitized, a.PaneID)
 	}
 	return a
 }
 
-func canonicalizeAlertsRaw(raw json.RawMessage, originNode string) json.RawMessage {
+func canonicalizeAlertsRaw(raw json.RawMessage, originNode string, agg *Aggregator) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -738,14 +754,14 @@ func canonicalizeAlertsRaw(raw json.RawMessage, originNode string) json.RawMessa
 	if err := json.Unmarshal(raw, &alerts); err != nil {
 		return raw
 	}
-	encoded, err := json.Marshal(canonicalizeAlertsForCluster(alerts, originNode))
+	encoded, err := json.Marshal(canonicalizeAlertsForCluster(alerts, agg, originNode))
 	if err != nil {
 		return raw
 	}
 	return encoded
 }
 
-func localizeAlertsForNode(raw json.RawMessage, originNode, localNode string) []byte {
+func localizeAlertsForNode(raw json.RawMessage, originNode, localNode string, agg *Aggregator) []byte {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -755,16 +771,30 @@ func localizeAlertsForNode(raw json.RawMessage, originNode, localNode string) []
 	}
 	localTrim := strings.TrimSpace(localNode)
 	localSan := sanitizePeerName(localTrim)
+	resolveDisplay := func(owner string) (string, bool) {
+		if localTrim != "" && (owner == localTrim || sanitizePeerName(owner) == localSan) {
+			return localTrim, true
+		}
+		if agg != nil {
+			return agg.aliasForCanonicalNode(owner), false
+		}
+		return owner, false
+	}
 	for i, a := range alerts {
 		if a.PaneID == "" {
+			if owner := strings.TrimSpace(a.Node); owner != "" {
+				a.Node, _ = resolveDisplay(owner)
+			}
+			alerts[i] = a
 			continue
 		}
 		if targetNode, rawPaneID, isQualified := SplitNodePaneID(a.PaneID); isQualified {
-			if a.Node == "" {
-				a.Node = targetNode
-			}
-			if localTrim != "" && (targetNode == localTrim || targetNode == localSan) {
+			displayNode, isLocal := resolveDisplay(targetNode)
+			a.Node = displayNode
+			if isLocal {
 				a.PaneID = rawPaneID
+			} else if san := sanitizePeerName(displayNode); san != "" {
+				a.PaneID = QualifyPeerPaneID(san, rawPaneID)
 			} else {
 				a.PaneID = QualifyPeerPaneID(targetNode, rawPaneID)
 			}
@@ -774,14 +804,12 @@ func localizeAlertsForNode(raw json.RawMessage, originNode, localNode string) []
 				owner = strings.TrimSpace(originNode)
 			}
 			if owner != "" {
-				if a.Node == "" {
-					a.Node = owner
-				}
-				ownerSan := sanitizePeerName(owner)
-				if localTrim != "" && (owner == localTrim || ownerSan == localSan) {
-					// Already unqualified for this local node.
-				} else if ownerSan != "" {
-					a.PaneID = QualifyPeerPaneID(ownerSan, a.PaneID)
+				displayNode, isLocal := resolveDisplay(owner)
+				a.Node = displayNode
+				if !isLocal {
+					if san := sanitizePeerName(displayNode); san != "" {
+						a.PaneID = QualifyPeerPaneID(san, a.PaneID)
+					}
 				}
 			}
 		}
@@ -877,7 +905,7 @@ func WireClusterStore(
 	applyNotifyState := func(snap store.ClusterSnapshot) {
 		if notifier != nil {
 			localizedPins := localizePinsForNode(snap.Pins, snap.OriginNode, localNode, agg)
-			localizedAlerts := localizeAlertsForNode(snap.Alerts, snap.OriginNode, localNode)
+			localizedAlerts := localizeAlertsForNode(snap.Alerts, snap.OriginNode, localNode, agg)
 			notifier.ApplySnapshot(snap.NotifyConfig, localizedPins, localizedAlerts)
 		}
 	}
@@ -950,7 +978,7 @@ func WireClusterStore(
 			}
 			defaults[store.SectionPins] = canonicalizePinsForCluster(pins, agg, localNode)
 			alerts, _ := notifier.List(false, math.MaxInt)
-			defaults[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, localNode)
+			defaults[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, agg, localNode)
 		}
 		if agg != nil {
 			defaults[store.SectionPeers] = agg.ExportPeerDirectory()
@@ -963,7 +991,7 @@ func WireClusterStore(
 		}
 		if rawAlerts, ok := updates[store.SectionAlerts]; ok {
 			if alerts, ok := rawAlerts.([]notify.Alert); ok {
-				updates[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, localNode)
+				updates[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, agg, localNode)
 			}
 		}
 
@@ -1017,7 +1045,7 @@ func WireClusterStore(
 			incoming.Pins = canonicalizePinsRaw(incoming.Pins, incoming.OriginNode, agg)
 		}
 		if len(incoming.Alerts) > 0 {
-			incoming.Alerts = canonicalizeAlertsRaw(incoming.Alerts, incoming.OriginNode)
+			incoming.Alerts = canonicalizeAlertsRaw(incoming.Alerts, incoming.OriginNode, agg)
 		}
 		applied, next, err := st.ApplyRemoteSnapshot(incoming)
 		if err != nil || !applied {

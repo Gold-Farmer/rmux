@@ -2143,6 +2143,166 @@ func TestReaddedAliasDoesNotSelfDestructAfterHealthResolve(t *testing.T) {
 	}
 }
 
+func TestReplicatedAlertTranslatesAcrossPeerAliases(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	openWired := func(name string) (*store.Store, *Aggregator, *notify.Manager, func(store.ClusterSnapshot) (bool, error)) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		nm, err := notify.NewManager(50, "")
+		if err != nil {
+			t.Fatalf("NewManager(%s): %v", name, err)
+		}
+		ag := NewAggregator(name, nil, "", nil)
+		ag.watcher = newFakeLocalWatcher()
+		ag.ctx = ctx
+		_, apply := WireClusterStore(st, name, ag, nil, nm)
+		return st, ag, nm, apply
+	}
+
+	alertsByID := func(nm *notify.Manager) map[string]notify.Alert {
+		list, _ := nm.List(false, 50)
+		m := make(map[string]notify.Alert, len(list))
+		for _, a := range list {
+			m[a.ID] = a
+		}
+		return m
+	}
+
+	stWorker, _, nmWorker, applyWorker := openWired("worker")
+	stHub1, hub1, nmHub1, applyHub1 := openWired("hub1")
+	_, hub2, nmHub2, applyHub2 := openWired("hub2")
+
+	hub1.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681"},
+		hostname: "worker",
+	}
+	hub2.peers["ml-box"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "ml-box", BaseURL: "http://10.0.0.5:7681"},
+		hostname: "worker",
+	}
+
+	// 1. Worker-originated plain and socket-qualified alerts replicate to hub1 as @gpu1/<raw> (Node="gpu1")
+	// and to hub2 as @ml-box/<raw> (Node="ml-box").
+	if _, ok := nmWorker.Publish(notify.Alert{ID: "a-plain", Kind: notify.KindNeedsAttention, Node: "worker", PaneID: "%1", SessionName: "train", Body: "Allow?"}); !ok {
+		t.Fatalf("publish a-plain failed")
+	}
+	if _, ok := nmWorker.Publish(notify.Alert{ID: "a-sock", Kind: notify.KindNeedsAttention, Node: "worker", PaneID: "custom-sock:%2", SessionName: "eval", Body: "Allow sock?"}); !ok {
+		t.Fatalf("publish a-sock failed")
+	}
+	wSnap, _ := stWorker.LoadSnapshot()
+	if applied, err := applyHub1(wSnap); err != nil || !applied {
+		t.Fatalf("applyHub1(wSnap) = (%v, %v)", applied, err)
+	}
+	if applied, err := applyHub2(wSnap); err != nil || !applied {
+		t.Fatalf("applyHub2(wSnap) = (%v, %v)", applied, err)
+	}
+
+	h1Alerts := alertsByID(nmHub1)
+	if h1Alerts["a-plain"].Node != "gpu1" || h1Alerts["a-plain"].PaneID != "@gpu1/%1" ||
+		h1Alerts["a-sock"].Node != "gpu1" || h1Alerts["a-sock"].PaneID != "@gpu1/custom-sock:%2" {
+		t.Fatalf("hub1 alerts not translated to alias gpu1: %+v", h1Alerts)
+	}
+	h2Alerts := alertsByID(nmHub2)
+	if h2Alerts["a-plain"].Node != "ml-box" || h2Alerts["a-plain"].PaneID != "@ml-box/%1" ||
+		h2Alerts["a-sock"].Node != "ml-box" || h2Alerts["a-sock"].PaneID != "@ml-box/custom-sock:%2" {
+		t.Fatalf("hub2 alerts not translated to alias ml-box: %+v", h2Alerts)
+	}
+
+	// 2. Hub1-originated alert for alias @gpu1/%3 persists canonically as @worker/%3 (Node="worker"),
+	// localizes on worker to %3 (Node="worker"), on hub1 to @gpu1/%3 (Node="gpu1"), and on hub2 to @ml-box/%3 (Node="ml-box").
+	if _, ok := nmHub1.Publish(notify.Alert{ID: "a-hub", Kind: notify.KindNeedsAttention, Node: "gpu1", PaneID: "@gpu1/%3", SessionName: "build", Body: "Proceed?"}); !ok {
+		t.Fatalf("publish a-hub failed")
+	}
+	h1Snap, _ := stHub1.LoadSnapshot()
+	var dbAlerts []notify.Alert
+	if err := json.Unmarshal(h1Snap.Alerts, &dbAlerts); err != nil {
+		t.Fatalf("unmarshal hub1 db alerts: %v", err)
+	}
+	var foundHubCanonical bool
+	for _, a := range dbAlerts {
+		if a.ID == "a-hub" {
+			if a.Node != "worker" || a.PaneID != "@worker/%3" {
+				t.Fatalf("a-hub not stored canonically: %+v", a)
+			}
+			foundHubCanonical = true
+		}
+	}
+	if !foundHubCanonical {
+		t.Fatalf("missing a-hub in canonical SQLite snapshot: %+v", dbAlerts)
+	}
+	if applied, err := applyWorker(h1Snap); err != nil || !applied {
+		t.Fatalf("applyWorker(h1Snap) = (%v, %v)", applied, err)
+	}
+	if applied, err := applyHub2(h1Snap); err != nil || !applied {
+		t.Fatalf("applyHub2(h1Snap) = (%v, %v)", applied, err)
+	}
+	if got := alertsByID(nmHub1)["a-hub"]; got.Node != "gpu1" || got.PaneID != "@gpu1/%3" {
+		t.Fatalf("hub1 a-hub = %+v, want gpu1 / @gpu1/%%3", got)
+	}
+	if got := alertsByID(nmWorker)["a-hub"]; got.Node != "worker" || got.PaneID != "%3" {
+		t.Fatalf("worker a-hub = %+v, want worker / %%3", got)
+	}
+	if got := alertsByID(nmHub2)["a-hub"]; got.Node != "ml-box" || got.PaneID != "@ml-box/%3" {
+		t.Fatalf("hub2 a-hub = %+v, want ml-box / @ml-box/%%3", got)
+	}
+
+	// 3. Deferred resolution: alert received before /api/health resolves alias hostname is re-localized without bumping DB version.
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"hostname": "worker"})
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	stLate, hubLate, nmLate, applyLate := openWired("hub-late")
+	if applied, err := applyLate(h1Snap); err != nil || !applied {
+		t.Fatalf("applyLate(h1Snap) = (%v, %v)", applied, err)
+	}
+	beforeVer, _ := stLate.LoadSnapshot()
+	if got := alertsByID(nmLate)["a-plain"]; got.Node != "worker" || got.PaneID != "@worker/%1" {
+		t.Fatalf("expected unresolved hubLate alert to stay worker / @worker/%%1 initially, got %+v", got)
+	}
+	if err := hubLate.Start(ctx, []PeerConfig{{Name: "gpu1", BaseURL: workerSrv.URL}}); err != nil {
+		t.Fatalf("hubLate.Start: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := alertsByID(nmLate)["a-plain"]; got.Node == "gpu1" && got.PaneID == "@gpu1/%1" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := alertsByID(nmLate)["a-plain"]; got.Node != "gpu1" || got.PaneID != "@gpu1/%1" {
+		t.Fatalf("expected hubLate alert re-localized to gpu1 / @gpu1/%%1 after /api/health, got %+v", got)
+	}
+	if got := alertsByID(nmLate)["a-sock"]; got.Node != "gpu1" || got.PaneID != "@gpu1/custom-sock:%2" {
+		t.Fatalf("expected hubLate sock alert re-localized to gpu1 / @gpu1/custom-sock:%%2, got %+v", got)
+	}
+	afterVer, _ := stLate.LoadSnapshot()
+	if afterVer.Version != beforeVer.Version {
+		t.Fatalf("re-localization must not bump DB version: before=%d after=%d", beforeVer.Version, afterVer.Version)
+	}
+}
+
 func TestPinnedSessionOwnershipTranslatesAcrossPeerAliases(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
