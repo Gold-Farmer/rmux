@@ -896,11 +896,14 @@
   function renderPermissionModal() {
     if (!els.permissionModal) return;
     if (state.permissionQueue.length === 0) {
+      if (els.btnPermJump) els.btnPermJump.disabled = false;
       els.permissionModal.classList.add("hidden");
       return;
     }
     const current = state.permissionQueue[0];
     const { node, alert, perm } = current;
+    const isInFlight = !!current.inFlight;
+    if (els.btnPermJump) els.btnPermJump.disabled = isInFlight;
     const host = alert.node || node.hostname || node.baseURL;
     const createdStr = alert.created_at ? new Date(alert.created_at).toLocaleTimeString() : "";
 
@@ -929,13 +932,17 @@
       ? alert.suggested_actions
       : defaultPermissionActions(perm.agent.id);
 
+    const actionButtons = [];
     for (const act of actions) {
       const btn = document.createElement("button");
       const labelLower = String(act.label || "").toLowerCase();
       const cls = act.style || (/取消|拒绝|esc|ctrl\+c|\bno\b|\(n\)/i.test(labelLower) ? "perm-deny" : "perm-allow");
       btn.className = `quick-act-btn ${cls}`;
       btn.textContent = act.label;
+      btn.disabled = isInFlight;
+      actionButtons.push(btn);
       btn.onclick = async () => {
+        if (current.inFlight) return;
         if (!isNodeActive(node)) {
           prunePermissionQueue((item) => item.key === current.key);
           return;
@@ -946,13 +953,27 @@
           showToast("权限请求已失效", "该终端已不再等待此授权，可能已在终端中处理", "info");
           return;
         }
+        const syncDisabledIfCurrent = (disabled) => {
+          if (state.permissionQueue[0] !== current) return;
+          actionButtons.forEach((b) => { b.disabled = disabled; });
+          if (els.permActions) {
+            els.permActions.querySelectorAll("button").forEach((b) => { b.disabled = disabled; });
+          }
+          if (els.btnPermJump) els.btnPermJump.disabled = disabled;
+        };
+        current.inFlight = true;
+        syncDisabledIfCurrent(true);
         const ok = await sendToPane(node, alert.pane_id, {
           text: act.text,
           key: act.key,
           enter: act.enter,
         });
+        current.inFlight = false;
         if (!ok) {
-          showToast("发送授权响应失败", "请检查终端连接后重试，该权限请求仍保留待处理", "attention");
+          syncDisabledIfCurrent(false);
+          if (state.permissionQueue.includes(current)) {
+            showToast("发送授权响应失败", "请检查终端连接后重试，该权限请求仍保留待处理", "attention");
+          }
           return;
         }
         if (alert.id && !alert.acked && isNodeActive(node)) {
@@ -1784,6 +1805,7 @@
   };
 
   let newSessionModalGen = 0;
+  let newSessionNodeTouched = false;
 
   function loadRecentDirsMap() {
     try {
@@ -1880,7 +1902,7 @@
     }
   }
 
-  function renderNewSessionNodeOptions(hubNode, peers, defaultPeerName) {
+  function renderNewSessionNodeOptions(hubNode, peers, defaultPeerName, { preserveSelection = false } = {}) {
     if (!els.newSessNode || !hubNode) return;
     const prevVal = els.newSessNode.value;
     els.newSessNode.innerHTML = "";
@@ -1900,7 +1922,9 @@
       els.newSessNode.appendChild(opt);
     }
 
-    if (prevVal && seen.has(prevVal)) {
+    if (preserveSelection && newSessionNodeTouched && (prevVal === "" || seen.has(prevVal))) {
+      els.newSessNode.value = prevVal;
+    } else if (prevVal && seen.has(prevVal)) {
       els.newSessNode.value = prevVal;
     } else if (defaultPeerName && seen.has(defaultPeerName) && defaultPeerName !== hubNode.hostname) {
       els.newSessNode.value = defaultPeerName;
@@ -1912,6 +1936,7 @@
 
   if (els.newSessNode) {
     els.newSessNode.onchange = () => {
+      newSessionNodeTouched = true;
       const hubNode = activeNode();
       if (!hubNode) return;
       renderNewSessionDirSuggestions(hubNode, els.newSessNode.value);
@@ -1932,6 +1957,7 @@
     const hubNode = activeNode();
     if (!hubNode) return showAuthModal();
     const gen = ++newSessionModalGen;
+    newSessionNodeTouched = false;
     const selectedPane = findSelectedPane();
     const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
 
@@ -1943,7 +1969,7 @@
       }
     }
     if (els.newSessNode) els.newSessNode.value = "";
-    renderNewSessionNodeOptions(hubNode, knownPeers, defaultPeer);
+    renderNewSessionNodeOptions(hubNode, knownPeers, defaultPeer, { preserveSelection: false });
     els.newSessionModal.classList.remove("hidden");
     setTimeout(() => els.newSessName.focus(), 50);
 
@@ -1951,7 +1977,7 @@
     try {
       const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
       if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden")) return;
-      renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer);
+      renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer, { preserveSelection: true });
     } catch (_) {}
   };
   els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
@@ -2085,6 +2111,7 @@
         return;
       }
       const current = state.permissionQueue[0];
+      if (current.inFlight) return;
       state.dismissedPermissionIDs.add(current.key);
       prunePermissionQueue((item) => item.key === current.key);
       await jumpToAlert(current.node, current.alert);
