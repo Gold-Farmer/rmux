@@ -179,7 +179,6 @@ func NewManagerWithPins(maxHistory int, configFile, pinsFile string) (*Manager, 
 
 func normalizePin(p PinnedSession) (PinnedSession, bool) {
 	p.Node = strings.TrimSpace(p.Node)
-	p.Socket = strings.TrimSpace(p.Socket)
 	if p.Socket == "" {
 		p.Socket = "default"
 	}
@@ -190,7 +189,7 @@ func normalizePin(p PinnedSession) (PinnedSession, bool) {
 }
 
 func pinKey(node, socket, session string) string {
-	s := strings.TrimSpace(socket)
+	s := socket
 	if s == "" {
 		s = "default"
 	}

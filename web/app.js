@@ -327,8 +327,8 @@
 
   function socketFromPaneID(paneID) {
     if (!paneID) return "";
-    let id = String(paneID).trim();
-    if (!id) return "";
+    let id = String(paneID);
+    if (!id.trim()) return "";
     const slash = id.indexOf("/");
     if (id.startsWith("@") && slash > 1 && slash + 1 < id.length) {
       id = id.slice(slash + 1);

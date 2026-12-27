@@ -965,4 +965,41 @@ func TestPinsAPISyncsOverWSAlerts(t *testing.T) {
 	if len(spacedUnpinResp.Pins) != 0 {
 		t.Fatalf("spaced unpin response = %+v, want empty", spacedUnpinResp.Pins)
 	}
+
+	// Whitespace-padded socket names must survive /api/pins round-trip unchanged.
+	sockReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/pins", strings.NewReader(`{"socket":" work ","session":"agent"}`))
+	sockReq.Header.Set("Authorization", "Bearer "+token)
+	sockReq.Header.Set("Content-Type", "application/json")
+	sockResp, err := http.DefaultClient.Do(sockReq)
+	if err != nil || sockResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/pins spaced socket status=%v err=%v", sockResp, err)
+	}
+	var spacedSockResp struct {
+		Pins []notify.PinnedSession `json:"pins"`
+	}
+	if err := json.NewDecoder(sockResp.Body).Decode(&spacedSockResp); err != nil {
+		_ = sockResp.Body.Close()
+		t.Fatalf("decode spaced socket pin response: %v", err)
+	}
+	_ = sockResp.Body.Close()
+	if len(spacedSockResp.Pins) != 1 || spacedSockResp.Pins[0].Socket != " work " || spacedSockResp.Pins[0].Session != "agent" {
+		t.Fatalf("spaced socket pin response = %+v, want socket %q session %q", spacedSockResp.Pins, " work ", "agent")
+	}
+	unpinSockReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/pins?socket="+url.QueryEscape(" work ")+"&session=agent", nil)
+	unpinSockReq.Header.Set("Authorization", "Bearer "+token)
+	unpinSockResp, err := http.DefaultClient.Do(unpinSockReq)
+	if err != nil || unpinSockResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/pins spaced socket status=%v err=%v", unpinSockResp, err)
+	}
+	var spacedSockUnpinResp struct {
+		Pins []notify.PinnedSession `json:"pins"`
+	}
+	if err := json.NewDecoder(unpinSockResp.Body).Decode(&spacedSockUnpinResp); err != nil {
+		_ = unpinSockResp.Body.Close()
+		t.Fatalf("decode spaced socket unpin response: %v", err)
+	}
+	_ = unpinSockResp.Body.Close()
+	if len(spacedSockUnpinResp.Pins) != 0 {
+		t.Fatalf("spaced socket unpin response = %+v, want empty", spacedSockUnpinResp.Pins)
+	}
 }

@@ -516,6 +516,73 @@ func TestPinSessionPreservesExactSessionWhitespace(t *testing.T) {
 	}
 }
 
+func TestPinSessionPreservesExactSocketWhitespace(t *testing.T) {
+	pinsFile := filepath.Join(t.TempDir(), "rtd", "pins.json")
+	m, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+
+	// Absent socket defaults to "default"; non-empty whitespace sockets stay verbatim.
+	pins, err := m.PinSession(PinnedSession{Node: "hub", Socket: "", Session: "agent"})
+	if err != nil {
+		t.Fatalf("PinSession(empty socket): %v", err)
+	}
+	if len(pins) != 1 || pins[0].Socket != "default" {
+		t.Fatalf("expected empty socket to default to \"default\", got %+v", pins)
+	}
+
+	if _, err := m.PinSession(PinnedSession{Node: "hub", Socket: " work ", Session: "agent"}); err != nil {
+		t.Fatalf("PinSession(\" work \"): %v", err)
+	}
+	if _, err := m.PinSession(PinnedSession{Node: "hub", Socket: "work", Session: "agent"}); err != nil {
+		t.Fatalf("PinSession(\"work\"): %v", err)
+	}
+	pins, err = m.PinSession(PinnedSession{Node: "hub", Socket: "   ", Session: "agent"})
+	if err != nil {
+		t.Fatalf("PinSession(\"   \"): %v", err)
+	}
+	if len(pins) != 4 ||
+		pins[0].Socket != "default" ||
+		pins[1].Socket != " work " ||
+		pins[2].Socket != "work" ||
+		pins[3].Socket != "   " {
+		t.Fatalf("pins with distinct sockets = %+v, want [\"default\", \" work \", \"work\", \"   \"]", pins)
+	}
+
+	// Reload from disk preserves exact socket names without collapsing or defaulting whitespace sockets.
+	m2, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("reload NewManagerWithPins: %v", err)
+	}
+	reloaded := m2.ListPins()
+	if len(reloaded) != 4 ||
+		reloaded[0].Socket != "default" ||
+		reloaded[1].Socket != " work " ||
+		reloaded[2].Socket != "work" ||
+		reloaded[3].Socket != "   " {
+		t.Fatalf("reloaded pins = %+v, want [\"default\", \" work \", \"work\", \"   \"]", reloaded)
+	}
+
+	// Unpinning " work " removes only " work ".
+	after, err := m.UnpinSession("hub", " work ", "agent")
+	if err != nil {
+		t.Fatalf("UnpinSession(\" work \"): %v", err)
+	}
+	if len(after) != 3 || after[0].Socket != "default" || after[1].Socket != "work" || after[2].Socket != "   " {
+		t.Fatalf("pins after unpinning \" work \" = %+v, want [\"default\", \"work\", \"   \"]", after)
+	}
+
+	// Unpinning "   " removes only "   ", leaving "default" and "work".
+	after, err = m.UnpinSession("hub", "   ", "agent")
+	if err != nil {
+		t.Fatalf("UnpinSession(\"   \"): %v", err)
+	}
+	if len(after) != 2 || after[0].Socket != "default" || after[1].Socket != "work" {
+		t.Fatalf("pins after unpinning \"   \" = %+v, want [\"default\", \"work\"]", after)
+	}
+}
+
 func TestStreamEventMarshalPins(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 
