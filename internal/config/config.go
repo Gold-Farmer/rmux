@@ -3,9 +3,11 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -122,7 +124,18 @@ func (c *Config) LLMEnabled() bool {
 }
 
 func (c *Config) TLSEnabled() bool {
-	return c.TLSAuto || (c.TLSCert != "" && c.TLSKey != "")
+	return c.TLSAuto || (strings.TrimSpace(c.TLSCert) != "" && strings.TrimSpace(c.TLSKey) != "")
+}
+
+// ValidateTLS rejects partial TLS certificate/key configurations so rtd never
+// silently falls back to plaintext HTTP when TLS was partially configured.
+func (c *Config) ValidateTLS() error {
+	hasCert := strings.TrimSpace(c.TLSCert) != ""
+	hasKey := strings.TrimSpace(c.TLSKey) != ""
+	if hasCert != hasKey {
+		return errors.New("--tls-cert and --tls-key must be specified together")
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {
