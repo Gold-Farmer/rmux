@@ -395,6 +395,27 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 	}
 }
 
+// ReinspectAll re-evaluates all currently tracked panes (for example after custom action rules
+// are added, updated, or deleted) so rule changes apply immediately to quiet panes.
+func (w *Watcher) ReinspectAll(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.mu.RLock()
+	paneIDs := make([]string, 0, len(w.trackers))
+	for id := range w.trackers {
+		paneIDs = append(paneIDs, id)
+	}
+	w.mu.RUnlock()
+
+	for _, id := range paneIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		w.inspectPane(ctx, id, false)
+	}
+}
+
 // inspectPane captures a single pane over the Control Mode pipe and runs:
 // 1. User ActionRules (filter/ignore, custom notify, or direct auto-reply)
 // 2. Built-in heuristic rules

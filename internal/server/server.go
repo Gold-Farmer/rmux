@@ -252,6 +252,9 @@ func (s *Server) handleUpsertRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if s.watcher != nil {
+		s.watcher.ReinspectAll(r.Context())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": rule})
 }
 
@@ -264,6 +267,9 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	if err := s.rules.Delete(id); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.watcher != nil {
+		s.watcher.ReinspectAll(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

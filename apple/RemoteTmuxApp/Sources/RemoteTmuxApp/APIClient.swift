@@ -134,12 +134,18 @@ public final class RemoteTmuxStore: ObservableObject {
         baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
+    private static let queryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.urlQueryAllowed
+        cs.remove(charactersIn: "&=+?#/")
+        return cs
+    }()
+
     private func openEventsSocket(generation: UInt64) {
         wsTask?.cancel(with: .goingAway, reason: nil)
         let wsBase = normalizedBaseURL
             .replacingOccurrences(of: "https://", with: "wss://")
             .replacingOccurrences(of: "http://", with: "ws://")
-        guard let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encodedToken = token.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed),
               let url = URL(string: "\(wsBase)/ws/events?token=\(encodedToken)") else { return }
 
         let task = session.webSocketTask(with: url)

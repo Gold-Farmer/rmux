@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,5 +199,130 @@ exit 0
 	w.maybeTriggerLLM(context.Background(), "%0")
 	if got := llmCalls.Load(); got != beforeCalls {
 		t.Fatalf("maybeTriggerLLM invoked LLM %d times for custom notify rule, want 0", got-beforeCalls)
+	}
+}
+
+func TestReinspectAllAppliesRuleChanges(t *testing.T) {
+	dir := t.TempDir()
+	sentLog := filepath.Join(dir, "sent.log")
+	fakeTmux := filepath.Join(dir, "tmux")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    capture-pane)
+      printf 'Do you want to proceed? [Y/n]\n'
+      exit 0
+      ;;
+    send-keys)
+      printf '%s\n' "$*" >> "` + sentLog + `"
+      exit 0
+      ;;
+  esac
+done
+exit 0
+`
+	if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+
+	rs, err := NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	mgr := tmux.NewServerManager(fakeTmux, "default", "")
+	mgr.DiscoverAndSync(context.Background())
+	w := NewWatcher(mgr, nil, rs, "", time.Second, time.Hour, time.Hour, time.Hour)
+
+	ch, unsub := w.Subscribe()
+	defer unsub()
+
+	now := time.Now()
+	w.mu.Lock()
+	w.trackers["%0"] = &paneTracker{
+		state: PaneState{
+			Pane: tmux.Pane{
+				PaneID:         "%0",
+				SessionName:    "work",
+				WindowName:     "agent",
+				CurrentCommand: "claude",
+			},
+			Status:        StatusNeedsAttention,
+			Reason:        "等待确认 (y/n)",
+			Source:        "rules",
+			LastChangedAt: now.Add(-2 * time.Hour),
+			UpdatedAt:     now,
+		},
+		lastChangedAt: now.Add(-2 * time.Hour),
+	}
+	w.mu.Unlock()
+
+	// 1. Adding a reply rule triggers auto-reply on the already-quiet waiting pane.
+	if err := rs.Upsert(ActionRule{
+		ID:         "reply-yn",
+		Name:       "Auto confirm",
+		Enabled:    true,
+		Pattern:    `\[Y/n\]`,
+		Action:     "reply",
+		ReplyText:  "y",
+		ReplyEnter: true,
+	}); err != nil {
+		t.Fatalf("Upsert reply rule: %v", err)
+	}
+
+	w.ReinspectAll(context.Background())
+
+	sent, err := os.ReadFile(sentLog)
+	if err != nil || !strings.Contains(string(sent), "send-keys") {
+		t.Fatalf("expected ReinspectAll to execute auto-reply send-keys, got %q (err=%v)", string(sent), err)
+	}
+	w.mu.RLock()
+	st := w.trackers["%0"].state
+	w.mu.RUnlock()
+	if st.Status != StatusRunning || st.Source != "auto" {
+		t.Fatalf("after adding reply rule: status=%q source=%q, want running/auto", st.Status, st.Source)
+	}
+
+	// Drain events emitted by the auto-reply reinspection.
+	for {
+		select {
+		case <-ch:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	// 2. Replace with an ignore rule, verify pane is suppressed, then delete it and confirm re-alert.
+	if err := rs.Delete("reply-yn"); err != nil {
+		t.Fatalf("Delete reply rule: %v", err)
+	}
+	if err := rs.Upsert(ActionRule{
+		ID:      "ignore-yn",
+		Name:    "Mute prompt",
+		Enabled: true,
+		Pattern: `\[Y/n\]`,
+		Action:  "ignore",
+	}); err != nil {
+		t.Fatalf("Upsert ignore rule: %v", err)
+	}
+	w.ReinspectAll(context.Background())
+
+	w.mu.RLock()
+	st = w.trackers["%0"].state
+	w.mu.RUnlock()
+	if st.Status != StatusIdle || st.Source != "filter" {
+		t.Fatalf("after adding ignore rule: status=%q source=%q, want idle/filter", st.Status, st.Source)
+	}
+
+	if err := rs.Delete("ignore-yn"); err != nil {
+		t.Fatalf("Delete ignore rule: %v", err)
+	}
+	w.ReinspectAll(context.Background())
+
+	w.mu.RLock()
+	st = w.trackers["%0"].state
+	w.mu.RUnlock()
+	if st.Status != StatusNeedsAttention || st.Source != "rules" {
+		t.Fatalf("after deleting ignore rule: status=%q source=%q, want needs_attention/rules", st.Status, st.Source)
 	}
 }
