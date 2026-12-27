@@ -174,6 +174,134 @@ html, body {
 .alert-item.kind-needs_attention { border-left-color: var(--attention); }
 .alert-item.kind-error { border-left-color: var(--error); }
 .alert-item.kind-new_text { border-left-color: var(--accent); }
+.alert-item.is-permission {
+  border-left-color: #f59e0b;
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), var(--bg));
+}
+.alerts-filter-summary {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: -4px 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.queue-order-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-right: 5px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+.agent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.agent-badge.agent-codex {
+  background: rgba(63, 185, 80, 0.18);
+  color: #56d364;
+  border-color: rgba(63, 185, 80, 0.45);
+}
+.agent-badge.agent-agy {
+  background: rgba(88, 166, 255, 0.18);
+  color: #79c0ff;
+  border-color: rgba(88, 166, 255, 0.45);
+}
+.agent-badge.agent-claudecode {
+  background: rgba(210, 168, 255, 0.18);
+  color: #d2a8ff;
+  border-color: rgba(210, 168, 255, 0.45);
+}
+.modal-permission {
+  z-index: 80;
+}
+.permission-card {
+  border-color: rgba(245, 158, 11, 0.75);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+.permission-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.permission-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.perm-queue-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(248, 81, 73, 0.2);
+  color: #ff7b72;
+}
+.permission-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.permission-body {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  background: #090c10;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e6edf3;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.permission-actions .quick-act-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.permission-actions .quick-act-btn.perm-allow {
+  background: rgba(63, 185, 80, 0.18);
+  border-color: rgba(63, 185, 80, 0.5);
+  color: #56d364;
+}
+.permission-actions .quick-act-btn.perm-allow:hover {
+  background: rgba(63, 185, 80, 0.3);
+}
+.permission-actions .quick-act-btn.perm-deny {
+  background: rgba(248, 81, 73, 0.14);
+  border-color: rgba(248, 81, 73, 0.45);
+  color: #ff7b72;
+}
+.permission-actions .quick-act-btn.perm-deny:hover {
+  background: rgba(248, 81, 73, 0.26);
+}
 .alert-item-head {
   display: flex;
   align-items: center;
@@ -763,6 +891,56 @@ html, body {
   color: var(--text-muted);
   padding: 28px 12px;
   font-size: 13px;
+}
+
+.dir-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+.dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  cursor: pointer;
+}
+.dir-chip:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+.dir-chip.active {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.16);
+}
+.dir-chip-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.dir-chip-tag {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(88, 166, 255, 0.14);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.dir-chip-tag.recent {
+  background: rgba(139, 148, 158, 0.2);
+  color: var(--text-muted);
 }
 
 .hidden { display: none !important; }

@@ -30,6 +30,22 @@ func TestEvaluateRules(t *testing.T) {
 			wantStatus:      StatusNeedsAttention,
 		},
 		{
+			name:            "Codex CLI command approval prompt",
+			cmd:             "codex",
+			output:          "Would you like to run the following command?\n$ git push origin feat\n› 1. Yes, proceed\n  2. Yes, and don't ask again for commands that start with git push\n  3. No",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusNeedsAttention,
+		},
+		{
+			name:            "Antigravity (agy) permission request",
+			cmd:             "agy",
+			output:          "Tool permission: run_command\nAllow this command?\n1. Allow once\n2. Allow for this workspace\n3. Deny",
+			recentlyChanged: false,
+			isQuiet:         true,
+			wantStatus:      StatusNeedsAttention,
+		},
+		{
 			name:            "Yes/No confirmation",
 			cmd:             "aider",
 			output:          "Apply changes to main.go? [Y/n]",
