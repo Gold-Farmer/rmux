@@ -2615,9 +2615,12 @@
       els.newSessNode.appendChild(opt);
     }
 
-    if (preserveSelection && newSessionNodeTouched && (prevVal === "" || seen.has(prevVal))) {
-      els.newSessNode.value = prevVal;
-    } else if (prevVal && seen.has(prevVal)) {
+    const canKeepPrev = preserveSelection && (
+      newSessionNodeTouched
+        ? (prevVal === "" || seen.has(prevVal))
+        : (prevVal && seen.has(prevVal))
+    );
+    if (canKeepPrev) {
       els.newSessNode.value = prevVal;
     } else if (defaultPeerName && seen.has(defaultPeerName) && defaultPeerName !== hubNode.hostname) {
       els.newSessNode.value = defaultPeerName;
@@ -2648,7 +2651,11 @@
 
   function closeNewSessionModal() {
     newSessionModalGen++;
+    newSessionNodeTouched = false;
     state.newSessionHubNode = null;
+    if (els.newSessNode) {
+      els.newSessNode.value = "";
+    }
     if (els.newSessionModal) {
       els.newSessionModal.classList.add("hidden");
     }
