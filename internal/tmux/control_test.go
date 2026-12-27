@@ -126,14 +126,23 @@ func TestParsePaneCursor(t *testing.T) {
 		t.Fatalf("expected error for negative cursor_x")
 	}
 
-	full, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\n")
+	full, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\n")
 	if err != nil {
 		t.Fatalf("ParsePaneCursor full modes: %v", err)
 	}
 	if full.X != 7 || full.Y != 2 || !full.Visible ||
 		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
-		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR {
+		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR ||
+		!full.HasScrollRegion || full.ScrollRegionUpper != 4 || full.ScrollRegionLower != 14 {
 		t.Fatalf("unexpected full cursor modes: %+v", full)
+	}
+
+	missingScroll, err := ParsePaneCursor("7\x1f2\x1f1\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f\x1f\n")
+	if err != nil {
+		t.Fatalf("ParsePaneCursor empty scroll fields: %v", err)
+	}
+	if missingScroll.HasScrollRegion {
+		t.Fatalf("expected HasScrollRegion=false for empty scroll fields, got %+v", missingScroll)
 	}
 }
 

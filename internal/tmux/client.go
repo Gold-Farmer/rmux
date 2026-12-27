@@ -155,21 +155,27 @@ var PaneStateFormat = strings.Join([]string{
 	"#{mouse_all_flag}",
 	"#{mouse_utf8_flag}",
 	"#{mouse_sgr_flag}",
+	"#{scroll_region_upper}",
+	"#{scroll_region_lower}",
 }, ListPanesSep)
 
-// PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, and input modes.
+// PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, input modes,
+// and 0-based inclusive scroll region margins.
 type PaneCursor struct {
-	X              int
-	Y              int
-	Visible        bool
-	KeypadCursor   bool
-	KeypadApp      bool
-	BracketedPaste bool
-	MouseStandard  bool
-	MouseButton    bool
-	MouseAll       bool
-	MouseUTF8      bool
-	MouseSGR       bool
+	X                 int
+	Y                 int
+	Visible           bool
+	KeypadCursor      bool
+	KeypadApp         bool
+	BracketedPaste    bool
+	MouseStandard     bool
+	MouseButton       bool
+	MouseAll          bool
+	MouseUTF8         bool
+	MouseSGR          bool
+	HasScrollRegion   bool
+	ScrollRegionUpper int
+	ScrollRegionLower int
 }
 
 // ParsePaneCursor parses output produced by PaneStateFormat or the legacy
@@ -196,18 +202,33 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 	flag := func(idx int) bool {
 		return idx < len(fields) && fields[idx] == "1"
 	}
+	hasScrollRegion := false
+	scrollUpper := 0
+	scrollLower := 0
+	if len(fields) >= 13 && fields[11] != "" && fields[12] != "" {
+		u, uerr := strconv.Atoi(fields[11])
+		l, lerr := strconv.Atoi(fields[12])
+		if uerr == nil && lerr == nil && u >= 0 && l > u {
+			hasScrollRegion = true
+			scrollUpper = u
+			scrollLower = l
+		}
+	}
 	return PaneCursor{
-		X:              x,
-		Y:              y,
-		Visible:        fields[2] != "0",
-		KeypadCursor:   flag(3),
-		KeypadApp:      flag(4),
-		BracketedPaste: flag(5),
-		MouseStandard:  flag(6),
-		MouseButton:    flag(7),
-		MouseAll:       flag(8),
-		MouseUTF8:      flag(9),
-		MouseSGR:       flag(10),
+		X:                 x,
+		Y:                 y,
+		Visible:           fields[2] != "0",
+		KeypadCursor:      flag(3),
+		KeypadApp:         flag(4),
+		BracketedPaste:    flag(5),
+		MouseStandard:     flag(6),
+		MouseButton:       flag(7),
+		MouseAll:          flag(8),
+		MouseUTF8:         flag(9),
+		MouseSGR:          flag(10),
+		HasScrollRegion:   hasScrollRegion,
+		ScrollRegionUpper: scrollUpper,
+		ScrollRegionLower: scrollLower,
 	}, nil
 }
 

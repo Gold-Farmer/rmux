@@ -430,11 +430,15 @@ func formatHydration(snap string, cursor *tmux.PaneCursor) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\x1b[2J\x1b[H")
+	b.WriteString("\x1b[r\x1b[2J\x1b[H")
 	if snap != "" {
 		b.WriteString(strings.ReplaceAll(snap, "\n", "\r\n"))
 	}
 	if cursor != nil {
+		// Restore scroll margins before positioning the cursor because DECSTBM homes the cursor.
+		if cursor.HasScrollRegion {
+			fmt.Fprintf(&b, "\x1b[%d;%dr", cursor.ScrollRegionUpper+1, cursor.ScrollRegionLower+1)
+		}
 		row := cursor.Y + 1
 		col := cursor.X + 1
 		if row < 1 {
