@@ -106,21 +106,18 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 	}
 }
 
-func readProcStatCPU() (total, idle uint64, ok bool) {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return 0, 0, false
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return 0, 0, false
-	}
-	fields := strings.Fields(sc.Text())
+func parseProcStatCPULine(line string) (total, idle uint64, ok bool) {
+	fields := strings.Fields(line)
 	if len(fields) < 5 || fields[0] != "cpu" {
 		return 0, 0, false
 	}
-	for i := 1; i < len(fields); i++ {
+	// Sum only the first 8 counters (user, nice, system, idle, iowait, irq, softirq, steal).
+	// Fields 9 and 10 (guest, guest_nice) are already included in user and nice.
+	limit := len(fields)
+	if limit > 9 {
+		limit = 9
+	}
+	for i := 1; i < limit; i++ {
 		v, err := strconv.ParseUint(fields[i], 10, 64)
 		if err != nil {
 			continue
@@ -132,6 +129,19 @@ func readProcStatCPU() (total, idle uint64, ok bool) {
 		}
 	}
 	return total, idle, total > 0
+}
+
+func readProcStatCPU() (total, idle uint64, ok bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return 0, 0, false
+	}
+	return parseProcStatCPULine(sc.Text())
 }
 
 func readProcMemInfo() (total, used uint64, ok bool) {

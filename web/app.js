@@ -558,9 +558,18 @@
           const data = await nodeAPI(hubNode, "/api/nodes", { skipAuthModal: true });
           const list = Array.isArray(data.nodes) ? data.nodes : [];
           state.hubNodesCache[hubNode.id] = list;
-          return { hubNode, nodes: list };
+          return { hubNode, nodes: list, stale: false, error: "" };
         } catch (err) {
-          return { hubNode, nodes: state.hubNodesCache[hubNode.id] || [], error: err.message };
+          const cached = Array.isArray(state.hubNodesCache[hubNode.id])
+            ? state.hubNodesCache[hubNode.id]
+            : [];
+          const msg = err && err.message ? String(err.message) : "Hub 不可达";
+          const staleNodes = cached.map((info) => Object.assign({}, info, {
+            connected: false,
+            stale: true,
+            last_error: msg,
+          }));
+          return { hubNode, nodes: staleNodes, stale: true, error: msg };
         }
       })
     );
@@ -570,27 +579,50 @@
   function renderNodesView(hubResults) {
     if (!els.nodesGridContainer) return;
     const flat = [];
+    const failedHubs = [];
     for (const r of hubResults) {
-      for (const info of r.nodes) {
-        flat.push({ hubNode: r.hubNode, info });
+      const isStale = !!(r.stale || r.error);
+      const hubError = r.error ? String(r.error) : "";
+      if (isStale) {
+        failedHubs.push({ hubNode: r.hubNode, error: hubError });
+      }
+      for (const rawInfo of Array.isArray(r.nodes) ? r.nodes : []) {
+        const info = isStale
+          ? Object.assign({}, rawInfo, {
+              connected: false,
+              stale: true,
+              last_error: hubError || rawInfo.last_error || "Hub 不可达",
+            })
+          : rawInfo;
+        flat.push({ hubNode: r.hubNode, info, stale: isStale });
       }
     }
-    const onlineCount = flat.filter((x) => x.info.connected).length;
+    const onlineCount = flat.filter((x) => x.info.connected && !x.stale).length;
     const totalSessions = flat.reduce((s, x) => s + (x.info.session_count || 0), 0);
     const totalPanes = flat.reduce((s, x) => s + (x.info.pane_count || 0), 0);
-    els.nodesViewSummary.textContent = `${onlineCount}/${flat.length} 个节点在线 · 共 ${totalSessions} 个会话 · ${totalPanes} 个窗格`;
+    const staleSummary = failedHubs.length > 0 ? ` · ${failedHubs.length} 个 Hub 数据已过期` : "";
+    els.nodesViewSummary.textContent = `${onlineCount}/${flat.length} 个节点在线 · 共 ${totalSessions} 个会话 · ${totalPanes} 个窗格${staleSummary}`;
 
     if (flat.length === 0) {
-      els.nodesGridContainer.innerHTML = `<div class="empty-state">暂无节点信息。</div>`;
+      if (failedHubs.length > 0) {
+        const errText = failedHubs
+          .map((f) => `${f.hubNode ? (f.hubNode.hostname || f.hubNode.baseURL || "Hub") : "Hub"}: ${f.error || "不可达"}`)
+          .join("；");
+        els.nodesGridContainer.innerHTML = `<div class="empty-state">无法获取节点信息（${escapeHTML(errText)}）。</div>`;
+      } else {
+        els.nodesGridContainer.innerHTML = `<div class="empty-state">暂无节点信息。</div>`;
+      }
       return;
     }
 
     els.nodesGridContainer.innerHTML = "";
     let focusedCard = null;
-    for (const { hubNode, info } of flat) {
+    for (const { hubNode, info, stale } of flat) {
+      const isStale = !!(stale || info.stale);
+      const isConnected = !!info.connected && !isStale;
       const card = document.createElement("div");
       const isFocused = state.focusedNodeName && info.name === state.focusedNodeName;
-      card.className = "node-metric-card" + (isFocused ? " highlighted" : "");
+      card.className = "node-metric-card" + (isFocused ? " highlighted" : "") + (isStale ? " stale" : "");
       if (isFocused) focusedCard = card;
 
       const m = info.metrics || null;
@@ -630,8 +662,12 @@
         }
       }
 
+      const staleNoteHTML = isStale
+        ? `<div class="node-stale-note">缓存数据 · Hub 不可达${info.last_error ? `（${escapeHTML(info.last_error)}）` : ""}</div>`
+        : "";
       const metricsHTML = m ? `
         <div class="metric-bars">
+          ${staleNoteHTML}
           <div class="metric-row">
             <div class="metric-row-top">
               <span>CPU (${m.cpu_cores || "-"} 核${m.load_avg_1m ? ` · load ${m.load_avg_1m}` : ""})</span>
@@ -652,12 +688,12 @@
             <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>
           </div>
         </div>
-      ` : `<div class="empty-state" style="padding:10px">${info.connected ? "暂未采集到指标" : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
+      ` : `<div class="empty-state" style="padding:10px">${isConnected ? "暂未采集到指标" : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
 
       card.innerHTML = `
         <div class="node-metric-head">
           <div class="node-metric-title">
-            <span class="conn-dot ${info.connected ? "online" : "offline"}"></span>
+            <span class="conn-dot ${isConnected ? "online" : "offline"}"></span>
             <span>${escapeHTML(info.name)}</span>
             <span class="node-role-tag ${info.role === "peer" ? "peer" : ""}">${info.role === "hub" ? "Hub" : "Peer"}</span>
           </div>
@@ -668,6 +704,7 @@
           <span class="node-stat-pill"><strong>${info.pane_count || 0}</strong> 个窗格</span>
           ${info.attention_count > 0 ? `<span class="node-stat-pill att">${info.attention_count} 需干预</span>` : ""}
           ${info.llm_enabled ? `<span class="node-stat-pill">✨ AI</span>` : ""}
+          ${isStale ? `<span class="node-stat-pill att">数据已过期</span>` : ""}
         </div>
         ${metricsHTML}
         <div class="node-sessions-box"></div>
