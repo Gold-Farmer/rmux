@@ -646,7 +646,44 @@
         } else if (ev.type === "ack" && ev.alert_id) {
           const item = node.alerts.find((a) => a.id === ev.alert_id);
           if (item) item.acked = true;
-          prunePermissionQueue((q) => q.node === node && q.alert.id === ev.alert_id);
+          const ackedKey = `${node.id}::id::${ev.alert_id}`;
+          let changed = false;
+          for (const q of state.permissionQueue) {
+            if (q.node !== node) continue;
+            const hadId = q.alertIds.includes(ev.alert_id);
+            const hadKey = q.keys.includes(ackedKey);
+            if (!hadId && !hadKey) continue;
+            q.alertIds = q.alertIds.filter((id) => id !== ev.alert_id);
+            q.keys = q.keys.filter((k) => k !== ackedKey);
+            changed = true;
+            if (q.alert && q.alert.id === ev.alert_id && q.alertIds.length > 0) {
+              const prevAlert = q.alert;
+              const nextAlert = node.alerts.find((a) => a.id === q.alertIds[q.alertIds.length - 1]);
+              if (nextAlert) {
+                const merged = Object.assign({}, nextAlert);
+                if ((!Array.isArray(merged.suggested_actions) || merged.suggested_actions.length === 0) &&
+                    Array.isArray(prevAlert.suggested_actions) && prevAlert.suggested_actions.length > 0) {
+                  merged.suggested_actions = prevAlert.suggested_actions;
+                }
+                if (merged.kind === "new_text" && prevAlert.kind !== "new_text" && prevAlert.reason) {
+                  merged.reason = prevAlert.reason;
+                }
+                q.alert = merged;
+                const nextPerm = detectPermissionRequest(merged);
+                if (!(merged.kind === "new_text" && prevAlert.kind !== "new_text" && q.perm && q.perm.agent && q.perm.agent.id !== "agent" && nextPerm.agent.id === "agent")) {
+                  q.perm = nextPerm;
+                }
+              }
+            }
+          }
+          const before = state.permissionQueue.length;
+          state.permissionQueue = state.permissionQueue.filter((q) => {
+            if (q.node !== node) return true;
+            return q.alertIds.length > 0 || q.keys.length > 0;
+          });
+          if (changed || state.permissionQueue.length !== before) {
+            renderPermissionModal();
+          }
           updateAlertBadge();
           renderAlertsList();
           renderAll();
@@ -829,6 +866,48 @@
     }
   }
 
+  function permissionQueueKey(node, alert) {
+    if (alert && alert.pane_id) return `${node.id}::pane::${alert.pane_id}`;
+    return permissionItemKey(node, alert);
+  }
+
+  function markSiblingPermissionAlertsDismissed(node, paneId, { ack = false, ackIDs = null } = {}) {
+    if (!paneId || !Array.isArray(node.alerts)) return;
+    for (const a of node.alerts) {
+      if (!a || a.acked || a.pane_id !== paneId || !detectPermissionRequest(a).isPermission) continue;
+      markPermissionDismissed(permissionItemKey(node, a));
+      if (ack && a.id && ackIDs) ackIDs.add(a.id);
+    }
+  }
+
+  function retirePermissionEntry(entry, { ack = false, prune = true } = {}) {
+    if (!entry) return;
+    const { node, alert } = entry;
+    const ackIDs = new Set();
+    for (const k of entry.keys || []) {
+      markPermissionDismissed(k);
+    }
+    if (ack) {
+      for (const id of entry.alertIds || []) {
+        if (id) ackIDs.add(id);
+      }
+    }
+    if (alert && alert.pane_id) {
+      markSiblingPermissionAlertsDismissed(node, alert.pane_id, { ack, ackIDs });
+    }
+    if (ack && isNodeActive(node)) {
+      for (const id of ackIDs) {
+        const rec = Array.isArray(node.alerts) ? node.alerts.find((a) => a && a.id === id) : null;
+        if (!rec || !rec.acked) {
+          nodeAPI(node, `/api/alerts/${encodeURIComponent(id)}/ack`, { method: "POST" }).catch(() => {});
+        }
+      }
+    }
+    if (prune) {
+      prunePermissionQueue((item) => item.key === entry.key);
+    }
+  }
+
   function reconcilePermissionQueue(node) {
     if (!isNodeActive(node)) return;
     const panes = Array.isArray(node.panes) ? node.panes : [];
@@ -840,7 +919,7 @@
       }
       const panePresent = !!(item.alert && item.alert.pane_id && panes.some((p) => p && p.pane_id === item.alert.pane_id));
       if (panePresent && item.seenActive) {
-        markPermissionDismissed(item.key);
+        retirePermissionEntry(item, { ack: false, prune: false });
       }
       return true;
     });
@@ -869,32 +948,70 @@
     if (!isNodeActive(node) || !alert) return;
     const perm = detectPermissionRequest(alert);
     if (!force && (!perm.isPermission || alert.acked)) return;
-    const key = permissionItemKey(node, alert);
-    if (!force && state.dismissedPermissionIDs.has(key)) return;
-    if (state.permissionQueue.some((item) => item.key === key)) {
+    const alertKey = permissionItemKey(node, alert);
+    if (!force && state.dismissedPermissionIDs.has(alertKey)) return;
+    const queueKey = permissionQueueKey(node, alert);
+    const existingIdx = state.permissionQueue.findIndex((item) => item.key === queueKey);
+    if (existingIdx !== -1) {
+      const existing = state.permissionQueue[existingIdx];
+      let updated = false;
+      if (!existing.keys.includes(alertKey)) {
+        existing.keys.push(alertKey);
+        updated = true;
+      }
+      if (alert.id && !existing.alertIds.includes(alert.id)) {
+        existing.alertIds.push(alert.id);
+        updated = true;
+      }
+      if (isPermissionAlertStillActive(node, alert)) {
+        existing.seenActive = true;
+      }
       if (force) {
-        const idx = state.permissionQueue.findIndex((item) => item.key === key);
-        if (idx > 0) {
-          const [picked] = state.permissionQueue.splice(idx, 1);
-          state.permissionQueue.unshift(picked);
+        for (const k of existing.keys) {
+          state.dismissedPermissionIDs.delete(k);
         }
+      }
+      if (updated && alertTimestamp(alert) >= alertTimestamp(existing.alert)) {
+        const prevAlert = existing.alert;
+        const mergedAlert = Object.assign({}, alert);
+        if ((!Array.isArray(mergedAlert.suggested_actions) || mergedAlert.suggested_actions.length === 0) &&
+            Array.isArray(prevAlert.suggested_actions) && prevAlert.suggested_actions.length > 0) {
+          mergedAlert.suggested_actions = prevAlert.suggested_actions;
+        }
+        if (mergedAlert.kind === "new_text" && prevAlert.kind !== "new_text" && prevAlert.reason) {
+          mergedAlert.reason = prevAlert.reason;
+        }
+        if (!(mergedAlert.kind === "new_text" && prevAlert.kind !== "new_text" && existing.perm && existing.perm.agent && existing.perm.agent.id !== "agent" && perm.agent.id === "agent")) {
+          existing.perm = perm;
+        }
+        existing.alert = mergedAlert;
+      }
+      if (force && existingIdx > 0) {
+        const [picked] = state.permissionQueue.splice(existingIdx, 1);
+        state.permissionQueue.unshift(picked);
+        updated = true;
+      }
+      if (updated || force) {
         renderPermissionModal();
       }
       return;
     }
     const entry = {
-      key,
+      key: queueKey,
       node,
       alert,
       perm,
+      firstTimestamp: alertTimestamp(alert),
+      alertIds: alert.id ? [alert.id] : [],
+      keys: [alertKey],
       seenActive: isPermissionAlertStillActive(node, alert),
     };
     if (force) {
-      state.dismissedPermissionIDs.delete(key);
+      state.dismissedPermissionIDs.delete(alertKey);
       state.permissionQueue.unshift(entry);
     } else {
       state.permissionQueue.push(entry);
-      state.permissionQueue.sort((a, b) => alertTimestamp(a.alert) - alertTimestamp(b.alert));
+      state.permissionQueue.sort((a, b) => (a.firstTimestamp || alertTimestamp(a.alert)) - (b.firstTimestamp || alertTimestamp(b.alert)));
     }
     renderPermissionModal();
   }
@@ -1011,8 +1128,7 @@
           return;
         }
         if (!alert.pane_id || !isPermissionAlertStillActive(node, alert)) {
-          markPermissionDismissed(current.key);
-          prunePermissionQueue((item) => item.key === current.key);
+          retirePermissionEntry(current, { ack: false });
           showToast("权限请求已失效", "该终端已不再等待此授权，可能已在终端中处理", "info");
           return;
         }
@@ -1039,11 +1155,7 @@
           }
           return;
         }
-        if (alert.id && !alert.acked && isNodeActive(node)) {
-          nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
-        }
-        markPermissionDismissed(current.key);
-        prunePermissionQueue((item) => item.key === current.key);
+        retirePermissionEntry(current, { ack: true });
       };
       els.permActions.appendChild(btn);
     }
@@ -1145,10 +1257,10 @@
     }
   }
 
-  async function jumpToAlert(node, alert) {
+  async function jumpToAlert(node, alert, { skipAck = false } = {}) {
     els.alertsModal.classList.add("hidden");
     if (!isNodeActive(node)) return;
-    if (alert.id && !alert.acked) {
+    if (!skipAck && alert.id && !alert.acked) {
       nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
     }
     if (alert.pane_id) {
@@ -2188,8 +2300,7 @@
         return;
       }
       const current = state.permissionQueue[0];
-      markPermissionDismissed(current.key);
-      prunePermissionQueue((item) => item.key === current.key);
+      retirePermissionEntry(current, { ack: false });
     };
   }
 
@@ -2201,14 +2312,13 @@
       }
       const current = state.permissionQueue[0];
       if (current.inFlight) return;
-      markPermissionDismissed(current.key);
       suppressPermFocusRestore = state.permissionQueue.length === 1;
       try {
-        prunePermissionQueue((item) => item.key === current.key);
+        retirePermissionEntry(current, { ack: true });
       } finally {
         suppressPermFocusRestore = false;
       }
-      await jumpToAlert(current.node, current.alert);
+      await jumpToAlert(current.node, current.alert, { skipAck: true });
     };
   }
 
