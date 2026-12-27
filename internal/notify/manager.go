@@ -148,16 +148,21 @@ func (m *Manager) applyConfig(cfg Config, persist bool) error {
 	}
 
 	m.mu.Lock()
+	if persist && m.configFile != "" {
+		data, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("marshal notify config: %w", err)
+		}
+		if err := os.WriteFile(m.configFile, data, 0644); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	m.cfg = cfg
 	m.ignoreRe = ignoreRe
 	m.onlyRe = onlyRe
 	unread := m.unreadCountLocked()
-	var persistErr error
-	if persist && m.configFile != "" {
-		if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-			persistErr = os.WriteFile(m.configFile, data, 0644)
-		}
-	}
 	if persist {
 		cfgCopy := cfg
 		m.broadcastLocked(StreamEvent{
@@ -168,7 +173,7 @@ func (m *Manager) applyConfig(cfg Config, persist bool) error {
 		})
 	}
 	m.mu.Unlock()
-	return persistErr
+	return nil
 }
 
 // Publish evaluates the alert against the current notification policy, stores it, and broadcasts it.

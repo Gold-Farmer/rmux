@@ -334,3 +334,54 @@ func TestSubscribeWithSnapshotReturnsFullRetainedHistory(t *testing.T) {
 		t.Fatalf("List(false, 999) len = %d, want %d", len(highList), total)
 	}
 }
+
+func TestUpdateConfigPreservesActivePolicyOnPersistError(t *testing.T) {
+	m, err := NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	initial := DefaultConfig()
+	initial.NotifyOnAttention = true
+	initial.IgnoreSessionRegex = "^noisy-"
+	initial.CooldownSeconds = 10
+	initial.MinNewChars = 3
+	if err := m.UpdateConfig(initial); err != nil {
+		t.Fatalf("initial UpdateConfig: %v", err)
+	}
+
+	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	defer unsub()
+
+	// Point configFile beneath a regular file so os.WriteFile fails reliably regardless of UID.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("file"), 0644); err != nil {
+		t.Fatalf("WriteFile not-a-dir: %v", err)
+	}
+	m.configFile = filepath.Join(notADir, "notify.json")
+
+	next := initial
+	next.NotifyOnAttention = false
+	next.IgnoreSessionRegex = ""
+	next.CooldownSeconds = 99
+	if err := m.UpdateConfig(next); err == nil {
+		t.Fatalf("expected UpdateConfig to fail when persisting to invalid path")
+	}
+
+	// No config event may be broadcast on failed persistence.
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected event broadcast after failed UpdateConfig: %+v", ev)
+	default:
+	}
+
+	// In-memory policy and compiled regexes must remain at initial values.
+	if got := m.GetConfig(); got != initial {
+		t.Fatalf("GetConfig() after failed save = %+v, want %+v", got, initial)
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "noisy-1", Body: "hello world"}); ok {
+		t.Fatalf("expected old ignore_session_regex to remain active after failed UpdateConfig")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNeedsAttention, PaneID: "%1", SessionName: "work", Body: "Confirm?"}); !ok {
+		t.Fatalf("expected NotifyOnAttention=true to remain active after failed UpdateConfig")
+	}
+}
