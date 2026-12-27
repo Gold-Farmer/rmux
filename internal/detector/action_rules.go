@@ -71,13 +71,20 @@ func (r *ActionRule) Matches(sessionName, currentCmd, text string) bool {
 	return r.rePattern.MatchString(text)
 }
 
-func (r *ActionRule) lastMatchedLines(text string) string {
+type autoReplyMatch struct {
+	prompt     string
+	lineBefore string
+	count      int
+	linesAfter int
+}
+
+func (r *ActionRule) lastMatch(text string) autoReplyMatch {
 	if r.rePattern == nil {
-		return ""
+		return autoReplyMatch{}
 	}
 	locs := r.rePattern.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
-		return ""
+		return autoReplyMatch{}
 	}
 	loc := locs[len(locs)-1]
 	start := strings.LastIndexByte(text[:loc[0]], '\n') + 1
@@ -85,7 +92,18 @@ func (r *ActionRule) lastMatchedLines(text string) string {
 	if rel := strings.IndexByte(text[loc[1]:], '\n'); rel >= 0 {
 		end = loc[1] + rel
 	}
-	return text[start:end]
+	lineBefore := ""
+	if start > 0 {
+		prevEnd := start - 1
+		prevStart := strings.LastIndexByte(text[:prevEnd], '\n') + 1
+		lineBefore = text[prevStart:prevEnd]
+	}
+	return autoReplyMatch{
+		prompt:     text[start:end],
+		lineBefore: lineBefore,
+		count:      len(locs),
+		linesAfter: strings.Count(text[end:], "\n"),
+	}
 }
 
 // RuleStore manages dynamic filter & direct-action rules in memory (optionally backed by a JSON file).

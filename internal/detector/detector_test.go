@@ -252,6 +252,61 @@ func TestAutoReplyDeduplication(t *testing.T) {
 	if reply == nil || reply.ID != "r-yn" {
 		t.Fatalf("reappeared prompt: got reply %+v, want r-yn", reply)
 	}
+
+	// 7. Consecutive identical prompts must fire for each new occurrence while suppressing unchanged captures.
+	if err := rs.Upsert(ActionRule{
+		ID:         "r-proceed",
+		Name:       "Auto proceed",
+		Enabled:    true,
+		Pattern:    `Proceed\?`,
+		Action:     "reply",
+		ReplyText:  "y",
+		ReplyEnter: true,
+	}); err != nil {
+		t.Fatalf("Upsert proceed rule: %v", err)
+	}
+	tr2 := &paneTracker{}
+
+	if _, r := tr2.evaluateActionRule(rs, "Proceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("first Proceed?: got reply %+v, want r-proceed", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed?"); r != nil {
+		t.Fatalf("unchanged Proceed?: expected nil reply, got %+v", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed? y\nWorking...\nStep 2..."); r != nil {
+		t.Fatalf("historical Proceed? with new output below: expected nil reply, got %+v", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed? y\nProceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("second consecutive Proceed?: got reply %+v, want r-proceed", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed? y\nProceed?"); r != nil {
+		t.Fatalf("unchanged double Proceed?: expected nil reply, got %+v", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed? y\nStep 1 done\nProceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("new Proceed? after intermediate output: got reply %+v, want r-proceed", r)
+	}
+
+	// Sliding window: earlier occurrence scrolls out (count drops 2 -> 1), then a new Proceed? arrives (1 -> 2).
+	if _, r := tr2.evaluateActionRule(rs, "Proceed?\ny\nDone."); r != nil {
+		t.Fatalf("single remaining historical Proceed?: expected nil reply, got %+v", r)
+	}
+	if _, r := tr2.evaluateActionRule(rs, "Proceed? y\nDone.\nProceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("new Proceed? after window scroll: got reply %+v, want r-proceed", r)
+	}
+
+	// Historical prompt pushed to top of window (lineBefore disappears, linesAfter > 0) must still suppress.
+	tr3 := &paneTracker{}
+	if _, r := tr3.evaluateActionRule(rs, "Build\nProceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("initial Build/Proceed?: got reply %+v, want r-proceed", r)
+	}
+	if _, r := tr3.evaluateActionRule(rs, "Proceed?\ny\n1\n2\n3\n4\n5\n6"); r != nil {
+		t.Fatalf("historical Proceed? pushed to top of window: expected nil reply, got %+v", r)
+	}
+
+	// Full scroll burst where old context left and a new Proceed? sits at the bottom.
+	if _, r := tr3.evaluateActionRule(rs, "s1\ns2\ns3\ns4\ns5\ns6\ns7\nProceed?"); r == nil || r.ID != "r-proceed" {
+		t.Fatalf("full-scroll new Proceed?: got reply %+v, want r-proceed", r)
+	}
 }
 
 func TestLLMResultInvalidatedByNewOutput(t *testing.T) {

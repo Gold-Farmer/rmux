@@ -69,31 +69,45 @@ type paneTracker struct {
 	llmInFlightHash        string
 	llmInFlightSeq         uint64
 	llmAssessment          *Assessment
-	activeAutoReplyRuleID  string
-	activeAutoReplyPattern string
-	activeAutoReplyPrompt  string
+	activeAutoReplyRuleID     string
+	activeAutoReplyPattern    string
+	activeAutoReplyPrompt     string
+	activeAutoReplyLineBefore string
+	activeAutoReplyCount      int
 }
 
 func (tr *paneTracker) clearAutoReply() {
 	tr.activeAutoReplyRuleID = ""
 	tr.activeAutoReplyPattern = ""
 	tr.activeAutoReplyPrompt = ""
+	tr.activeAutoReplyLineBefore = ""
+	tr.activeAutoReplyCount = 0
 }
 
 // selectAutoReply deduplicates auto-replies by matched prompt occurrence instead of capture hash.
-// It suppresses re-sending while the same prompt remains matched in bottomText (e.g. after echoed
-// input or subsequent output), and allows re-sending once the prompt disappears or is replaced.
+// It suppresses re-sending while the same prompt occurrence remains matched in bottomText (e.g.
+// after echoed input or subsequent output), and allows re-sending when a new occurrence appears,
+// the prompt is replaced, or the prompt disappears and later reappears.
 func (tr *paneTracker) selectAutoReply(matched *ActionRule, bottomText string) *ActionRule {
-	prompt := matched.lastMatchedLines(bottomText)
+	m := matched.lastMatch(bottomText)
 	if tr.activeAutoReplyRuleID == matched.ID &&
 		tr.activeAutoReplyPattern == matched.Pattern &&
 		tr.activeAutoReplyPrompt != "" &&
-		strings.Contains(prompt, tr.activeAutoReplyPrompt) {
-		return nil
+		strings.Contains(m.prompt, tr.activeAutoReplyPrompt) &&
+		m.count <= tr.activeAutoReplyCount {
+		sameBottomContext := m.linesAfter > 0 || tr.activeAutoReplyLineBefore == "" || m.lineBefore == tr.activeAutoReplyLineBefore
+		if sameBottomContext {
+			if m.count < tr.activeAutoReplyCount {
+				tr.activeAutoReplyCount = m.count
+			}
+			return nil
+		}
 	}
 	tr.activeAutoReplyRuleID = matched.ID
 	tr.activeAutoReplyPattern = matched.Pattern
-	tr.activeAutoReplyPrompt = prompt
+	tr.activeAutoReplyPrompt = m.prompt
+	tr.activeAutoReplyLineBefore = m.lineBefore
+	tr.activeAutoReplyCount = m.count
 	return matched
 }
 
