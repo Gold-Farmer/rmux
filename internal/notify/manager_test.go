@@ -241,3 +241,50 @@ func TestSubscribeWithSnapshotAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestBroadcastOverflowClosesSlowSubscriber(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	// Publish more than the 32-event subscriber buffer without reading from ch.
+	for i := 0; i < 40; i++ {
+		m.Publish(Alert{
+			ID:          fmt.Sprintf("ov-%02d", i),
+			Kind:        KindAutoHandled,
+			PaneID:      "%1",
+			SessionName: "agent",
+			Body:        "burst",
+		})
+	}
+
+	// Drain buffered events and confirm channel was closed on overflow.
+	drained := 0
+	closed := false
+	for i := 0; i < 40; i++ {
+		if _, ok := <-ch; !ok {
+			closed = true
+			break
+		}
+		drained++
+	}
+	if !closed {
+		t.Fatalf("expected slow subscriber channel to close on overflow (drained=%d)", drained)
+	}
+	if drained != 32 {
+		t.Fatalf("drained %d events before close, want buffer capacity 32", drained)
+	}
+
+	// Calling unsub after overflow eviction must be safe (no panic / double close).
+	unsub()
+	// Subsequent publishes must also remain safe.
+	m.Publish(Alert{ID: "after-ov", Kind: KindAutoHandled, PaneID: "%1", SessionName: "agent", Body: "ok"})
+}

@@ -383,6 +383,10 @@ func (m *Manager) broadcastLocked(ev StreamEvent) {
 		select {
 		case ch <- ev:
 		default:
+			// Drop slow subscriber and close its channel so SSE/WS handlers disconnect
+			// and clients reconnect for a fresh authoritative init snapshot.
+			delete(m.subs, ch)
+			close(ch)
 		}
 	}
 }

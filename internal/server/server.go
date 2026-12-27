@@ -597,7 +597,10 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			if data, err := json.Marshal(ev); err == nil {
 				_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: "))
 				_, _ = w.Write(data)
@@ -649,7 +652,12 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-done:
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "stream overflow"))
+				return
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(ev); err != nil {
 				return
