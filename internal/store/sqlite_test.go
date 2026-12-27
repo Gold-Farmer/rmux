@@ -2,7 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -80,5 +83,110 @@ func TestSQLiteStoreSaveReloadAndVersionedSync(t *testing.T) {
 	applied, _, err = peerDB.ApplyRemoteSnapshot(tieBreak)
 	if err != nil || !applied {
 		t.Fatalf("tie-break newer timestamp should be applied: applied=%v err=%v", applied, err)
+	}
+}
+
+func TestSQLiteStoreAllSectionsConcurrencyAndEdgeCases(t *testing.T) {
+	// Invalid DB path beneath a regular file must fail cleanly.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatalf("WriteFile blocker: %v", err)
+	}
+	if _, err := Open(filepath.Join(blocker, "rtd.db")); err == nil {
+		t.Fatalf("expected Open to fail under a regular file path")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "cluster", "rtd.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Persist all 5 sections sequentially and verify monotonic versioning.
+	sections := []struct {
+		name string
+		val  any
+	}{
+		{SectionPeers, []map[string]string{{"name": "gpu1", "base_url": "http://10.0.0.2:7681"}}},
+		{SectionRules, []map[string]any{{"id": "r1", "action": "ignore", "pattern": "DEBUG"}}},
+		{SectionNotifyConfig, map[string]any{"notify_on_new_text": false, "cooldown_seconds": 12}},
+		{SectionPins, []map[string]string{{"node": "gpu1", "socket": "default", "session": "train"}}},
+		{SectionAlerts, []map[string]any{{"id": "al_1", "kind": "needs_attention", "acked": true}}},
+	}
+	for i, s := range sections {
+		snap, err := st.SaveSection(s.name, s.val, "hub-a")
+		if err != nil {
+			t.Fatalf("SaveSection(%s): %v", s.name, err)
+		}
+		if snap.Version != uint64(i+1) {
+			t.Fatalf("after %s: version = %d, want %d", s.name, snap.Version, i+1)
+		}
+	}
+
+	// Version 0 remote snapshot must be ignored.
+	if applied, cur, err := st.ApplyRemoteSnapshot(ClusterSnapshot{Version: 0}); err != nil || applied || cur.Version != 5 {
+		t.Fatalf("version-0 snapshot: applied=%v v=%d err=%v", applied, cur.Version, err)
+	}
+
+	// Same version with older or equal timestamp must be rejected.
+	curSnap, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	sameOlder := curSnap
+	sameOlder.UpdatedAt = curSnap.UpdatedAt.Add(-time.Second)
+	if applied, _, err := st.ApplyRemoteSnapshot(sameOlder); err != nil || applied {
+		t.Fatalf("same version older timestamp must be rejected: applied=%v err=%v", applied, err)
+	}
+	if applied, _, err := st.ApplyRemoteSnapshot(curSnap); err != nil || applied {
+		t.Fatalf("identical snapshot must be rejected: applied=%v err=%v", applied, err)
+	}
+
+	// Partial newer remote snapshot updates provided section without wiping omitted sections.
+	partial := ClusterSnapshot{
+		Version:    10,
+		UpdatedAt:  time.Now().UTC(),
+		OriginNode: "hub-b",
+		Pins:       json.RawMessage(`[{"node":"gpu1","socket":"default","session":"eval"}]`),
+	}
+	applied, afterPartial, err := st.ApplyRemoteSnapshot(partial)
+	if err != nil || !applied || afterPartial.Version != 10 {
+		t.Fatalf("partial newer snapshot failed: applied=%v v=%d err=%v", applied, afterPartial.Version, err)
+	}
+	if len(afterPartial.Rules) == 0 || len(afterPartial.Peers) == 0 || len(afterPartial.Alerts) == 0 {
+		t.Fatalf("partial snapshot unexpectedly wiped omitted sections: %+v", afterPartial)
+	}
+
+	// Concurrent writes + reads under -race on on-disk WAL DB must produce zero SQLITE_BUSY errors.
+	const writers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*2)
+	for i := 0; i < writers; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := st.SaveSection(SectionPins, []map[string]string{{"session": fmt.Sprintf("s-%d", i)}}, "hub-a"); err != nil {
+				errCh <- err
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			if _, err := st.LoadSnapshot(); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent SQLite op failed: %v", err)
+	}
+	finalSnap, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("final LoadSnapshot: %v", err)
+	}
+	if finalSnap.Version != 10+writers {
+		t.Fatalf("final version = %d, want %d", finalSnap.Version, 10+writers)
 	}
 }

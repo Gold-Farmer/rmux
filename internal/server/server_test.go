@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1311,5 +1312,328 @@ func TestClusterStateReplicationAndRecovery(t *testing.T) {
 	}
 	if rules := hub2Rules.List(); len(rules) != 1 || rules[0].ID != "r1" {
 		t.Fatalf("hub-2 recovered rules = %+v, want r1", rules)
+	}
+}
+
+func TestHubRestartRestoresAllStateFromSQLite(t *testing.T) {
+	const token = "restart-token"
+	dbPath := filepath.Join(t.TempDir(), "hub", "rtd.db")
+
+	// Phase 1: start Hub, mutate all 5 state sections through REST API / notifier, then shut down.
+	st1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open st1: %v", err)
+	}
+	rules1, _ := detector.NewRuleStore("")
+	notify1, _ := notify.NewManager(50, "")
+	agg1 := hub.NewAggregator("hub-main", nil, "", nil)
+	g1, a1 := hub.WireClusterStore(st1, "hub-main", agg1, rules1, notify1)
+	srv1 := New(&config.Config{Token: token, NodeName: "hub-main"}, nil, nil, agg1, rules1, notify1)
+	srv1.SetClusterStateHandlers(g1, a1)
+	ts1 := httptest.NewServer(srv1.Handler())
+
+	doJSON := func(baseURL, method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1) Update notify config
+	resp := doJSON(ts1.URL, http.MethodPut, "/api/alerts/config", `{"notify_on_new_text":false,"notify_on_attention":true,"notify_on_error":true,"notify_on_auto_handle":false,"cooldown_seconds":42,"min_new_chars":5}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/alerts/config status=%d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// 2) Pin 2 sessions (local + remote peer)
+	for _, body := range []string{`{"session":"backend"}`, `{"node":"gpu1","socket":"work","session":"train"}`} {
+		r := doJSON(ts1.URL, http.MethodPost, "/api/pins", body)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/pins status=%d", r.StatusCode)
+		}
+		_ = r.Body.Close()
+	}
+
+	// 3) Add a custom rule
+	r := doJSON(ts1.URL, http.MethodPost, "/api/rules", `{"id":"rule-1","name":"mute-noise","enabled":true,"action":"ignore","pattern":"heartbeat"}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/rules status=%d", r.StatusCode)
+	}
+	_ = r.Body.Close()
+
+	// 4) Publish 2 alerts and ack one of them
+	al1, ok := notify1.Publish(notify.Alert{Kind: notify.KindNeedsAttention, Node: "hub-main", PaneID: "%1", SessionName: "backend", Body: "Approve?"})
+	if !ok {
+		t.Fatalf("publish al1 failed")
+	}
+	al2, ok := notify1.Publish(notify.Alert{Kind: notify.KindError, Node: "gpu1", PaneID: "@gpu1/%2", SessionName: "train", Body: "OOM"})
+	if !ok {
+		t.Fatalf("publish al2 failed")
+	}
+	r = doJSON(ts1.URL, http.MethodPost, "/api/alerts/"+al1.ID+"/ack", "")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/alerts/%s/ack status=%d", al1.ID, r.StatusCode)
+	}
+	_ = r.Body.Close()
+
+	snapBeforeShutdown, err := st1.LoadSnapshot()
+	if err != nil || snapBeforeShutdown.Version < 6 {
+		t.Fatalf("unexpected pre-shutdown snapshot: v=%d err=%v", snapBeforeShutdown.Version, err)
+	}
+
+	ts1.Close()
+	_ = st1.Close()
+
+	// Phase 2: restart brand-new Hub against the same rtd.db and verify full restoration.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Reopen st2: %v", err)
+	}
+	defer st2.Close()
+	rules2, _ := detector.NewRuleStore("")
+	notify2, _ := notify.NewManager(50, "")
+	agg2 := hub.NewAggregator("hub-main", nil, "", nil)
+	g2, a2 := hub.WireClusterStore(st2, "hub-main", agg2, rules2, notify2)
+	srv2 := New(&config.Config{Token: token, NodeName: "hub-main"}, nil, nil, agg2, rules2, notify2)
+	srv2.SetClusterStateHandlers(g2, a2)
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	// Verify /api/cluster/state version preserved
+	r = doJSON(ts2.URL, http.MethodGet, "/api/cluster/state", "")
+	var restoredSnap store.ClusterSnapshot
+	if err := json.NewDecoder(r.Body).Decode(&restoredSnap); err != nil {
+		t.Fatalf("decode /api/cluster/state: %v", err)
+	}
+	_ = r.Body.Close()
+	if restoredSnap.Version != snapBeforeShutdown.Version {
+		t.Fatalf("restored version = %d, want %d", restoredSnap.Version, snapBeforeShutdown.Version)
+	}
+
+	// Verify notify_config
+	gotCfg := notify2.GetConfig()
+	if gotCfg.NotifyOnNewText != false || gotCfg.CooldownSeconds != 42 || gotCfg.MinNewChars != 5 {
+		t.Fatalf("restored notify config = %+v, want NotifyOnNewText=false Cooldown=42 MinNewChars=5", gotCfg)
+	}
+
+	// Verify pins
+	gotPins := notify2.ListPins()
+	if len(gotPins) != 2 {
+		t.Fatalf("restored pins = %+v, want 2", gotPins)
+	}
+
+	// Verify rules
+	gotRules := rules2.List()
+	if len(gotRules) != 1 || gotRules[0].ID != "rule-1" {
+		t.Fatalf("restored rules = %+v, want rule-1", gotRules)
+	}
+
+	// Verify alerts + acked status + unread count
+	gotAlerts, unread := notify2.List(false, 50)
+	if len(gotAlerts) != 2 || unread != 1 {
+		t.Fatalf("restored alerts = (len=%d unread=%d), want (2, 1)", len(gotAlerts), unread)
+	}
+	ackedByID := map[string]bool{}
+	for _, a := range gotAlerts {
+		ackedByID[a.ID] = a.Acked
+	}
+	if !ackedByID[al1.ID] || ackedByID[al2.ID] {
+		t.Fatalf("restored ack states = %+v, want %s=true %s=false", ackedByID, al1.ID, al2.ID)
+	}
+
+	// Verify stale POST /api/cluster/state is rejected
+	staleBody := `{"version":1,"origin_node":"old-node","pins":[]}`
+	r = doJSON(ts2.URL, http.MethodPost, "/api/cluster/state", staleBody)
+	var staleResp struct {
+		OK      bool   `json:"ok"`
+		Applied bool   `json:"applied"`
+		Version uint64 `json:"version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&staleResp); err != nil {
+		t.Fatalf("decode stale POST: %v", err)
+	}
+	_ = r.Body.Close()
+	if staleResp.Applied || staleResp.Version != snapBeforeShutdown.Version {
+		t.Fatalf("stale POST should be rejected: %+v", staleResp)
+	}
+	if len(notify2.ListPins()) != 2 {
+		t.Fatalf("stale POST must not alter pins, got %+v", notify2.ListPins())
+	}
+}
+
+func TestClusterMultiPeerCatchUpAndHubFailover(t *testing.T) {
+	const token = "failover-token"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Peer A (on-disk DB) and Peer B (on-disk DB, will lag behind then catch up)
+	peerADBPath := filepath.Join(t.TempDir(), "peer-a.db")
+	peerBDBPath := filepath.Join(t.TempDir(), "peer-b.db")
+
+	startPeer := func(name, dbPath string) (*store.Store, *notify.Manager, *detector.RuleStore, *httptest.Server) {
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open %s: %v", name, err)
+		}
+		rs, _ := detector.NewRuleStore("")
+		nm, _ := notify.NewManager(50, "")
+		ag := hub.NewAggregator(name, nil, "", nil)
+		g, a := hub.WireClusterStore(st, name, ag, rs, nm)
+		sv := New(&config.Config{Token: token, NodeName: name}, nil, nil, ag, rs, nm)
+		sv.SetClusterStateHandlers(g, a)
+		ts := httptest.NewServer(sv.Handler())
+		return st, nm, rs, ts
+	}
+
+	pADB, pANotify, _, pATS := startPeer("peer-a", peerADBPath)
+	defer pADB.Close()
+	defer pATS.Close()
+
+	pBDB, pBNotify, _, pBTS := startPeer("peer-b", peerBDBPath)
+	defer pBDB.Close()
+	defer pBTS.Close()
+
+	// Hub 1 connects to Peer A & Peer B and writes initial state (v1, v2)
+	hub1DB, err := store.Open(filepath.Join(t.TempDir(), "hub1.db"))
+	if err != nil {
+		t.Fatalf("Open hub1: %v", err)
+	}
+	defer hub1DB.Close()
+	hub1Rules, _ := detector.NewRuleStore("")
+	hub1Notify, _ := notify.NewManager(50, "")
+	hub1Agg := hub.NewAggregator("hub-1", nil, "", nil)
+	hub.WireClusterStore(hub1DB, "hub-1", hub1Agg, hub1Rules, hub1Notify)
+	if err := hub1Agg.Start(ctx, []hub.PeerConfig{
+		{Name: "peer-a", BaseURL: pATS.URL, Token: token},
+		{Name: "peer-b", BaseURL: pBTS.URL, Token: token},
+	}); err != nil {
+		t.Fatalf("hub1 Start: %v", err)
+	}
+
+	waitPeersConnected := func(ag *hub.Aggregator, want int) {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			n := 0
+			for _, p := range ag.ListPeers() {
+				if p.Connected {
+					n++
+				}
+			}
+			if n >= want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d peers connected", want)
+	}
+	waitPeersConnected(hub1Agg, 2)
+
+	if _, err := hub1Notify.PinSession(notify.PinnedSession{Node: "peer-a", Session: "s1"}); err != nil {
+		t.Fatalf("Pin s1: %v", err)
+	}
+	if _, ok := hub1Notify.Publish(notify.Alert{Kind: notify.KindNeedsAttention, Node: "peer-a", PaneID: "%1", SessionName: "s1", Body: "Proceed?"}); !ok {
+		t.Fatalf("Publish alert failed")
+	}
+
+	// Both peers must receive replicated v >= 2
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		sa, _ := pADB.LoadSnapshot()
+		sb, _ := pBDB.LoadSnapshot()
+		if sa.Version >= 2 && sb.Version >= 2 && len(pANotify.ListPins()) == 1 && len(pBNotify.ListPins()) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	sa, _ := pADB.LoadSnapshot()
+	sb, _ := pBDB.LoadSnapshot()
+	if sa.Version < 2 || sb.Version != sa.Version {
+		t.Fatalf("peer versions mismatch: peer-a=%d peer-b=%d", sa.Version, sb.Version)
+	}
+
+	// Disconnect peer-b from Hub 1, advance Hub 1 with a new pin (s2) -> only peer-a gets it while peer-b lags.
+	if err := hub1Agg.RemovePeer("peer-b"); err != nil {
+		t.Fatalf("RemovePeer peer-b: %v", err)
+	}
+	if _, err := hub1Notify.PinSession(notify.PinnedSession{Node: "peer-b", Session: "s2"}); err != nil {
+		t.Fatalf("Pin s2: %v", err)
+	}
+	h1Snap, _ := hub1DB.LoadSnapshot()
+	dl = time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		curA, _ := pADB.LoadSnapshot()
+		if curA.Version == h1Snap.Version && len(pANotify.ListPins()) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	curA, _ := pADB.LoadSnapshot()
+	curB, _ := pBDB.LoadSnapshot()
+	if curA.Version != h1Snap.Version || curB.Version >= curA.Version {
+		t.Fatalf("expected peer-a (%d) ahead of lagging peer-b (%d)", curA.Version, curB.Version)
+	}
+
+	// Now simulate Hub 1 lost completely: Hub 2 starts with EMPTY DB, connects to peer-a (newer) and peer-b (lagging).
+	// Hub 2 must recover the newer state from peer-a AND push it to lagging peer-b!
+	hub2DB, err := store.Open(filepath.Join(t.TempDir(), "hub2.db"))
+	if err != nil {
+		t.Fatalf("Open hub2: %v", err)
+	}
+	defer hub2DB.Close()
+	hub2Rules, _ := detector.NewRuleStore("")
+	hub2Notify, _ := notify.NewManager(50, "")
+	hub2Agg := hub.NewAggregator("hub-2", nil, "", nil)
+	hub.WireClusterStore(hub2DB, "hub-2", hub2Agg, hub2Rules, hub2Notify)
+	if err := hub2Agg.Start(ctx, []hub.PeerConfig{
+		{Name: "peer-a", BaseURL: pATS.URL, Token: token},
+	}); err != nil {
+		t.Fatalf("hub2 Start: %v", err)
+	}
+
+	// Wait for Hub 2 to recover v(curA) from peer-a
+	dl = time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		s2, _ := hub2DB.LoadSnapshot()
+		if s2.Version == curA.Version && len(hub2Notify.ListPins()) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	s2, _ := hub2DB.LoadSnapshot()
+	if s2.Version != curA.Version || len(hub2Notify.ListPins()) != 2 {
+		t.Fatalf("hub2 failed to recover latest from peer-a: v=%d (want %d) pins=%d", s2.Version, curA.Version, len(hub2Notify.ListPins()))
+	}
+
+	// Now connect lagging peer-b to Hub 2 -> peer-b must catch up to Hub 2 (and NOT downgrade Hub 2)
+	if err := hub2Agg.UpsertPeer(hub.PeerConfig{Name: "peer-b", BaseURL: pBTS.URL, Token: token}, false); err != nil {
+		t.Fatalf("hub2 UpsertPeer peer-b: %v", err)
+	}
+	dl = time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		cb, _ := pBDB.LoadSnapshot()
+		if cb.Version >= curA.Version && len(pBNotify.ListPins()) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	finalB, _ := pBDB.LoadSnapshot()
+	if finalB.Version < curA.Version || len(pBNotify.ListPins()) != 2 {
+		t.Fatalf("lagging peer-b did not catch up: v=%d (want >=%d) pins=%d", finalB.Version, curA.Version, len(pBNotify.ListPins()))
+	}
+	finalH2, _ := hub2DB.LoadSnapshot()
+	if finalH2.Version < curA.Version || len(hub2Notify.ListPins()) != 2 {
+		t.Fatalf("hub2 downgraded by lagging peer-b: v=%d pins=%d", finalH2.Version, len(hub2Notify.ListPins()))
 	}
 }
