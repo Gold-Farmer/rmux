@@ -151,3 +151,43 @@ func TestRuleStore(t *testing.T) {
 	}
 }
 
+func TestEventMarshalJSON(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	snapEmpty, err := json.Marshal(Event{Type: "snapshot", Timestamp: ts, Panes: []PaneState{}})
+	if err != nil {
+		t.Fatalf("marshal empty snapshot: %v", err)
+	}
+	var snapEmptyObj map[string]json.RawMessage
+	if err := json.Unmarshal(snapEmpty, &snapEmptyObj); err != nil {
+		t.Fatalf("unmarshal empty snapshot: %v", err)
+	}
+	if string(snapEmptyObj["panes"]) != "[]" {
+		t.Fatalf("empty snapshot panes = %q, want [] (full: %s)", string(snapEmptyObj["panes"]), string(snapEmpty))
+	}
+
+	snapNil, err := json.Marshal(Event{Type: "snapshot", Timestamp: ts})
+	if err != nil {
+		t.Fatalf("marshal nil snapshot: %v", err)
+	}
+	var snapNilObj map[string]json.RawMessage
+	if err := json.Unmarshal(snapNil, &snapNilObj); err != nil {
+		t.Fatalf("unmarshal nil snapshot: %v", err)
+	}
+	if string(snapNilObj["panes"]) != "[]" {
+		t.Fatalf("nil snapshot panes = %q, want [] (full: %s)", string(snapNilObj["panes"]), string(snapNil))
+	}
+
+	nonSnap, err := json.Marshal(Event{Type: "auto_handled", Timestamp: ts, Message: "ok"})
+	if err != nil {
+		t.Fatalf("marshal non-snapshot: %v", err)
+	}
+	var nonSnapObj map[string]json.RawMessage
+	if err := json.Unmarshal(nonSnap, &nonSnapObj); err != nil {
+		t.Fatalf("unmarshal non-snapshot: %v", err)
+	}
+	if _, exists := nonSnapObj["panes"]; exists {
+		t.Fatalf("non-snapshot should omit panes, got: %s", string(nonSnap))
+	}
+}
+

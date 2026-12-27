@@ -227,6 +227,7 @@ func (m *ServerManager) SyncSessionsPerSocket(ctx context.Context, sessionsBySoc
 }
 
 func (m *ServerManager) resolveHub(qualifiedPaneID string) (*ControlHub, string, error) {
+	qualified := strings.ContainsRune(qualifiedPaneID, ':')
 	sockName, rawID := SplitPaneID(qualifiedPaneID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -234,7 +235,7 @@ func (m *ServerManager) resolveHub(qualifiedPaneID string) (*ControlHub, string,
 		return hub, rawID, nil
 	}
 	// If only one server is active and caller passed unqualified "%0", use it
-	if len(m.hubs) == 1 {
+	if !qualified && len(m.hubs) == 1 {
 		for _, hub := range m.hubs {
 			return hub, rawID, nil
 		}

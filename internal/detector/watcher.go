@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"log"
 	"regexp"
 	"sort"
@@ -34,6 +35,26 @@ type Event struct {
 	Panes     []PaneState `json:"panes,omitempty"`
 	Pane      *PaneState  `json:"pane,omitempty"`
 	Message   string      `json:"message,omitempty"`
+}
+
+// MarshalJSON ensures snapshot events always include a "panes" JSON array (even when empty),
+// while non-snapshot events omit "panes" when unset.
+func (e Event) MarshalJSON() ([]byte, error) {
+	type eventAlias Event
+	if e.Type == "snapshot" {
+		panes := e.Panes
+		if panes == nil {
+			panes = []PaneState{}
+		}
+		return json.Marshal(struct {
+			eventAlias
+			Panes []PaneState `json:"panes"`
+		}{
+			eventAlias: eventAlias(e),
+			Panes:      panes,
+		})
+	}
+	return json.Marshal(eventAlias(e))
 }
 
 type paneTracker struct {

@@ -143,21 +143,51 @@ struct SettingsSheet: View {
 #if os(macOS)
 struct TerminalWebView: NSViewRepresentable {
     let url: URL
+
+    final class Coordinator {
+        var lastLoadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> WKWebView {
         let wv = WKWebView()
+        context.coordinator.lastLoadedURL = url
         wv.load(URLRequest(url: url))
         return wv
     }
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        guard context.coordinator.lastLoadedURL != url else { return }
+        context.coordinator.lastLoadedURL = url
+        nsView.load(URLRequest(url: url))
+    }
 }
 #else
 struct TerminalWebView: UIViewRepresentable {
     let url: URL
+
+    final class Coordinator {
+        var lastLoadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let wv = WKWebView()
+        context.coordinator.lastLoadedURL = url
         wv.load(URLRequest(url: url))
         return wv
     }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        guard context.coordinator.lastLoadedURL != url else { return }
+        context.coordinator.lastLoadedURL = url
+        uiView.load(URLRequest(url: url))
+    }
 }
 #endif
