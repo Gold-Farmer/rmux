@@ -229,6 +229,7 @@
       alertsInitialized: false,
       alerts: [],
       pins: [],
+      pinsStreamEpoch: 0,
       unreadAlerts: 0,
       alertConfig: null,
       removed: false,
@@ -261,6 +262,7 @@
     node.alertsInitialized = false;
     node.alerts = [];
     node.pins = [];
+    node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
@@ -323,6 +325,20 @@
     );
   }
 
+  function socketFromPaneID(paneID) {
+    if (!paneID) return "";
+    let id = String(paneID).trim();
+    if (!id) return "";
+    const slash = id.indexOf("/");
+    if (id.startsWith("@") && slash > 1 && slash + 1 < id.length) {
+      id = id.slice(slash + 1);
+    }
+    if (id.startsWith("%")) return "default";
+    const colon = id.lastIndexOf(":");
+    if (colon > 0) return id.slice(0, colon);
+    return "default";
+  }
+
   function isAlertPinned(node, alert) {
     if (!node || !alert || !Array.isArray(node.pins) || node.pins.length === 0) return false;
     const sess = alert.session_name || "";
@@ -331,11 +347,11 @@
     const matchedPane = alert.pane_id && Array.isArray(node.panes)
       ? node.panes.find((p) => p.pane_id === alert.pane_id)
       : null;
-    const alertSocket = matchedPane ? (matchedPane.socket_name || "default") : "";
+    const alertSocket = (matchedPane && matchedPane.socket_name) || socketFromPaneID(alert.pane_id) || "default";
     return node.pins.some((p) =>
       p.session === sess &&
       (!p.node || !alertNode || p.node === alertNode) &&
-      (!alertSocket || (p.socket || "default") === alertSocket)
+      ((p.socket || "default") === alertSocket)
     );
   }
 
@@ -343,6 +359,7 @@
     if (!pane || !pane._node) return;
     const node = pane._node;
     const pinned = isPanePinned(node, pane);
+    const startEpoch = node.pinsStreamEpoch || 0;
     const payload = {
       node: pane.node || node.hostname || "",
       socket: pane.socket_name || "default",
@@ -353,13 +370,14 @@
         method: pinned ? "DELETE" : "POST",
         body: payload,
       });
-      if (Array.isArray(data.pins)) {
+      if (!isNodeActive(node)) return;
+      if ((node.pinsStreamEpoch || 0) === startEpoch && Array.isArray(data.pins)) {
         node.pins = data.pins.slice();
+        resortPermissionQueue();
+        renderAll();
+        renderAlertsList();
+        updateActiveHeader();
       }
-      resortPermissionQueue();
-      renderAll();
-      renderAlertsList();
-      updateActiveHeader();
     } catch (err) {
       showToast("Pin 操作失败", err.message || "请求失败", "attention");
     }
@@ -695,6 +713,7 @@
           if (activeNode() === node) syncAlertConfigUI();
         }
         if (ev.type === "init" || ev.type === "pins") {
+          node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
           node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
         } else if (Array.isArray(ev.pins)) {
           node.pins = ev.pins.slice();
@@ -1350,6 +1369,8 @@
     detectAgentName,
     detectPermissionRequest,
     needsHumanAttention,
+    socketFromPaneID,
+    isAlertPinned,
     sortAlerts,
     isPermissionAlertStillActive,
   };
