@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -495,4 +496,51 @@ func TestConnectPeerOnceNoGoroutineLeak(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("goroutine leak across %d reconnects: before=%d after=%d", iterations, before, runtime.NumGoroutine())
+}
+
+type trackingContext struct {
+	context.Context
+	doneCalls atomic.Int64
+}
+
+func (c *trackingContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.Context.Done()
+}
+
+func TestUpsertPeerUnchangedDoesNotLeakContext(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc := &trackingContext{Context: baseCtx}
+
+	agg := NewAggregator("node-a", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.ctx = tc
+
+	cfg := PeerConfig{Name: "node-b", BaseURL: "http://127.0.0.1:7681", Token: "tok"}
+	origCtx, origCancel := context.WithCancel(baseCtx)
+	defer origCancel()
+	origRT := &peerRuntime{
+		cfg:       cfg,
+		cancel:    origCancel,
+		connected: true,
+	}
+	agg.peers[cfg.Name] = origRT
+
+	beforeDone := tc.doneCalls.Load()
+	for i := 0; i < 10; i++ {
+		if err := agg.UpsertPeer(cfg, false); err != nil {
+			t.Fatalf("UpsertPeer[%d]: %v", i, err)
+		}
+	}
+
+	if gotDone := tc.doneCalls.Load(); gotDone != beforeDone {
+		t.Fatalf("unchanged UpsertPeer allocated child contexts: doneCalls before=%d after=%d", beforeDone, gotDone)
+	}
+	if agg.peers[cfg.Name] != origRT {
+		t.Fatalf("unchanged UpsertPeer replaced existing peerRuntime")
+	}
+	if origCtx.Err() != nil {
+		t.Fatalf("unchanged UpsertPeer canceled existing peer context: %v", origCtx.Err())
+	}
 }

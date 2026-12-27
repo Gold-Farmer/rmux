@@ -286,17 +286,6 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 		return fmt.Errorf("invalid peer base_url %q", cfg.BaseURL)
 	}
 
-	parentCtx := a.ctx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	peerCtx, cancel := context.WithCancel(parentCtx)
-
-	rt := &peerRuntime{
-		cfg:    cfg,
-		cancel: cancel,
-	}
-
 	a.mu.Lock()
 	if old, exists := a.peers[cfg.Name]; exists {
 		if old.cfg == cfg && old.connected {
@@ -306,6 +295,17 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 		if old.cancel != nil {
 			old.cancel()
 		}
+	}
+
+	parentCtx := a.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	peerCtx, cancel := context.WithCancel(parentCtx)
+
+	rt := &peerRuntime{
+		cfg:    cfg,
+		cancel: cancel,
 	}
 	a.peers[cfg.Name] = rt
 	var persistErr error
