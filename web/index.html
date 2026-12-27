@@ -225,14 +225,36 @@
         </div>
       </div>
       <div class="alert-config-bar">
+        <label class="inline-check"><input id="cfg-human-only" type="checkbox" checked /> 仅看需人类关注</label>
         <label class="inline-check"><input id="cfg-new-text" type="checkbox" checked /> 有新文本即提醒</label>
         <label class="inline-check"><input id="cfg-attention" type="checkbox" checked /> 需干预提醒</label>
         <label class="inline-check">冷却(秒) <input id="cfg-cooldown" type="number" min="0" max="3600" value="5" style="width:64px" /></label>
         <button id="btn-save-alert-cfg" class="small-btn">保存规则</button>
       </div>
+      <div id="alerts-filter-summary" class="alerts-filter-summary"></div>
       <div id="alerts-list" class="alerts-list"></div>
       <div class="modal-actions">
         <button type="button" id="btn-close-alerts" class="btn-secondary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Permission Request Pop-up Modal (Codex / AGY / Claude Code) -->
+  <div id="permission-modal" class="modal modal-permission hidden">
+    <div class="modal-card modal-wide permission-card">
+      <div class="permission-head">
+        <div class="permission-title-wrap">
+          <span id="perm-agent-badge" class="agent-badge">权限申请</span>
+          <h3 id="perm-title" style="margin:0">Agent 权限申请</h3>
+        </div>
+        <span id="perm-queue-badge" class="perm-queue-badge hidden">1 / 1</span>
+      </div>
+      <div id="perm-meta" class="permission-meta"></div>
+      <pre id="perm-body" class="permission-body"></pre>
+      <div id="perm-actions" class="permission-actions"></div>
+      <div class="modal-actions permission-footer">
+        <button type="button" id="btn-perm-later" class="btn-secondary">稍后处理</button>
+        <button type="button" id="btn-perm-jump" class="btn-primary">跳转到终端</button>
       </div>
     </div>
   </div>

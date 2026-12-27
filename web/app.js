@@ -8,6 +8,9 @@
     requestedPaneID: null,
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
+    humanOnlyAlerts: localStorage.getItem("rtd_alerts_human_only") !== "0",
+    permissionQueue: [],
+    dismissedPermissionIDs: new Set(),
     termWS: null,
     termReconnectTimer: null,
     termGen: 0,
@@ -47,15 +50,26 @@
     btnNotify: document.getElementById("btn-notify"),
     alertBadge: document.getElementById("alert-badge"),
     alertsModal: document.getElementById("alerts-modal"),
+    alertsFilterSummary: document.getElementById("alerts-filter-summary"),
     alertsList: document.getElementById("alerts-list"),
     btnBrowserNotify: document.getElementById("btn-browser-notify"),
     btnAckAll: document.getElementById("btn-ack-all"),
     btnClearAlerts: document.getElementById("btn-clear-alerts"),
     btnCloseAlerts: document.getElementById("btn-close-alerts"),
+    cfgHumanOnly: document.getElementById("cfg-human-only"),
     cfgNewText: document.getElementById("cfg-new-text"),
     cfgAttention: document.getElementById("cfg-attention"),
     cfgCooldown: document.getElementById("cfg-cooldown"),
     btnSaveAlertCfg: document.getElementById("btn-save-alert-cfg"),
+    permissionModal: document.getElementById("permission-modal"),
+    permAgentBadge: document.getElementById("perm-agent-badge"),
+    permTitle: document.getElementById("perm-title"),
+    permQueueBadge: document.getElementById("perm-queue-badge"),
+    permMeta: document.getElementById("perm-meta"),
+    permBody: document.getElementById("perm-body"),
+    permActions: document.getElementById("perm-actions"),
+    btnPermLater: document.getElementById("btn-perm-later"),
+    btnPermJump: document.getElementById("btn-perm-jump"),
     btnNewSession: document.getElementById("btn-new-session"),
     btnSettings: document.getElementById("btn-settings"),
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
@@ -208,6 +222,7 @@
       connectGen: 0,
       alertsWS: null,
       alertsReconnectTimer: null,
+      alertsInitialized: false,
       alerts: [],
       unreadAlerts: 0,
       alertConfig: null,
@@ -238,9 +253,11 @@
       ws.onclose = null;
       try { ws.close(); } catch (_) {}
     }
+    node.alertsInitialized = false;
     node.alerts = [];
     node.unreadAlerts = 0;
     node.alertConfig = null;
+    prunePermissionQueue((item) => item.node === node);
   }
 
   function loadNodesConfig() {
@@ -303,6 +320,11 @@
       const pa = statusPriority(a.status);
       const pb = statusPriority(b.status);
       if (pa !== pb) return pa - pb;
+      if (pa <= 1) {
+        const ta = paneFirstUnreadTime(a._node, a.pane_id);
+        const tb = paneFirstUnreadTime(b._node, b.pane_id);
+        if (ta !== tb) return ta - tb;
+      }
       if (a._host !== b._host) return a._host.localeCompare(b._host);
       if (a.session_name !== b.session_name) return a.session_name.localeCompare(b.session_name);
       if (a.window_index !== b.window_index) return a.window_index - b.window_index;
@@ -600,27 +622,48 @@
           if (activeNode() === node) syncAlertConfigUI();
         }
         if (ev.type === "init") {
+          node.alertsInitialized = true;
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
+          updateAlertBadge();
           renderAlertsList();
+          renderAll();
+          // Enqueue any active unacked permission requests in FIFO order
+          const existingPerms = sortAlerts(
+            node.alerts.filter((a) => !a.acked && detectPermissionRequest(a).isPermission)
+          );
+          for (const a of existingPerms) {
+            enqueuePermissionAlert(node, a);
+          }
         } else if (ev.type === "alert" && ev.alert) {
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
             node.alerts.unshift(ev.alert);
             if (node.alerts.length > 200) node.alerts.pop();
+            updateAlertBadge();
             renderAlertsList();
+            renderAll();
             onLiveAlert(node, ev.alert);
           }
         } else if (ev.type === "ack" && ev.alert_id) {
           const item = node.alerts.find((a) => a.id === ev.alert_id);
           if (item) item.acked = true;
+          prunePermissionQueue((q) => q.node === node && q.alert.id === ev.alert_id);
+          updateAlertBadge();
           renderAlertsList();
+          renderAll();
         } else if (ev.type === "ack_all") {
           node.alerts.forEach((a) => {
             if (!ev.pane_id || a.pane_id === ev.pane_id) a.acked = true;
           });
+          prunePermissionQueue((q) => q.node === node && (!ev.pane_id || q.alert.pane_id === ev.pane_id));
+          updateAlertBadge();
           renderAlertsList();
+          renderAll();
         } else if (ev.type === "cleared") {
           node.alerts = [];
+          prunePermissionQueue((q) => q.node === node);
+          updateAlertBadge();
           renderAlertsList();
+          renderAll();
         }
       } catch (err) {
         console.error("alerts ws parse error:", err);
@@ -628,26 +671,126 @@
     };
   }
 
-  function allAlerts() {
+  const SPINNER_NOISE_RE = /([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]|esc to interrupt|ctrl\+c to interrupt|thinking\.{2,3}|working\.{2,3}|generating\.{2,3}|running tool|executing\.{2,3})/i;
+  const PERMISSION_REQUEST_RE = new RegExp([
+    // Chinese permission / approval prompts
+    "(请求操作授权|权限申请|需要授权|请求授权|是否允许|允许本次|始终允许|批准执行|同意执行)",
+    // Claude Code prompts
+    "(do you want to (proceed|run|allow|edit|create|delete|execute|make|write)|allow once|allow always|always allow|allow for this session|yes,\\s*allow|yes,\\s*and don't ask again|tell claude what to do|claude wants to)",
+    // Codex CLI prompts
+    "(would you like to (run|execute|apply|allow)|approve (this|once|and run|for this session)|yes,\\s*proceed|don't ask again for commands|apply patch\\?|requesting approval|allow codex to|press enter to confirm)",
+    // Antigravity (agy) & generic agent permission prompts
+    "(allow for this workspace|allow this command|tool permission|permission (required|request)|waiting for approval|requires approval|needs your approval|confirm tool|run this command\\?|run command\\?|execute command\\?|approve\\s*/\\s*reject|allow\\s*/\\s*deny)"
+  ].join("|"), "i");
+
+  function detectAgentName(alert) {
+    const cmd = String(alert.current_command || "");
+    const sess = String(alert.session_name || "");
+    const title = String(alert.title || "");
+    const body = String(alert.body || "");
+    const combined = `${cmd} ${sess} ${title} ${body}`;
+    if (/\b(claude|claudecode|claude-code)\b/i.test(cmd) || /\b(claude|claudecode|claude-code)\b/i.test(sess) || /(claude wants to|tell claude what to do|\bclaude code\b)/i.test(combined)) {
+      return { id: "claudecode", label: "Claude Code" };
+    }
+    if (/\bcodex\b/i.test(cmd) || /\bcodex\b/i.test(sess) || /(allow codex to|would you like to run the following command|\bcodex\b)/i.test(combined)) {
+      return { id: "codex", label: "Codex" };
+    }
+    if (/\b(agy|antigravity)\b/i.test(cmd) || /\b(agy|antigravity)\b/i.test(sess) || /(allow for this workspace|\bagy\b|\bantigravity\b)/i.test(combined)) {
+      return { id: "agy", label: "AGY" };
+    }
+    return { id: "agent", label: "权限申请" };
+  }
+
+  function detectPermissionRequest(alert) {
+    if (!alert) return { isPermission: false, agent: { id: "agent", label: "权限申请" } };
+    if (alert.kind === "auto_handled") return { isPermission: false, agent: { id: "agent", label: "权限申请" } };
+    const text = `${alert.reason || ""}\n${alert.title || ""}\n${alert.body || ""}`;
+    if (alert.kind === "new_text" && SPINNER_NOISE_RE.test(text) && !PERMISSION_REQUEST_RE.test(text)) {
+      return { isPermission: false, agent: { id: "agent", label: "权限申请" } };
+    }
+    const isPermission = PERMISSION_REQUEST_RE.test(text);
+    return {
+      isPermission,
+      agent: detectAgentName(alert),
+    };
+  }
+
+  function needsHumanAttention(alert) {
+    if (!alert) return false;
+    if (alert.kind === "auto_handled") return false;
+    if (detectPermissionRequest(alert).isPermission) return true;
+    return alert.kind === "needs_attention" || alert.kind === "error";
+  }
+
+  function alertTimestamp(a) {
+    const t = a && a.created_at ? Date.parse(a.created_at) : 0;
+    return isNaN(t) ? 0 : t;
+  }
+
+  function sortAlerts(list) {
+    return list.slice().sort((a, b) => {
+      const ackA = !!a.acked;
+      const ackB = !!b.acked;
+      if (ackA !== ackB) return ackA ? 1 : -1;
+      const ta = alertTimestamp(a);
+      const tb = alertTimestamp(b);
+      if (!ackA) {
+        // Unread alerts: oldest unattended first (FIFO arrival order)
+        if (ta !== tb) return ta - tb;
+      } else {
+        // Read alerts: newest first
+        if (ta !== tb) return tb - ta;
+      }
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+  }
+
+  function paneFirstUnreadTime(node, paneID) {
+    if (!node || !Array.isArray(node.alerts)) return Number.MAX_SAFE_INTEGER;
+    let earliest = Number.MAX_SAFE_INTEGER;
+    for (const a of node.alerts) {
+      if (a.acked || a.pane_id !== paneID) continue;
+      if (!needsHumanAttention(a)) continue;
+      const t = alertTimestamp(a);
+      if (t > 0 && t < earliest) earliest = t;
+    }
+    return earliest;
+  }
+
+  function allAlerts({ humanOnly = state.humanOnlyAlerts } = {}) {
     const list = [];
     for (const n of state.nodes) {
       for (const a of n.alerts || []) {
+        if (humanOnly && !needsHumanAttention(a)) continue;
         list.push(Object.assign({}, a, {
           _node: n,
           _host: a.node || n.hostname || n.baseURL,
+          _perm: detectPermissionRequest(a),
         }));
       }
     }
-    list.sort((a, b) => {
-      const ta = a.created_at ? Date.parse(a.created_at) : 0;
-      const tb = b.created_at ? Date.parse(b.created_at) : 0;
-      return (isNaN(tb) ? 0 : tb) - (isNaN(ta) ? 0 : ta);
-    });
-    return list;
+    return sortAlerts(list);
+  }
+
+  function totalRawAlertsCount() {
+    return state.nodes.reduce((sum, n) => sum + (Array.isArray(n.alerts) ? n.alerts.length : 0), 0);
   }
 
   function totalUnreadAlerts() {
-    return state.nodes.reduce((sum, n) => sum + (n.unreadAlerts || 0), 0);
+    if (!state.humanOnlyAlerts) {
+      return state.nodes.reduce((sum, n) => sum + (n.unreadAlerts || 0), 0);
+    }
+    let total = 0;
+    for (const n of state.nodes) {
+      if (n.alertsInitialized && Array.isArray(n.alerts)) {
+        for (const a of n.alerts) {
+          if (!a.acked && needsHumanAttention(a)) total++;
+        }
+      } else {
+        total += n.unreadAlerts || 0;
+      }
+    }
+    return total;
   }
 
   function updateAlertBadge() {
@@ -660,7 +803,144 @@
     }
   }
 
+  function permissionItemKey(node, alert) {
+    if (alert.id) return `${node.id}::id::${alert.id}`;
+    return `${node.id}::pane::${alert.pane_id || ""}::${(alert.body || "").slice(0, 120)}`;
+  }
+
+  function enqueuePermissionAlert(node, alert, { force = false } = {}) {
+    if (!isNodeActive(node) || !alert) return;
+    const perm = detectPermissionRequest(alert);
+    if (!force && (!perm.isPermission || alert.acked)) return;
+    const key = permissionItemKey(node, alert);
+    if (!force && state.dismissedPermissionIDs.has(key)) return;
+    if (state.permissionQueue.some((item) => item.key === key)) {
+      if (force) {
+        const idx = state.permissionQueue.findIndex((item) => item.key === key);
+        if (idx > 0) {
+          const [picked] = state.permissionQueue.splice(idx, 1);
+          state.permissionQueue.unshift(picked);
+        }
+        renderPermissionModal();
+      }
+      return;
+    }
+    const entry = { key, node, alert, perm };
+    if (force) {
+      state.dismissedPermissionIDs.delete(key);
+      state.permissionQueue.unshift(entry);
+    } else {
+      state.permissionQueue.push(entry);
+      state.permissionQueue.sort((a, b) => alertTimestamp(a.alert) - alertTimestamp(b.alert));
+    }
+    renderPermissionModal();
+  }
+
+  function prunePermissionQueue(predicate) {
+    const before = state.permissionQueue.length;
+    state.permissionQueue = state.permissionQueue.filter((item) => !predicate(item));
+    if (state.permissionQueue.length !== before) {
+      renderPermissionModal();
+    }
+  }
+
+  function defaultPermissionActions(agentId) {
+    if (agentId === "codex") {
+      return [
+        { label: "允许执行 (Enter)", key: "Enter", style: "perm-allow" },
+        { label: "允许 (1)", text: "1", enter: true, style: "perm-allow" },
+        { label: "拒绝 / 取消 (Esc)", key: "Escape", style: "perm-deny" },
+      ];
+    }
+    if (agentId === "claudecode") {
+      return [
+        { label: "允许 (Enter)", key: "Enter", style: "perm-allow" },
+        { label: "允许本次 (1)", text: "1", enter: true, style: "perm-allow" },
+        { label: "允许 (y)", text: "y", enter: true, style: "perm-allow" },
+        { label: "拒绝 (Esc)", key: "Escape", style: "perm-deny" },
+      ];
+    }
+    return [
+      { label: "允许 / 确认 (Enter)", key: "Enter", style: "perm-allow" },
+      { label: "允许 (1)", text: "1", enter: true, style: "perm-allow" },
+      { label: "允许 (y)", text: "y", enter: true, style: "perm-allow" },
+      { label: "拒绝 / 取消 (Esc)", key: "Escape", style: "perm-deny" },
+    ];
+  }
+
+  function renderPermissionModal() {
+    if (!els.permissionModal) return;
+    if (state.permissionQueue.length === 0) {
+      els.permissionModal.classList.add("hidden");
+      return;
+    }
+    const current = state.permissionQueue[0];
+    const { node, alert, perm } = current;
+    const host = alert.node || node.hostname || node.baseURL;
+    const createdStr = alert.created_at ? new Date(alert.created_at).toLocaleTimeString() : "";
+
+    els.permAgentBadge.textContent = `🔐 ${perm.agent.label}`;
+    els.permAgentBadge.className = `agent-badge agent-${perm.agent.id}`;
+    els.permTitle.textContent = alert.reason || "请求操作授权";
+
+    if (state.permissionQueue.length > 1) {
+      els.permQueueBadge.textContent = `待处理 1 / ${state.permissionQueue.length}`;
+      els.permQueueBadge.classList.remove("hidden");
+    } else {
+      els.permQueueBadge.classList.add("hidden");
+    }
+
+    const metaParts = [];
+    if (host) metaParts.push(`<span class="host-tag">${escapeHTML(host)}</span>`);
+    if (alert.target) metaParts.push(`<code>${escapeHTML(alert.target)}</code>`);
+    if (alert.current_command) metaParts.push(`<span class="cmd-tag">${escapeHTML(alert.current_command)}</span>`);
+    if (createdStr) metaParts.push(`<span>${escapeHTML(createdStr)}</span>`);
+    els.permMeta.innerHTML = metaParts.join(" ");
+
+    els.permBody.textContent = alert.body || alert.title || "(无详细输出)";
+
+    els.permActions.innerHTML = "";
+    const actions = (Array.isArray(alert.suggested_actions) && alert.suggested_actions.length > 0)
+      ? alert.suggested_actions
+      : defaultPermissionActions(perm.agent.id);
+
+    for (const act of actions) {
+      const btn = document.createElement("button");
+      const labelLower = String(act.label || "").toLowerCase();
+      const cls = act.style || (/取消|拒绝|esc|ctrl\+c|\bno\b|\(n\)/i.test(labelLower) ? "perm-deny" : "perm-allow");
+      btn.className = `quick-act-btn ${cls}`;
+      btn.textContent = act.label;
+      btn.onclick = async () => {
+        if (alert.pane_id && isNodeActive(node)) {
+          await sendToPane(node, alert.pane_id, {
+            text: act.text,
+            key: act.key,
+            enter: act.enter,
+          });
+        }
+        if (alert.id && !alert.acked && isNodeActive(node)) {
+          nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
+        }
+        state.dismissedPermissionIDs.add(current.key);
+        prunePermissionQueue((item) => item.key === current.key);
+      };
+      els.permActions.appendChild(btn);
+    }
+
+    els.permissionModal.classList.remove("hidden");
+  }
+
+  window.__rtdAlertHelpers = {
+    detectAgentName,
+    detectPermissionRequest,
+    needsHumanAttention,
+    sortAlerts,
+  };
+
   function syncAlertConfigUI() {
+    if (els.cfgHumanOnly) {
+      els.cfgHumanOnly.checked = !!state.humanOnlyAlerts;
+    }
     const node = activeNode();
     const cfg = node ? node.alertConfig : null;
     els.cfgNewText.disabled = !cfg;
@@ -686,14 +966,26 @@
 
   function onLiveAlert(node, alert) {
     if (!isNodeActive(node)) return;
-    const baseTitle = alert.title || alertKindLabel(alert.kind);
+    const perm = detectPermissionRequest(alert);
+    if (state.humanOnlyAlerts && !needsHumanAttention(alert)) {
+      return;
+    }
+    const baseTitle = perm.isPermission
+      ? `[${perm.agent.label} 权限申请] ${alert.target || alert.session_name || ""}`.trim()
+      : (alert.title || alertKindLabel(alert.kind));
     const title = (state.nodes.length > 1 || (alert.node && alert.node !== node.hostname))
       ? `[${alert.node || node.hostname}] ${baseTitle}`
       : baseTitle;
-    const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
-    showToast(title, (alert.body || "").slice(0, 120), toastKind, () => {
-      jumpToAlert(node, alert);
-    });
+
+    if (perm.isPermission && !alert.acked) {
+      enqueuePermissionAlert(node, alert);
+    } else {
+      const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
+      showToast(title, (alert.body || "").slice(0, 120), toastKind, () => {
+        jumpToAlert(node, alert);
+      });
+    }
+
     if (state.notifyEnabled && "Notification" in window && Notification.permission === "granted") {
       const n = new Notification(title || "RemoteTmux 提醒", {
         body: alert.body || alert.reason || "",
@@ -722,32 +1014,60 @@
   }
 
   function renderAlertsList() {
-    const alerts = allAlerts();
+    const rawTotal = totalRawAlertsCount();
+    const alerts = allAlerts({ humanOnly: state.humanOnlyAlerts });
+    const filteredOut = Math.max(0, rawTotal - alerts.length);
+    if (els.alertsFilterSummary) {
+      if (state.humanOnlyAlerts) {
+        els.alertsFilterSummary.textContent = filteredOut > 0
+          ? `已自动过滤 ${filteredOut} 条无需人类关注的消息 · 未读提醒按先后顺序排列`
+          : "仅显示需人类关注的消息 · 未读提醒按先后顺序排列";
+      } else {
+        els.alertsFilterSummary.textContent = `显示全部 ${alerts.length} 条消息 · 未读提醒按先后顺序排列`;
+      }
+    }
     if (alerts.length === 0) {
-      els.alertsList.innerHTML = `<div class="empty-state" style="padding:16px">暂无提醒记录。当终端出现新文本或需要干预时会实时显示在这里。</div>`;
+      els.alertsList.innerHTML = `<div class="empty-state" style="padding:16px">${state.humanOnlyAlerts && filteredOut > 0 ? `暂无需要人类关注的提醒（已过滤 ${filteredOut} 条普通输出/自动处理消息）。` : "暂无提醒记录。当终端出现需要人类关注的事件或权限申请时会实时显示在这里。"}</div>`;
       return;
     }
     const multiHost = state.nodes.length > 1;
     els.alertsList.innerHTML = "";
+    let unreadOrder = 0;
     for (const a of alerts) {
       const owner = a._node;
+      const perm = a._perm || detectPermissionRequest(a);
       const row = document.createElement("div");
-      row.className = `alert-item kind-${a.kind}` + (a.acked ? " acked" : "");
+      row.className = `alert-item kind-${a.kind}` + (a.acked ? " acked" : "") + (perm.isPermission ? " is-permission" : "");
       const t = a.created_at ? new Date(a.created_at).toLocaleTimeString() : "";
       const hostPrefix = (multiHost || (a.node && owner && a.node !== owner.hostname))
         ? `<span class="host-tag">${escapeHTML(a._host)}</span>`
         : "";
+      const orderTag = !a.acked ? `<span class="queue-order-tag">#${++unreadOrder}</span>` : "";
+      const permTag = perm.isPermission
+        ? `<span class="agent-badge agent-${perm.agent.id}" style="margin-right:4px">🔐 ${escapeHTML(perm.agent.label)}</span>`
+        : "";
       row.innerHTML = `
         <div class="alert-item-head">
-          <span>${hostPrefix}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
+          <span>${orderTag}${hostPrefix}${permTag}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
           <span class="alert-row-btns"></span>
         </div>
         <div class="alert-item-body">${escapeHTML(a.body || "")}</div>
       `;
       const btns = row.querySelector(".alert-row-btns");
+      if (perm.isPermission && !a.acked && owner) {
+        const pop = document.createElement("button");
+        pop.className = "small-btn";
+        pop.textContent = "处理权限";
+        pop.onclick = () => {
+          els.alertsModal.classList.add("hidden");
+          enqueuePermissionAlert(owner, a, { force: true });
+        };
+        btns.appendChild(pop);
+      }
       if (a.pane_id && owner) {
         const go = document.createElement("button");
         go.className = "small-btn";
+        if (btns.childNodes.length > 0) go.style.marginLeft = "4px";
         go.textContent = "查看";
         go.onclick = () => jumpToAlert(owner, a);
         btns.appendChild(go);
@@ -1514,6 +1834,41 @@
     els.alertsModal.classList.remove("hidden");
   };
   els.btnCloseAlerts.onclick = () => els.alertsModal.classList.add("hidden");
+
+  if (els.cfgHumanOnly) {
+    els.cfgHumanOnly.checked = !!state.humanOnlyAlerts;
+    els.cfgHumanOnly.onchange = () => {
+      state.humanOnlyAlerts = !!els.cfgHumanOnly.checked;
+      localStorage.setItem("rtd_alerts_human_only", state.humanOnlyAlerts ? "1" : "0");
+      updateAlertBadge();
+      renderAlertsList();
+    };
+  }
+
+  if (els.btnPermLater) {
+    els.btnPermLater.onclick = () => {
+      if (state.permissionQueue.length === 0) {
+        els.permissionModal.classList.add("hidden");
+        return;
+      }
+      const current = state.permissionQueue[0];
+      state.dismissedPermissionIDs.add(current.key);
+      prunePermissionQueue((item) => item.key === current.key);
+    };
+  }
+
+  if (els.btnPermJump) {
+    els.btnPermJump.onclick = async () => {
+      if (state.permissionQueue.length === 0) {
+        els.permissionModal.classList.add("hidden");
+        return;
+      }
+      const current = state.permissionQueue[0];
+      state.dismissedPermissionIDs.add(current.key);
+      prunePermissionQueue((item) => item.key === current.key);
+      await jumpToAlert(current.node, current.alert);
+    };
+  }
 
   els.btnBrowserNotify.onclick = async () => {
     if (!("Notification" in window)) {

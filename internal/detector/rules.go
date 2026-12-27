@@ -61,7 +61,7 @@ var (
 			name:    "agent_permission",
 			status:  StatusNeedsAttention,
 			reason:  "Agent 请求操作授权",
-			pattern: regexp.MustCompile(`(?i)(do you want to (proceed|run|allow|edit|create|delete|execute|make)|allow once|allow always|approve this|run this command\?|permission required|needs your approval|esc to cancel|enter to confirm|yes,\s*allow)`),
+			pattern: regexp.MustCompile(`(?i)(do you want to (proceed|run|allow|edit|create|delete|execute|make|write)|would you like to (run|execute|apply|allow)|allow once|allow always|always allow|allow for this (session|workspace)|allow this command|allow codex to|claude wants to|approve (this|once|and run|for this session)|requesting approval|waiting for approval|requires approval|run this command\?|run command\?|execute command\?|apply patch\?|tool permission|permission (required|request)|needs your approval|esc to cancel|enter to confirm|yes,\s*(allow|proceed|and don't ask again)|tell claude what to do)`),
 			actions: []QuickAction{
 				{Label: "确认 (Enter)", Key: "Enter"},
 				{Label: "允许 (1)", Text: "1", Enter: true},
