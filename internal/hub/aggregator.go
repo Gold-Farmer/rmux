@@ -53,6 +53,26 @@ type HubEvent struct {
 	Message   string           `json:"message,omitempty"`
 }
 
+// MarshalJSON ensures snapshot events always include a "panes" JSON array (even when empty),
+// while non-snapshot events omit "panes" when unset.
+func (e HubEvent) MarshalJSON() ([]byte, error) {
+	type eventAlias HubEvent
+	if e.Type == "snapshot" {
+		panes := e.Panes
+		if panes == nil {
+			panes = []AggregatedPane{}
+		}
+		return json.Marshal(struct {
+			eventAlias
+			Panes []AggregatedPane `json:"panes"`
+		}{
+			eventAlias: eventAlias(e),
+			Panes:      panes,
+		})
+	}
+	return json.Marshal(eventAlias(e))
+}
+
 type peerRuntime struct {
 	cfg        PeerConfig
 	cancel     context.CancelFunc

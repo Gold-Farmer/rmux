@@ -128,18 +128,21 @@
   }
 
   async function nodeAPI(node, path, opts = {}) {
+    const { skipAuthModal = false, ...fetchOpts } = opts;
     const base = normalizeBaseURL(node.baseURL);
-    const headers = Object.assign({}, opts.headers || {});
+    const headers = Object.assign({}, fetchOpts.headers || {});
     if (node.token) {
       headers.Authorization = `Bearer ${node.token}`;
     }
-    if (opts.body && typeof opts.body !== "string") {
+    if (fetchOpts.body && typeof fetchOpts.body !== "string") {
       headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(opts.body);
+      fetchOpts.body = JSON.stringify(fetchOpts.body);
     }
-    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, fetchOpts, { headers }));
     if (res.status === 401) {
-      showAuthModal();
+      node.connected = false;
+      updateConnectionHeader();
+      if (!skipAuthModal) showAuthModal();
       const err = new Error("unauthorized");
       err.status = 401;
       throw err;
@@ -376,6 +379,8 @@
         });
         if (!state.nodes.includes(node) || node.connectGen !== gen) return;
         if (loginRes.status === 401) {
+          node.connected = false;
+          updateConnectionHeader();
           showAuthModal();
           return;
         }
@@ -944,12 +949,12 @@
 
   async function refreshHubPeersList() {
     const node = activeNode();
-    if (!node || !node.token) {
+    if (!node || !node.token || !node.connected) {
       els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">连接 Hub 后可管理远端汇总机器</div>`;
       return;
     }
     try {
-      const data = await nodeAPI(node, "/api/peers");
+      const data = await nodeAPI(node, "/api/peers", { skipAuthModal: true });
       const peers = data.peers || [];
       if (peers.length === 0) {
         els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">当前仅监控本机，可在下方添加远端 rtd 机器汇总。</div>`;
@@ -975,12 +980,15 @@
   }
 
   function showAuthModal() {
+    const wasHidden = els.authModal.classList.contains("hidden");
     renderNodesList();
     refreshHubPeersList();
-    els.nodeUrlInput.value = "";
-    els.tokenInput.value = "";
-    els.authModal.classList.remove("hidden");
-    setTimeout(() => els.tokenInput.focus(), 50);
+    if (wasHidden) {
+      els.nodeUrlInput.value = "";
+      els.tokenInput.value = "";
+      els.authModal.classList.remove("hidden");
+      setTimeout(() => els.tokenInput.focus(), 50);
+    }
   }
 
   function hideAuthModal() {
