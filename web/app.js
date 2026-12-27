@@ -284,8 +284,6 @@
       alertsInitialized: false,
       knownAlertIDs: new Set(),
       alerts: [],
-      pins: [],
-      pinsStreamEpoch: 0,
       unreadAlerts: 0,
       alertConfig: null,
       removed: false,
@@ -318,8 +316,6 @@
     node.alertsInitialized = false;
     node.knownAlertIDs = new Set();
     node.alerts = [];
-    node.pins = [];
-    node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
@@ -374,16 +370,50 @@
     saveNodesConfig();
   }
 
+  const PINS_STORAGE_KEY = "rtmux_pinned_sessions_v1";
+
+  function loadClientPins(fallback = []) {
+    try {
+      const rawItem = localStorage.getItem(PINS_STORAGE_KEY);
+      if (rawItem === null) return [];
+      const raw = JSON.parse(rawItem);
+      if (!Array.isArray(raw)) return fallback;
+      return raw.filter((p) => p && typeof p.session === "string" && p.session.trim() !== "").map((p) => ({
+        hub: typeof p.hub === "string" ? p.hub : "",
+        node: typeof p.node === "string" ? p.node : "",
+        socket: typeof p.socket === "string" && p.socket ? p.socket : "default",
+        session: p.session,
+      }));
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  let clientPins = loadClientPins();
+
+  function saveClientPins() {
+    try {
+      localStorage.setItem(PINS_STORAGE_KEY, JSON.stringify(clientPins));
+    } catch (_) {}
+  }
+
+  function pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession) {
+    return (
+      (!p.hub || p.hub === hubURL) &&
+      p.session === targetSession &&
+      (!p.node || !targetNode || p.node === targetNode) &&
+      ((p.socket || "default") === targetSocket)
+    );
+  }
+
   function isPanePinned(node, pane) {
-    if (!node || !pane || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    if (!node || !pane || clientPins.length === 0) return false;
+    const hubURL = node.baseURL || "";
     const targetNode = pane.node || node.hostname || "";
     const targetSocket = pane.socket_name || "default";
     const targetSession = pane.session_name || "";
-    return node.pins.some((p) =>
-      p.session === targetSession &&
-      (!p.node || p.node === targetNode) &&
-      ((p.socket || "default") === targetSocket)
-    );
+    if (!targetSession) return false;
+    return clientPins.some((p) => pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession));
   }
 
   function socketFromPaneID(paneID) {
@@ -400,47 +430,60 @@
   }
 
   function isAlertPinned(node, alert) {
-    if (!node || !alert || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    if (!node || !alert || clientPins.length === 0) return false;
     const sess = alert.session_name || "";
     if (!sess) return false;
+    const hubURL = node.baseURL || "";
     const alertNode = alert.node || node.hostname || "";
     const matchedPane = alert.pane_id && Array.isArray(node.panes)
       ? node.panes.find((p) => p.pane_id === alert.pane_id)
       : null;
     const alertSocket = (matchedPane && matchedPane.socket_name) || socketFromPaneID(alert.pane_id) || "default";
-    return node.pins.some((p) =>
-      p.session === sess &&
-      (!p.node || !alertNode || p.node === alertNode) &&
-      ((p.socket || "default") === alertSocket)
-    );
+    return clientPins.some((p) => pinMatchesEntry(p, hubURL, alertNode, alertSocket, sess));
   }
 
-  async function togglePinPane(pane) {
-    if (!pane || !pane._node) return;
+  function togglePinPane(pane) {
+    if (!pane || !pane._node || !pane.session_name) return;
     const node = pane._node;
+    const hubURL = node.baseURL || "";
+    const targetNode = pane.node || node.hostname || "";
+    const targetSocket = pane.socket_name || "default";
+    const targetSession = pane.session_name;
+
+    // Compute whether pane is currently pinned before reloading latest storage state
     const pinned = isPanePinned(node, pane);
-    const startEpoch = node.pinsStreamEpoch || 0;
-    const payload = {
-      node: pane.node || node.hostname || "",
-      socket: pane.socket_name || "default",
-      session: pane.session_name,
-    };
-    try {
-      const data = await nodeAPI(node, "/api/pins", {
-        method: pinned ? "DELETE" : "POST",
-        body: payload,
-      });
-      if (!isNodeActive(node)) return;
-      if ((node.pinsStreamEpoch || 0) === startEpoch && Array.isArray(data.pins)) {
-        node.pins = data.pins.slice();
-        resortPermissionQueue();
-        renderAll();
-        renderAlertsList();
-        updateActiveHeader();
+
+    // Reload latest persisted state to prevent overwriting updates from other tabs, preserving in-memory pins on storage error
+    clientPins = loadClientPins(clientPins);
+
+    if (pinned) {
+      clientPins = clientPins.filter((p) => !pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession));
+    } else {
+      if (!clientPins.some((p) => pinMatchesEntry(p, hubURL, targetNode, targetSocket, targetSession))) {
+        clientPins.push({
+          hub: hubURL,
+          node: targetNode,
+          socket: targetSocket,
+          session: targetSession,
+        });
       }
-    } catch (err) {
-      showToast("Pin 操作失败", err.message || "请求失败", "attention");
     }
+
+    // Deduplicate pins to maintain clean list
+    const seen = new Set();
+    clientPins = clientPins.filter((p) => {
+      if (!p || typeof p.session !== "string" || p.session.trim() === "") return false;
+      const key = `${p.hub || ""}::${p.node || ""}::${p.socket || "default"}::${p.session}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    saveClientPins();
+    resortPermissionQueue();
+    renderAll();
+    renderAlertsList();
+    updateActiveHeader();
   }
 
   function paneSortBucket(p) {
@@ -1079,12 +1122,6 @@
           node.alertConfig = ev.config;
           if (activeNode() === node) syncAlertConfigUI();
         }
-        if (ev.type === "init" || ev.type === "pins") {
-          node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
-          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
-        } else if (Array.isArray(ev.pins)) {
-          node.pins = ev.pins.slice();
-        }
         if (ev.type === "init") {
           const wasInitialized = !!node.alertsInitialized;
           if (!(node.knownAlertIDs instanceof Set)) {
@@ -1110,11 +1147,6 @@
               onLiveAlert(node, newlyAdded[i]);
             }
           }
-        } else if (ev.type === "pins") {
-          resortPermissionQueue();
-          renderAlertsList();
-          renderAll();
-          updateActiveHeader();
         } else if (ev.type === "alert" && ev.alert) {
           if (ev.alert.id) rememberAlertID(node, ev.alert.id);
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
@@ -3215,6 +3247,16 @@
         });
       }
     };
+  });
+
+  window.addEventListener("storage", (e) => {
+    if (e.key === PINS_STORAGE_KEY || e.key === null) {
+      clientPins = loadClientPins();
+      if (typeof resortPermissionQueue === "function") resortPermissionQueue();
+      if (typeof renderAll === "function") renderAll();
+      if (typeof renderAlertsList === "function") renderAlertsList();
+      if (typeof updateActiveHeader === "function") updateActiveHeader();
+    }
   });
 
   setViewMode(state.viewMode);
