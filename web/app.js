@@ -167,7 +167,7 @@
   }
 
   async function nodeAPI(node, path, opts = {}) {
-    const { skipAuthModal = false, ...fetchOpts } = opts;
+    const { skipAuthModal = false, timeoutMs = 0, signal: externalSignal, ...fetchOpts } = opts;
     const base = normalizeBaseURL(node.baseURL);
     const headers = Object.assign({}, fetchOpts.headers || {});
     if (node.token) {
@@ -177,22 +177,63 @@
       headers["Content-Type"] = "application/json";
       fetchOpts.body = JSON.stringify(fetchOpts.body);
     }
-    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, fetchOpts, { headers }));
-    if (res.status === 401) {
-      node.connected = false;
-      updateConnectionHeader();
-      if (!skipAuthModal) showAuthModal();
-      const err = new Error("unauthorized");
-      err.status = 401;
-      throw err;
+
+    let controller = null;
+    let timeoutTimer = null;
+    let timedOut = false;
+    let onExternalAbort = null;
+    let signal = externalSignal;
+    if ((timeoutMs > 0 || externalSignal) && typeof AbortController === "function") {
+      controller = new AbortController();
+      signal = controller.signal;
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort(externalSignal.reason);
+        } else {
+          onExternalAbort = () => controller.abort(externalSignal.reason);
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+      if (timeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+      }
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || `HTTP ${res.status}`);
-      err.status = res.status;
+
+    try {
+      const reqOpts = Object.assign({ credentials: "same-origin" }, fetchOpts, { headers });
+      if (signal) reqOpts.signal = signal;
+      const res = await fetch(`${base}${path}`, reqOpts);
+      if (res.status === 401) {
+        node.connected = false;
+        updateConnectionHeader();
+        if (!skipAuthModal) showAuthModal();
+        const err = new Error("unauthorized");
+        err.status = 401;
+        throw err;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(`request timed out after ${timeoutMs}ms`);
+        timeoutErr.name = "TimeoutError";
+        throw timeoutErr;
+      }
       throw err;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
     }
-    return data;
   }
 
   function showToast(title, body, kind = "info", onClick = null) {
@@ -544,36 +585,65 @@
     return "";
   }
 
+  let nodesRefreshGen = 0;
+  const hubNodesLastError = Object.create(null);
+
   async function refreshNodesView() {
     if (!els.nodesGridContainer) return;
+    const gen = ++nodesRefreshGen;
     const hubs = state.nodes.filter((n) => n.token);
     if (hubs.length === 0) {
       els.nodesViewSummary.textContent = "尚未配置 Hub 节点";
       els.nodesGridContainer.innerHTML = `<div class="empty-state">请先连接 Hub 节点。</div>`;
       return;
     }
-    const results = await Promise.all(
-      hubs.map(async (hubNode) => {
+
+    const results = hubs.map((hubNode) => {
+      const cached = Array.isArray(state.hubNodesCache[hubNode.id])
+        ? state.hubNodesCache[hubNode.id]
+        : [];
+      const prevErr = hubNodesLastError[hubNode.id] || "";
+      if (prevErr) {
+        return {
+          hubNode,
+          nodes: cached.map((info) => Object.assign({}, info, {
+            connected: false,
+            stale: true,
+            last_error: prevErr,
+          })),
+          stale: true,
+          error: prevErr,
+        };
+      }
+      return { hubNode, nodes: cached, stale: false, error: "" };
+    });
+
+    await Promise.all(
+      hubs.map(async (hubNode, idx) => {
         try {
-          const data = await nodeAPI(hubNode, "/api/nodes", { skipAuthModal: true });
+          const data = await nodeAPI(hubNode, "/api/nodes", { skipAuthModal: true, timeoutMs: 4000 });
+          if (gen !== nodesRefreshGen) return;
           const list = Array.isArray(data.nodes) ? data.nodes : [];
           state.hubNodesCache[hubNode.id] = list;
-          return { hubNode, nodes: list, stale: false, error: "" };
+          delete hubNodesLastError[hubNode.id];
+          results[idx] = { hubNode, nodes: list, stale: false, error: "" };
         } catch (err) {
+          if (gen !== nodesRefreshGen) return;
           const cached = Array.isArray(state.hubNodesCache[hubNode.id])
             ? state.hubNodesCache[hubNode.id]
             : [];
           const msg = err && err.message ? String(err.message) : "Hub 不可达";
+          hubNodesLastError[hubNode.id] = msg;
           const staleNodes = cached.map((info) => Object.assign({}, info, {
             connected: false,
             stale: true,
             last_error: msg,
           }));
-          return { hubNode, nodes: staleNodes, stale: true, error: msg };
+          results[idx] = { hubNode, nodes: staleNodes, stale: true, error: msg };
         }
+        renderNodesView(results);
       })
     );
-    renderNodesView(results);
   }
 
   function renderNodesView(hubResults) {
