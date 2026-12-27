@@ -112,10 +112,10 @@ type RuleStore struct {
 	persistMu sync.Mutex
 	filePath  string
 	rules     []*ActionRule
-	onChange  func([]ActionRule)
+	onChange  func([]ActionRule) error
 }
 
-func (s *RuleStore) SetOnChange(fn func([]ActionRule)) {
+func (s *RuleStore) SetOnChange(fn func([]ActionRule) error) {
 	s.mu.Lock()
 	s.onChange = fn
 	s.mu.Unlock()
@@ -182,6 +182,7 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
+	prevRules := append([]*ActionRule(nil), s.rules...)
 	replaced := false
 	for i, existing := range s.rules {
 		if existing.ID == rCopy.ID {
@@ -202,9 +203,18 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 			snap = append(snap, *r)
 		}
 	}
+	if err != nil {
+		s.rules = prevRules
+	}
 	s.mu.Unlock()
 	if err == nil && cb != nil {
-		cb(snap)
+		if cbErr := cb(snap); cbErr != nil {
+			s.mu.Lock()
+			s.rules = prevRules
+			_ = s.persistLocked()
+			s.mu.Unlock()
+			return cbErr
+		}
 	}
 	return err
 }
@@ -213,7 +223,8 @@ func (s *RuleStore) Delete(id string) error {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
-	next := s.rules[:0]
+	prevRules := append([]*ActionRule(nil), s.rules...)
+	next := make([]*ActionRule, 0, len(s.rules))
 	for _, r := range s.rules {
 		if r.ID != id {
 			next = append(next, r)
@@ -229,9 +240,18 @@ func (s *RuleStore) Delete(id string) error {
 			snap = append(snap, *r)
 		}
 	}
+	if err != nil {
+		s.rules = prevRules
+	}
 	s.mu.Unlock()
 	if err == nil && cb != nil {
-		cb(snap)
+		if cbErr := cb(snap); cbErr != nil {
+			s.mu.Lock()
+			s.rules = prevRules
+			_ = s.persistLocked()
+			s.mu.Unlock()
+			return cbErr
+		}
 	}
 	return err
 }

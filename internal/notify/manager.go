@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -122,10 +123,10 @@ type Manager struct {
 	pins        []PinnedSession
 	lastNewText map[string]time.Time // paneID -> last new_text alert timestamp
 	subs        map[chan StreamEvent]struct{}
-	onChange    func(section string, value any)
+	onChange    func(section string, value any) error
 }
 
-func (m *Manager) SetOnChange(fn func(section string, value any)) {
+func (m *Manager) SetOnChange(fn func(section string, value any) error) {
 	m.mu.Lock()
 	m.onChange = fn
 	m.mu.Unlock()
@@ -436,6 +437,7 @@ func (m *Manager) PinSession(p PinnedSession) ([]PinnedSession, error) {
 			return out, nil
 		}
 	}
+	prevPins := m.pins
 	next := make([]PinnedSession, len(m.pins)+1)
 	copy(next, m.pins)
 	next[len(m.pins)] = np
@@ -447,15 +449,27 @@ func (m *Manager) PinSession(p PinnedSession) ([]PinnedSession, error) {
 	out := make([]PinnedSession, len(m.pins))
 	copy(out, m.pins)
 	cb := m.onChange
-	m.broadcastLocked(StreamEvent{
+	ev := StreamEvent{
 		Type:        "pins",
 		Timestamp:   time.Now(),
 		UnreadCount: m.unreadCountLocked(),
 		Pins:        out,
-	})
+	}
+	if cb == nil {
+		m.broadcastLocked(ev)
+	}
 	m.mu.Unlock()
 	if cb != nil {
-		cb("pins", out)
+		if err := cb("pins", out); err != nil {
+			m.mu.Lock()
+			m.pins = prevPins
+			_ = m.persistPinsLocked(prevPins)
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
 	return out, nil
 }
@@ -483,6 +497,7 @@ func (m *Manager) UnpinSession(node, socket, session string) ([]PinnedSession, e
 		m.mu.Unlock()
 		return out, nil
 	}
+	prevPins := m.pins
 	next := make([]PinnedSession, 0, len(m.pins)-1)
 	next = append(next, m.pins[:idx]...)
 	next = append(next, m.pins[idx+1:]...)
@@ -494,15 +509,27 @@ func (m *Manager) UnpinSession(node, socket, session string) ([]PinnedSession, e
 	out := make([]PinnedSession, len(m.pins))
 	copy(out, m.pins)
 	cb := m.onChange
-	m.broadcastLocked(StreamEvent{
+	ev := StreamEvent{
 		Type:        "pins",
 		Timestamp:   time.Now(),
 		UnreadCount: m.unreadCountLocked(),
 		Pins:        out,
-	})
+	}
+	if cb == nil {
+		m.broadcastLocked(ev)
+	}
 	m.mu.Unlock()
 	if cb != nil {
-		cb("pins", out)
+		if err := cb("pins", out); err != nil {
+			m.mu.Lock()
+			m.pins = prevPins
+			_ = m.persistPinsLocked(prevPins)
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
 	return out, nil
 }
@@ -555,23 +582,43 @@ func (m *Manager) applyConfig(cfg Config, persist bool) error {
 			return err
 		}
 	}
+	prevCfg, prevIgnore, prevOnly := m.cfg, m.ignoreRe, m.onlyRe
 	m.cfg = cfg
 	m.ignoreRe = ignoreRe
 	m.onlyRe = onlyRe
 	unread := m.unreadCountLocked()
 	cb := m.onChange
+	var ev StreamEvent
 	if persist {
 		cfgCopy := cfg
-		m.broadcastLocked(StreamEvent{
+		ev = StreamEvent{
 			Type:        "config",
 			Timestamp:   time.Now(),
 			UnreadCount: unread,
 			Config:      &cfgCopy,
-		})
+		}
+		if cb == nil {
+			m.broadcastLocked(ev)
+		}
 	}
 	m.mu.Unlock()
 	if persist && cb != nil {
-		cb("notify_config", cfg)
+		if cbErr := cb("notify_config", cfg); cbErr != nil {
+			m.mu.Lock()
+			m.cfg = prevCfg
+			m.ignoreRe = prevIgnore
+			m.onlyRe = prevOnly
+			if m.configFile != "" {
+				if data, merr := json.MarshalIndent(prevCfg, "", "  "); merr == nil {
+					_ = os.WriteFile(m.configFile, data, 0644)
+				}
+			}
+			m.mu.Unlock()
+			return cbErr
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
 	return nil
 }
@@ -591,6 +638,13 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 	defer m.persistMu.Unlock()
 
 	m.mu.Lock()
+	// Deduplicate alerts sharing a stable event ID across replicated snapshots and forwarded WS events.
+	for _, existing := range m.alerts {
+		if existing.ID == a.ID {
+			m.mu.Unlock()
+			return existing, false
+		}
+	}
 	// Filter by kind toggle
 	switch a.Kind {
 	case KindNewText:
@@ -637,11 +691,13 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 		}
 	}
 
+	prevLast, hadPrevLast := m.lastNewText[a.PaneID]
 	if a.Kind == KindNewText {
 		m.lastNewText[a.PaneID] = now
 	}
 
 	// Prepend newest alert first
+	prevAlerts := m.alerts
 	m.alerts = append([]Alert{a}, m.alerts...)
 	if len(m.alerts) > m.maxHistory {
 		m.alerts = m.alerts[:m.maxHistory]
@@ -654,15 +710,34 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 		alertsCopy = make([]Alert, len(m.alerts))
 		copy(alertsCopy, m.alerts)
 	}
-	m.broadcastLocked(StreamEvent{
+	ev := StreamEvent{
 		Type:        "alert",
 		Timestamp:   now,
 		Alert:       &cp,
 		UnreadCount: unread,
-	})
+	}
+	if cb == nil {
+		m.broadcastLocked(ev)
+	}
 	m.mu.Unlock()
 	if cb != nil {
-		cb("alerts", alertsCopy)
+		if err := cb("alerts", alertsCopy); err != nil {
+			log.Printf("[notify] persist alert %s failed: %v", a.ID, err)
+			m.mu.Lock()
+			m.alerts = prevAlerts
+			if a.Kind == KindNewText {
+				if hadPrevLast {
+					m.lastNewText[a.PaneID] = prevLast
+				} else {
+					delete(m.lastNewText, a.PaneID)
+				}
+			}
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
 	return a, true
 }
@@ -694,11 +769,12 @@ func (m *Manager) listLocked(unreadOnly bool, limit int) ([]Alert, int) {
 	return out, unread
 }
 
-func (m *Manager) Ack(id string) bool {
+func (m *Manager) Ack(id string) (bool, error) {
 	now := time.Now()
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
+	prevAlerts := append([]Alert(nil), m.alerts...)
 	found := false
 	for i := range m.alerts {
 		if m.alerts[i].ID == id {
@@ -711,31 +787,44 @@ func (m *Manager) Ack(id string) bool {
 	unread := m.unreadCountLocked()
 	cb := m.onChange
 	var alertsCopy []Alert
+	var ev StreamEvent
 	if found {
 		if cb != nil {
 			alertsCopy = make([]Alert, len(m.alerts))
 			copy(alertsCopy, m.alerts)
 		}
-		m.broadcastLocked(StreamEvent{
+		ev = StreamEvent{
 			Type:        "ack",
 			Timestamp:   now,
 			AlertID:     id,
 			UnreadCount: unread,
-		})
+		}
+		if cb == nil {
+			m.broadcastLocked(ev)
+		}
 	}
 	m.mu.Unlock()
 	if found && cb != nil {
-		cb("alerts", alertsCopy)
+		if err := cb("alerts", alertsCopy); err != nil {
+			m.mu.Lock()
+			m.alerts = prevAlerts
+			m.mu.Unlock()
+			return false, err
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
-	return found
+	return found, nil
 }
 
 // AckAll marks all alerts (or only alerts for paneID if non-empty) as acknowledged.
-func (m *Manager) AckAll(paneID string) int {
+func (m *Manager) AckAll(paneID string) (int, error) {
 	now := time.Now()
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
+	prevAlerts := append([]Alert(nil), m.alerts...)
 	count := 0
 	for i := range m.alerts {
 		if m.alerts[i].Acked {
@@ -751,40 +840,65 @@ func (m *Manager) AckAll(paneID string) int {
 	unread := m.unreadCountLocked()
 	cb := m.onChange
 	var alertsCopy []Alert
+	var ev StreamEvent
 	if count > 0 {
 		if cb != nil {
 			alertsCopy = make([]Alert, len(m.alerts))
 			copy(alertsCopy, m.alerts)
 		}
-		m.broadcastLocked(StreamEvent{
+		ev = StreamEvent{
 			Type:        "ack_all",
 			Timestamp:   now,
 			PaneID:      paneID,
 			UnreadCount: unread,
-		})
+		}
+		if cb == nil {
+			m.broadcastLocked(ev)
+		}
 	}
 	m.mu.Unlock()
 	if count > 0 && cb != nil {
-		cb("alerts", alertsCopy)
+		if err := cb("alerts", alertsCopy); err != nil {
+			m.mu.Lock()
+			m.alerts = prevAlerts
+			m.mu.Unlock()
+			return 0, err
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
-	return count
+	return count, nil
 }
 
-func (m *Manager) Clear() {
+func (m *Manager) Clear() error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
+	prevAlerts := m.alerts
 	m.alerts = nil
 	cb := m.onChange
-	m.broadcastLocked(StreamEvent{
+	ev := StreamEvent{
 		Type:        "cleared",
 		Timestamp:   time.Now(),
 		UnreadCount: 0,
-	})
+	}
+	if cb == nil {
+		m.broadcastLocked(ev)
+	}
 	m.mu.Unlock()
 	if cb != nil {
-		cb("alerts", []Alert{})
+		if err := cb("alerts", []Alert{}); err != nil {
+			m.mu.Lock()
+			m.alerts = prevAlerts
+			m.mu.Unlock()
+			return err
+		}
+		m.mu.Lock()
+		m.broadcastLocked(ev)
+		m.mu.Unlock()
 	}
+	return nil
 }
 
 func (m *Manager) Subscribe() (chan StreamEvent, func()) {

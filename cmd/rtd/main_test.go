@@ -4,11 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/store"
+	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
 
 func TestMigrateLegacyPinsIntoEmptySQLite(t *testing.T) {
@@ -148,4 +150,37 @@ func TestMigrateLegacyPinsIntoEmptySQLite(t *testing.T) {
 			t.Fatalf("expected db version 0 after error, got %d", snap.Version)
 		}
 	})
+}
+
+func TestBridgeHubEventDeduplicatesAcrossReplicationAndWS(t *testing.T) {
+	notifier, err := notify.NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	ev := hub.HubEvent{
+		Type:      "attention",
+		EventID:   "ev_deadbeef01020304",
+		Timestamp: now,
+		Pane: &hub.AggregatedPane{
+			PaneState: detector.PaneState{
+				Pane:    tmux.Pane{PaneID: "@worker/%1", SessionName: "train", Target: "worker/train:0.0"},
+				Status:  detector.StatusNeedsAttention,
+				Preview: "Allow command?",
+			},
+			Node: "worker",
+		},
+	}
+
+	bridgeHubEvent(notifier, "hub", ev)
+	if ok, err := notifier.Ack(ev.EventID); err != nil || !ok {
+		t.Fatalf("Ack replicated alert failed: ok=%v err=%v", ok, err)
+	}
+	// Forwarded WS event arriving later with the same EventID must not duplicate.
+	bridgeHubEvent(notifier, "hub", ev)
+
+	alerts, unread := notifier.List(false, 20)
+	if len(alerts) != 1 || unread != 0 || alerts[0].ID != ev.EventID || !alerts[0].Acked {
+		t.Fatalf("expected single acked alert %s, got len=%d unread=%d alerts=%+v", ev.EventID, len(alerts), unread, alerts)
+	}
 }

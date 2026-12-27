@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -457,7 +458,7 @@ func (s *Server) handleUpsertRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.rules.Upsert(rule); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	if s.watcher != nil {
@@ -473,7 +474,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.rules.Delete(id); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	if s.watcher != nil {
@@ -541,7 +542,7 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.hub.UpsertPeer(cfg, true); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
@@ -567,7 +568,7 @@ func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
 		BaseURL: baseURL,
 		Token:   tok,
 	}, false); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL})
@@ -580,7 +581,7 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.hub.RemovePeer(name); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
@@ -604,7 +605,11 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "alert id required"})
 		return
 	}
-	ok := s.notifier.Ack(id)
+	ok, err := s.notifier.Ack(id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
 }
 
@@ -613,12 +618,19 @@ func (s *Server) handleAckAllAlerts(w http.ResponseWriter, r *http.Request) {
 		PaneID string `json:"pane_id"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
-	n := s.notifier.AckAll(strings.TrimSpace(req.PaneID))
+	n, err := s.notifier.AckAll(strings.TrimSpace(req.PaneID))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": n})
 }
 
 func (s *Server) handleClearAlerts(w http.ResponseWriter, r *http.Request) {
-	s.notifier.Clear()
+	if err := s.notifier.Clear(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -633,7 +645,7 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.notifier.UpdateConfig(cfg); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.notifier.GetConfig()})
@@ -654,7 +666,7 @@ func (s *Server) handlePinSession(w http.ResponseWriter, r *http.Request) {
 	}
 	pins, err := s.notifier.PinSession(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
@@ -681,10 +693,17 @@ func (s *Server) handleUnpinSession(w http.ResponseWriter, r *http.Request) {
 	}
 	pins, err := s.notifier.UnpinSession(req.Node, req.Socket, req.Session)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
+}
+
+func mutationErrorStatus(err error) int {
+	if errors.Is(err, store.ErrPersist) {
+		return http.StatusInternalServerError
+	}
+	return http.StatusBadRequest
 }
 
 func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {

@@ -1637,3 +1637,58 @@ func TestClusterMultiPeerCatchUpAndHubFailover(t *testing.T) {
 		t.Fatalf("hub2 downgraded by lagging peer-b: v=%d pins=%d", finalH2.Version, len(hub2Notify.ListPins()))
 	}
 }
+
+func TestMutationEndpointsReturn500OnSQLitePersistFailure(t *testing.T) {
+	const token = "err-token"
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rules, _ := detector.NewRuleStore("")
+	notifier, _ := notify.NewManager(50, "")
+	agg := hub.NewAggregator("hub", nil, "", nil)
+	g, a := hub.WireClusterStore(st, "hub", agg, rules, notifier)
+	srv := New(&config.Config{Token: token, NodeName: "hub"}, nil, nil, agg, rules, notifier)
+	srv.SetClusterStateHandlers(g, a)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	al, ok := notifier.Publish(notify.Alert{ID: "al-1", Kind: notify.KindNeedsAttention, Node: "hub", PaneID: "%1", Body: "Confirm?"})
+	if !ok {
+		t.Fatalf("seed Publish failed")
+	}
+
+	_ = st.Close()
+
+	cases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/pins", `{"session":"s1"}`},
+		{http.MethodPut, "/api/alerts/config", `{"notify_on_attention":false}`},
+		{http.MethodPost, "/api/rules", `{"id":"r1","name":"r1","enabled":true,"action":"ignore","pattern":"OK"}`},
+		{http.MethodPost, "/api/peers", `{"name":"p1","base_url":"http://127.0.0.1:19999"}`},
+		{http.MethodPost, "/api/alerts/" + al.ID + "/ack", ""},
+		{http.MethodPost, "/api/alerts/ack-all", `{}`},
+		{http.MethodDelete, "/api/alerts", ""},
+	}
+	for _, tc := range cases {
+		req, err := http.NewRequest(tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", tc.method, tc.path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("%s %s status = %d, want 500", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+}

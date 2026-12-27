@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,10 @@ const (
 	SectionPins         = "pins"
 	SectionAlerts       = "alerts"
 )
+
+// ErrPersist marks failures persisting cluster state to SQLite so HTTP handlers
+// can report them as server errors rather than client validation errors.
+var ErrPersist = errors.New("cluster state persistence failed")
 
 // ClusterSnapshot is a versioned, self-contained replica of all cluster-wide Hub state.
 // Every node in the cluster persists a copy in its local SQLite database so any node

@@ -70,8 +70,8 @@ func TestManagerPublishFilterAndAck(t *testing.T) {
 	}
 
 	// 6. Ack one
-	if !m.Ack(a1.ID) {
-		t.Fatalf("expected Ack(%s) to succeed", a1.ID)
+	if ok, err := m.Ack(a1.ID); err != nil || !ok {
+		t.Fatalf("expected Ack(%s) to succeed, got ok=%v err=%v", a1.ID, ok, err)
 	}
 	_, unread = m.List(true, 10)
 	if unread != 1 {
@@ -79,8 +79,8 @@ func TestManagerPublishFilterAndAck(t *testing.T) {
 	}
 
 	// 7. Ack all for pane
-	if n := m.AckAll("%1"); n != 1 {
-		t.Fatalf("expected AckAll to ack 1 remaining alert (%s), got %d", a2.ID, n)
+	if n, err := m.AckAll("%1"); err != nil || n != 1 {
+		t.Fatalf("expected AckAll to ack 1 remaining alert (%s), got n=%d err=%v", a2.ID, n, err)
 	}
 	_, unread = m.List(true, 10)
 	if unread != 0 {
@@ -173,7 +173,7 @@ func TestSubscribeWithSnapshotAtomic(t *testing.T) {
 	// Publish concurrently with SubscribeWithSnapshot; every ID must appear in either snapshot or live channel, never both.
 	const total = 25
 	for round := 0; round < 10; round++ {
-		m.Clear()
+		_ = m.Clear()
 		done := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -683,9 +683,9 @@ func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
 		calls    int
 		observed [][]PinnedSession
 	)
-	m.SetOnChange(func(section string, value any) {
+	m.SetOnChange(func(section string, value any) error {
 		if section != "pins" {
-			return
+			return nil
 		}
 		pins := append([]PinnedSession(nil), value.([]PinnedSession)...)
 		mu.Lock()
@@ -706,6 +706,7 @@ func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
 		mu.Lock()
 		observed = append(observed, pins)
 		mu.Unlock()
+		return nil
 	})
 
 	var wg sync.WaitGroup
@@ -747,14 +748,15 @@ func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
 
 	// Concurrent burst verifies strictly monotonic persisted lengths.
 	var burstSizes []int
-	m.SetOnChange(func(section string, value any) {
+	m.SetOnChange(func(section string, value any) error {
 		if section != "pins" {
-			return
+			return nil
 		}
 		pins := value.([]PinnedSession)
 		mu.Lock()
 		burstSizes = append(burstSizes, len(pins))
 		mu.Unlock()
+		return nil
 	})
 	const extra = 12
 	for i := 0; i < extra; i++ {
@@ -786,8 +788,9 @@ func TestApplySnapshotBroadcastsConfigPinsAndAlerts(t *testing.T) {
 		t.Fatalf("NewManagerWithPins: %v", err)
 	}
 	var onChangeCalls int
-	m.SetOnChange(func(string, any) {
+	m.SetOnChange(func(string, any) error {
 		onChangeCalls++
+		return nil
 	})
 
 	_, _, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
@@ -892,5 +895,28 @@ func TestApplySnapshotBroadcastsConfigPinsAndAlerts(t *testing.T) {
 
 	if onChangeCalls != 0 {
 		t.Fatalf("ApplySnapshot must never invoke onChange, got %d calls", onChangeCalls)
+	}
+}
+
+func TestPublishDeduplicatesByStableID(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	a1, ok := m.Publish(Alert{ID: "ev_same1234", Kind: KindNeedsAttention, Node: "worker", PaneID: "%1", Body: "Proceed?"})
+	if !ok || a1.ID != "ev_same1234" {
+		t.Fatalf("initial Publish failed: ok=%v alert=%+v", ok, a1)
+	}
+	if ok, err := m.Ack("ev_same1234"); err != nil || !ok {
+		t.Fatalf("Ack failed: ok=%v err=%v", ok, err)
+	}
+	// Delayed duplicate with the same stable ID must not duplicate or reset Acked.
+	dup, ok := m.Publish(Alert{ID: "ev_same1234", Kind: KindNeedsAttention, Node: "worker", PaneID: "@worker/%1", Body: "Proceed?"})
+	if ok {
+		t.Fatalf("expected duplicate alert ID to be suppressed, got %+v", dup)
+	}
+	list, unread := m.List(false, 10)
+	if len(list) != 1 || !list[0].Acked || unread != 0 {
+		t.Fatalf("unexpected alerts after dedup: len=%d unread=%d list=%+v", len(list), unread, list)
 	}
 }

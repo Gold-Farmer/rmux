@@ -3,7 +3,9 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,10 +53,17 @@ type AggregatedPane struct {
 // HubEvent is the unified event pushed by the Hub's /ws/events.
 type HubEvent struct {
 	Type      string           `json:"type"` // "snapshot", "attention", "auto_handled"
+	EventID   string           `json:"event_id,omitempty"`
 	Timestamp time.Time        `json:"timestamp"`
 	Panes     []AggregatedPane `json:"panes,omitempty"`
 	Pane      *AggregatedPane  `json:"pane,omitempty"`
 	Message   string           `json:"message,omitempty"`
+}
+
+func newHubEventID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "ev_" + hex.EncodeToString(b)
 }
 
 // MarshalJSON ensures snapshot events always include a "panes" JSON array (even when empty),
@@ -81,6 +90,9 @@ type peerRuntime struct {
 	cfg          PeerConfig
 	cancel       context.CancelFunc
 	connected    bool
+	syncDirty    bool
+	syncErrSeq   uint64
+	syncCh       chan struct{}
 	hostname     string
 	llmEnabled   bool
 	lastError    string
@@ -136,6 +148,7 @@ type Aggregator struct {
 	forwardClient        *http.Client
 	wsDialer             *websocket.Dialer
 	terminalPingInterval time.Duration
+	syncRetryInterval    time.Duration
 	collector            *sysinfo.Collector
 
 	mu               sync.RWMutex
@@ -147,8 +160,8 @@ type Aggregator struct {
 	subs             map[chan HubEvent]struct{}
 	localSubs        map[chan HubEvent]struct{}
 	ctx              context.Context
-	onPeersChange    func([]PeerConfig)
-	onPeerDirChange  func([]PeerConfig, []string)
+	onPeersChange    func([]PeerConfig) error
+	onPeerDirChange  func([]PeerConfig, []string) error
 	getClusterSnap   func() (store.ClusterSnapshot, error)
 	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
 }
@@ -301,6 +314,7 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 					}
 					hubEv := HubEvent{
 						Type:      "attention",
+						EventID:   newHubEventID(),
 						Timestamp: ev.Timestamp,
 						Pane:      &ap,
 					}
@@ -316,6 +330,7 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 					}
 					hubEv := HubEvent{
 						Type:      "new_text",
+						EventID:   newHubEventID(),
 						Timestamp: ev.Timestamp,
 						Pane:      &ap,
 						Message:   ev.Message,
@@ -335,6 +350,7 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 				}
 				hubEv := HubEvent{
 					Type:      "auto_handled",
+					EventID:   newHubEventID(),
 					Timestamp: ev.Timestamp,
 					Pane:      ap,
 					Message:   "[" + a.localName + "] " + ev.Message,
@@ -439,18 +455,14 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 	}
 
 	a.mu.Lock()
-	if old, exists := a.peers[cfg.Name]; exists {
-		if old.cfg == cfg && old.connected {
-			var persistErr error
-			if persist {
-				persistErr = a.persistPeersLocked()
-			}
-			a.mu.Unlock()
-			return persistErr
+	oldRT, hadOld := a.peers[cfg.Name]
+	if hadOld && oldRT.cfg == cfg && oldRT.connected {
+		var persistErr error
+		if persist {
+			persistErr = a.persistPeersLocked()
 		}
-		if old.cancel != nil {
-			old.cancel()
-		}
+		a.mu.Unlock()
+		return persistErr
 	}
 
 	parentCtx := a.ctx
@@ -462,8 +474,10 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 	rt := &peerRuntime{
 		cfg:    cfg,
 		cancel: cancel,
+		syncCh: make(chan struct{}, 1),
 	}
 	a.peers[cfg.Name] = rt
+	_, wasRemoved := a.removedPeers[cfg.Name]
 	if notifyChange && a.removedPeers != nil {
 		delete(a.removedPeers, cfg.Name)
 	}
@@ -483,15 +497,39 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 	}
 	a.mu.Unlock()
 
+	var cbErr error
 	if notifyChange && persistErr == nil {
 		if cb != nil {
-			cb(peerSnap)
+			cbErr = cb(peerSnap)
 		}
-		if dirCB != nil {
-			dirCB(peerSnap, removedSnap)
+		if cbErr == nil && dirCB != nil {
+			cbErr = dirCB(peerSnap, removedSnap)
 		}
 	}
+	if cbErr != nil {
+		cancel()
+		a.mu.Lock()
+		if hadOld {
+			a.peers[cfg.Name] = oldRT
+		} else {
+			delete(a.peers, cfg.Name)
+		}
+		if wasRemoved {
+			if a.removedPeers == nil {
+				a.removedPeers = make(map[string]struct{})
+			}
+			a.removedPeers[cfg.Name] = struct{}{}
+		}
+		if persist {
+			_ = a.persistPeersLocked()
+		}
+		a.mu.Unlock()
+		return cbErr
+	}
 
+	if hadOld && oldRT.cancel != nil {
+		oldRT.cancel()
+	}
 	go a.runPeerLoop(peerCtx, rt)
 	return persistErr
 }
@@ -507,16 +545,15 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 		a.persistMu.Lock()
 	}
 	a.mu.Lock()
+	oldRT, hadOld := a.peers[name]
 	removed := false
-	if old, exists := a.peers[name]; exists {
-		if old.cancel != nil {
-			old.cancel()
-		}
+	if hadOld {
 		delete(a.peers, name)
 		removed = true
 	}
+	sanitized := sanitizePeerName(name)
+	_, wasRemoved := a.removedPeers[sanitized]
 	if notifyChange {
-		sanitized := sanitizePeerName(name)
 		if sanitized != "" && sanitized != a.localName {
 			if a.removedPeers == nil {
 				a.removedPeers = make(map[string]struct{})
@@ -541,13 +578,32 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 	a.mu.Unlock()
 
 	if notifyChange {
+		var cbErr error
 		if err == nil {
 			if cb != nil {
-				cb(peerSnap)
+				cbErr = cb(peerSnap)
 			}
-			if dirCB != nil {
-				dirCB(peerSnap, removedSnap)
+			if cbErr == nil && dirCB != nil {
+				cbErr = dirCB(peerSnap, removedSnap)
 			}
+		}
+		if cbErr != nil {
+			a.mu.Lock()
+			if hadOld {
+				a.peers[name] = oldRT
+			}
+			if !wasRemoved && sanitized != "" {
+				delete(a.removedPeers, sanitized)
+			}
+			if persist {
+				_ = a.persistPeersLocked()
+			}
+			a.mu.Unlock()
+			a.persistMu.Unlock()
+			return false, cbErr
+		}
+		if hadOld && oldRT.cancel != nil {
+			oldRT.cancel()
 		}
 		a.persistMu.Unlock()
 		a.broadcast(HubEvent{
@@ -555,6 +611,10 @@ func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange 
 			Timestamp: time.Now(),
 			Panes:     a.Snapshot(),
 		})
+		return removed, err
+	}
+	if hadOld && oldRT.cancel != nil {
+		oldRT.cancel()
 	}
 	return removed, err
 }
@@ -851,10 +911,26 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 	rt.lastError = ""
 	rt.lastSyncAt = time.Now()
 	peerCfgCopy := rt.cfg
+	hasClusterSync := a.getClusterSnap != nil && a.applyClusterSnap != nil
+	if rt.syncCh == nil {
+		rt.syncCh = make(chan struct{}, 1)
+	}
 	a.mu.Unlock()
 	log.Printf("[hub] connected to peer %q (%s)", rt.cfg.Name, rt.cfg.BaseURL)
 
-	go a.syncClusterStateWithPeer(ctx, peerCfgCopy)
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	var syncWG sync.WaitGroup
+	if hasClusterSync {
+		syncWG.Add(1)
+		go func() {
+			defer syncWG.Done()
+			a.runPeerClusterSyncLoop(syncCtx, rt, peerCfgCopy)
+		}()
+	}
+	defer func() {
+		cancelSync()
+		syncWG.Wait()
+	}()
 
 	connDone := make(chan struct{})
 	defer close(connDone)
@@ -904,10 +980,15 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				a.mu.RLock()
 				peerLLM := rt.llmEnabled
 				a.mu.RUnlock()
+				evTS := ev.Timestamp
+				if evTS.IsZero() {
+					evTS = now
+				}
 				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				a.broadcast(HubEvent{
 					Type:      "attention",
-					Timestamp: now,
+					EventID:   ev.EventID,
+					Timestamp: evTS,
 					Pane:      &ap,
 				})
 			}
@@ -916,10 +997,15 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				a.mu.RLock()
 				peerLLM := rt.llmEnabled
 				a.mu.RUnlock()
+				evTS := ev.Timestamp
+				if evTS.IsZero() {
+					evTS = now
+				}
 				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				a.broadcast(HubEvent{
 					Type:      "new_text",
-					Timestamp: now,
+					EventID:   ev.EventID,
+					Timestamp: evTS,
 					Pane:      &ap,
 					Message:   ev.Message,
 				})
@@ -936,9 +1022,14 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				p := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				ap = &p
 			}
+			evTS := ev.Timestamp
+			if evTS.IsZero() {
+				evTS = now
+			}
 			a.broadcast(HubEvent{
 				Type:      "auto_handled",
-				Timestamp: now,
+				EventID:   ev.EventID,
+				Timestamp: evTS,
 				Pane:      ap,
 				Message:   "[" + rt.cfg.Name + "] " + ev.Message,
 			})

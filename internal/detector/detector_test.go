@@ -465,7 +465,7 @@ func TestConcurrentRulePersistencePreservesOrder(t *testing.T) {
 		calls    int
 		observed [][]ActionRule
 	)
-	rs.SetOnChange(func(list []ActionRule) {
+	rs.SetOnChange(func(list []ActionRule) error {
 		cp := append([]ActionRule(nil), list...)
 		mu.Lock()
 		calls++
@@ -485,6 +485,7 @@ func TestConcurrentRulePersistencePreservesOrder(t *testing.T) {
 		mu.Lock()
 		observed = append(observed, cp)
 		mu.Unlock()
+		return nil
 	})
 
 	var wg sync.WaitGroup
@@ -525,10 +526,11 @@ func TestConcurrentRulePersistencePreservesOrder(t *testing.T) {
 	mu.Unlock()
 
 	var burstSizes []int
-	rs.SetOnChange(func(list []ActionRule) {
+	rs.SetOnChange(func(list []ActionRule) error {
 		mu.Lock()
 		burstSizes = append(burstSizes, len(list))
 		mu.Unlock()
+		return nil
 	})
 	const extra = 12
 	for i := 0; i < extra; i++ {

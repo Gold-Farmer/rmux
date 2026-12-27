@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,8 +29,9 @@ func TestApplyPeerConfigsReconcilesUpdatesAndRemovals(t *testing.T) {
 	agg.ctx = ctx
 
 	var cbCalls atomic.Int32
-	agg.SetOnPeersChange(func([]PeerConfig) {
+	agg.SetOnPeersChange(func([]PeerConfig) error {
 		cbCalls.Add(1)
+		return nil
 	})
 
 	sub, unsub := agg.Subscribe()
@@ -206,7 +208,7 @@ func TestOnPeersChangePreservesMutationOrder(t *testing.T) {
 		observed [][]PeerConfig
 		calls    int
 	)
-	agg.SetOnPeersChange(func(peers []PeerConfig) {
+	agg.SetOnPeersChange(func(peers []PeerConfig) error {
 		mu.Lock()
 		calls++
 		callNum := calls
@@ -226,6 +228,7 @@ func TestOnPeersChangePreservesMutationOrder(t *testing.T) {
 		mu.Lock()
 		observed = append(observed, cp)
 		mu.Unlock()
+		return nil
 	})
 
 	var wg sync.WaitGroup
@@ -753,8 +756,8 @@ func TestReplicatedAlertPaneIDTranslationRoundTrip(t *testing.T) {
 	}
 
 	// Hub acks a-plain and replicates Hub -> Worker and Hub -> Peer2.
-	if !nmHub.Ack(a1.ID) {
-		t.Fatalf("nmHub.Ack failed")
+	if ok, err := nmHub.Ack(a1.ID); err != nil || !ok {
+		t.Fatalf("nmHub.Ack failed: ok=%v err=%v", ok, err)
 	}
 	hubSnap, err := stHub.LoadSnapshot()
 	if err != nil {
@@ -1173,5 +1176,223 @@ func TestStartHonorsRestoredPeerTombstonesAndDirectory(t *testing.T) {
 		if p.Name == "peer-keep" && (p.BaseURL != "http://127.0.0.1:29999" || p.Token != "new-tok") {
 			t.Fatalf("peer-keep was overwritten with stale bootstrap entry: %+v", p)
 		}
+	}
+}
+
+func TestReplicateClusterStateRetriesAfterFailureWithoutReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		wsDials  int
+		postHits int
+		peerSnap store.ClusterSnapshot
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "peer-1"})
+		case "/api/cluster/state":
+			if r.Method == http.MethodGet {
+				mu.Lock()
+				snap := peerSnap
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(snap)
+				return
+			}
+			mu.Lock()
+			postHits++
+			hit := postHits
+			mu.Unlock()
+			if hit == 1 {
+				// Simulate transient 500 on the first live replication POST while WS stays up.
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			var incoming store.ClusterSnapshot
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				t.Errorf("decode incoming: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			peerSnap = incoming
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "applied": true})
+		case "/ws/events":
+			mu.Lock()
+			wsDials++
+			mu.Unlock()
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer peerSrv.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	notifier, _ := notify.NewManager(50, "")
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.syncRetryInterval = 25 * time.Millisecond
+	WireClusterStore(st, "hub", agg, nil, notifier)
+
+	if err := agg.Start(ctx, []PeerConfig{{Name: "peer-1", BaseURL: peerSrv.URL}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if peers := agg.ListPeers(); len(peers) == 1 && peers[0].Connected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let the initial empty handshake finish cleanly before mutating.
+	time.Sleep(40 * time.Millisecond)
+
+	if _, err := notifier.PinSession(notify.PinnedSession{Node: "hub", Session: "important"}); err != nil {
+		t.Fatalf("PinSession: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		gotVer := peerSnap.Version
+		hits := postHits
+		dials := wsDials
+		mu.Unlock()
+		if gotVer >= 1 && hits >= 2 {
+			if dials != 1 {
+				t.Fatalf("expected retry without WS reconnect, got %d WS dials", dials)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("timed out waiting for retry replication: peerVer=%d postHits=%d wsDials=%d", peerSnap.Version, postHits, wsDials)
+}
+
+func TestPersistenceErrorsPropagateAndRollback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rules, _ := detector.NewRuleStore("")
+	notifier, _ := notify.NewManager(50, "")
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.ctx = ctx
+	WireClusterStore(st, "hub", agg, rules, notifier)
+
+	// Seed valid baseline state while SQLite is healthy.
+	if _, err := notifier.PinSession(notify.PinnedSession{Node: "hub", Session: "existing"}); err != nil {
+		t.Fatalf("seed PinSession: %v", err)
+	}
+	if err := rules.Upsert(detector.ActionRule{ID: "r1", Name: "r1", Enabled: true, Pattern: "OK", Action: "ignore"}); err != nil {
+		t.Fatalf("seed Upsert: %v", err)
+	}
+	al, ok := notifier.Publish(notify.Alert{ID: "al1", Kind: notify.KindNeedsAttention, Node: "hub", PaneID: "%1", Body: "Proceed?"})
+	if !ok {
+		t.Fatalf("seed Publish failed")
+	}
+	peerCtx, peerCancel := context.WithCancel(ctx)
+	defer peerCancel()
+	agg.peers["p1"] = &peerRuntime{cfg: PeerConfig{Name: "p1", BaseURL: "http://127.0.0.1:19999"}, cancel: peerCancel}
+
+	// Close SQLite to simulate hard persistence failure (e.g. disk full / read-only / I/O error).
+	_ = st.Close()
+
+	checkPersistErr := func(op string, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, store.ErrPersist) {
+			t.Fatalf("%s err = %v, want wrapped store.ErrPersist", op, err)
+		}
+	}
+
+	_, err = notifier.PinSession(notify.PinnedSession{Node: "hub", Session: "unsaved"})
+	checkPersistErr("PinSession", err)
+	if pins := notifier.ListPins(); len(pins) != 1 || pins[0].Session != "existing" {
+		t.Fatalf("PinSession did not roll back: %+v", pins)
+	}
+
+	_, err = notifier.UnpinSession("hub", "default", "existing")
+	checkPersistErr("UnpinSession", err)
+	if pins := notifier.ListPins(); len(pins) != 1 || pins[0].Session != "existing" {
+		t.Fatalf("UnpinSession did not roll back: %+v", pins)
+	}
+
+	prevCfg := notifier.GetConfig()
+	badCfg := prevCfg
+	badCfg.CooldownSeconds = 99
+	checkPersistErr("UpdateConfig", notifier.UpdateConfig(badCfg))
+	if notifier.GetConfig() != prevCfg {
+		t.Fatalf("UpdateConfig did not roll back: got %+v want %+v", notifier.GetConfig(), prevCfg)
+	}
+
+	if _, ok := notifier.Publish(notify.Alert{ID: "al-fail", Kind: notify.KindNeedsAttention, Node: "hub", PaneID: "%2", Body: "lost"}); ok {
+		t.Fatalf("Publish should fail when SQLite commit fails")
+	}
+	if list, _ := notifier.List(false, 10); len(list) != 1 || list[0].ID != al.ID {
+		t.Fatalf("Publish did not roll back: %+v", list)
+	}
+
+	_, err = notifier.Ack(al.ID)
+	checkPersistErr("Ack", err)
+	if list, unread := notifier.List(false, 10); unread != 1 || list[0].Acked {
+		t.Fatalf("Ack did not roll back: unread=%d list=%+v", unread, list)
+	}
+
+	_, err = notifier.AckAll("")
+	checkPersistErr("AckAll", err)
+	if list, unread := notifier.List(false, 10); unread != 1 || list[0].Acked {
+		t.Fatalf("AckAll did not roll back: unread=%d list=%+v", unread, list)
+	}
+
+	checkPersistErr("Clear", notifier.Clear())
+	if list, _ := notifier.List(false, 10); len(list) != 1 {
+		t.Fatalf("Clear did not roll back: %+v", list)
+	}
+
+	checkPersistErr("RuleStore.Upsert", rules.Upsert(detector.ActionRule{ID: "r2", Name: "r2", Enabled: true, Pattern: "BAD", Action: "ignore"}))
+	if got := rules.List(); len(got) != 1 || got[0].ID != "r1" {
+		t.Fatalf("RuleStore.Upsert did not roll back: %+v", got)
+	}
+
+	checkPersistErr("RuleStore.Delete", rules.Delete("r1"))
+	if got := rules.List(); len(got) != 1 || got[0].ID != "r1" {
+		t.Fatalf("RuleStore.Delete did not roll back: %+v", got)
+	}
+
+	checkPersistErr("Aggregator.UpsertPeer", agg.UpsertPeer(PeerConfig{Name: "p2", BaseURL: "http://127.0.0.1:20000"}, false))
+	if got := agg.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "p1" {
+		t.Fatalf("Aggregator.UpsertPeer did not roll back: %+v", got)
+	}
+
+	checkPersistErr("Aggregator.RemovePeer", agg.RemovePeer("p1"))
+	if got := agg.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "p1" {
+		t.Fatalf("Aggregator.RemovePeer did not roll back: %+v", got)
+	}
+	if peerCtx.Err() != nil {
+		t.Fatalf("failed RemovePeer unexpectedly canceled existing peer context: %v", peerCtx.Err())
 	}
 }

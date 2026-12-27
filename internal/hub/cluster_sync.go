@@ -21,7 +21,7 @@ import (
 )
 
 // SetOnPeersChange registers a callback invoked whenever peers are added or removed.
-func (a *Aggregator) SetOnPeersChange(fn func([]PeerConfig)) {
+func (a *Aggregator) SetOnPeersChange(fn func([]PeerConfig) error) {
 	a.mu.Lock()
 	a.onPeersChange = fn
 	a.mu.Unlock()
@@ -29,7 +29,7 @@ func (a *Aggregator) SetOnPeersChange(fn func([]PeerConfig)) {
 
 // SetOnPeerDirectoryChange registers a callback invoked with the node-independent
 // peer directory and explicit removed-peer tombstones whenever peers are added or removed.
-func (a *Aggregator) SetOnPeerDirectoryChange(fn func(peers []PeerConfig, removed []string)) {
+func (a *Aggregator) SetOnPeerDirectoryChange(fn func(peers []PeerConfig, removed []string) error) {
 	a.mu.Lock()
 	a.onPeerDirChange = fn
 	a.mu.Unlock()
@@ -218,6 +218,7 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 }
 
 // ReplicateClusterState asynchronously pushes snap to all currently connected peers.
+// Failed pushes mark the peer dirty so its live sync loop retries without requiring a reconnect.
 func (a *Aggregator) ReplicateClusterState(snap store.ClusterSnapshot) {
 	if snap.Version == 0 {
 		return
@@ -227,32 +228,107 @@ func (a *Aggregator) ReplicateClusterState(snap store.ClusterSnapshot) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	targets := make([]PeerConfig, 0, len(a.peers))
+	type target struct {
+		cfg PeerConfig
+		rt  *peerRuntime
+	}
+	targets := make([]target, 0, len(a.peers))
 	for _, rt := range a.peers {
 		if rt.connected {
-			targets = append(targets, rt.cfg)
+			targets = append(targets, target{cfg: rt.cfg, rt: rt})
 		}
 	}
 	a.mu.RUnlock()
 
-	for _, cfg := range targets {
-		go func(cfg PeerConfig) {
+	for _, t := range targets {
+		go func(cfg PeerConfig, rt *peerRuntime) {
 			ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 			defer cancel()
 			if err := a.pushClusterStateToPeer(ctx, cfg, snap); err != nil {
-				log.Printf("[cluster] replicate v%d to peer %q failed: %v", snap.Version, cfg.Name, err)
+				log.Printf("[cluster] replicate v%d to peer %q failed (will retry): %v", snap.Version, cfg.Name, err)
+				a.mu.Lock()
+				rt.syncDirty = true
+				rt.syncErrSeq++
+				if rt.syncCh != nil {
+					select {
+					case rt.syncCh <- struct{}{}:
+					default:
+					}
+				}
+				a.mu.Unlock()
 			}
-		}(cfg)
+		}(t.cfg, t.rt)
 	}
 }
 
-func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfig) {
+func (a *Aggregator) runPeerClusterSyncLoop(ctx context.Context, rt *peerRuntime, cfg PeerConfig) {
+	baseRetry := a.syncRetryInterval
+	if baseRetry <= 0 {
+		baseRetry = 2 * time.Second
+	}
+	const maxRetry = 30 * time.Second
+	backoff := baseRetry
+
+	attemptSync := func() {
+		a.mu.RLock()
+		beforeErrSeq := rt.syncErrSeq
+		a.mu.RUnlock()
+
+		err := a.syncClusterStateWithPeer(ctx, cfg)
+		a.mu.Lock()
+		if err != nil {
+			rt.syncDirty = true
+			if backoff < maxRetry {
+				backoff *= 2
+				if backoff > maxRetry {
+					backoff = maxRetry
+				}
+			}
+		} else if rt.syncErrSeq == beforeErrSeq {
+			rt.syncDirty = false
+			backoff = baseRetry
+		}
+		a.mu.Unlock()
+	}
+
+	attemptSync()
+
+	for {
+		a.mu.RLock()
+		dirty := rt.syncDirty
+		wait := backoff
+		a.mu.RUnlock()
+
+		if !dirty {
+			select {
+			case <-ctx.Done():
+				return
+			case <-rt.syncCh:
+			}
+			continue
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		attemptSync()
+	}
+}
+
+func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfig) error {
 	a.mu.RLock()
 	getSnap := a.getClusterSnap
 	applySnap := a.applyClusterSnap
 	a.mu.RUnlock()
 	if getSnap == nil || applySnap == nil {
-		return
+		return nil
 	}
 
 	sctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -260,22 +336,24 @@ func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfi
 
 	localSnap, err := getSnap()
 	if err != nil {
-		return
+		return err
 	}
 	peerSnap, err := a.fetchPeerClusterState(sctx, cfg)
 	if err != nil {
-		// Older peers without /api/cluster/state simply skip sync.
-		return
+		return err
 	}
 
 	peerNewer := peerSnap.Version > localSnap.Version ||
 		(peerSnap.Version == localSnap.Version && peerSnap.Version > 0 && peerSnap.UpdatedAt.After(localSnap.UpdatedAt))
 	if peerNewer {
 		applied, err := applySnap(peerSnap)
-		if err == nil && applied {
+		if err != nil {
+			return err
+		}
+		if applied {
 			log.Printf("[cluster] recovered cluster state v%d (origin=%s) from peer %q", peerSnap.Version, peerSnap.OriginNode, cfg.Name)
 		}
-		return
+		return nil
 	}
 
 	localNewer := localSnap.Version > peerSnap.Version ||
@@ -283,10 +361,11 @@ func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfi
 	if localNewer {
 		if err := a.pushClusterStateToPeer(sctx, cfg, localSnap); err != nil {
 			log.Printf("[cluster] push v%d to peer %q failed: %v", localSnap.Version, cfg.Name, err)
-		} else {
-			log.Printf("[cluster] synced cluster state v%d to peer %q", localSnap.Version, cfg.Name)
+			return err
 		}
+		log.Printf("[cluster] synced cluster state v%d to peer %q", localSnap.Version, cfg.Name)
 	}
+	return nil
 }
 
 func (a *Aggregator) fetchPeerClusterState(ctx context.Context, cfg PeerConfig) (store.ClusterSnapshot, error) {
@@ -487,7 +566,7 @@ func WireClusterStore(
 	}
 
 	var applyMu sync.Mutex
-	saveSectionsAndReplicate := func(updates map[string]any) {
+	saveSectionsAndReplicate := func(updates map[string]any) error {
 		applyMu.Lock()
 		defaults := make(map[string]any, 6)
 		if rules != nil {
@@ -517,7 +596,7 @@ func WireClusterStore(
 		if err != nil {
 			applyMu.Unlock()
 			log.Printf("[cluster] save sections error: %v", err)
-			return
+			return fmt.Errorf("%w: %w", store.ErrPersist, err)
 		}
 		// Keep in-memory state aligned with the committed snapshot if a remote
 		// apply ran right before we acquired applyMu.
@@ -527,21 +606,22 @@ func WireClusterStore(
 		if agg != nil {
 			agg.ReplicateClusterState(snap)
 		}
+		return nil
 	}
 
 	if rules != nil {
-		rules.SetOnChange(func(list []detector.ActionRule) {
-			saveSectionsAndReplicate(map[string]any{store.SectionRules: list})
+		rules.SetOnChange(func(list []detector.ActionRule) error {
+			return saveSectionsAndReplicate(map[string]any{store.SectionRules: list})
 		})
 	}
 	if notifier != nil {
-		notifier.SetOnChange(func(section string, value any) {
-			saveSectionsAndReplicate(map[string]any{section: value})
+		notifier.SetOnChange(func(section string, value any) error {
+			return saveSectionsAndReplicate(map[string]any{section: value})
 		})
 	}
 	if agg != nil {
-		agg.SetOnPeerDirectoryChange(func(peers []PeerConfig, removed []string) {
-			saveSectionsAndReplicate(map[string]any{
+		agg.SetOnPeerDirectoryChange(func(peers []PeerConfig, removed []string) error {
+			return saveSectionsAndReplicate(map[string]any{
 				store.SectionPeers:        peers,
 				store.SectionRemovedPeers: removed,
 			})

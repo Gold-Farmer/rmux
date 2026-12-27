@@ -124,68 +124,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case ev := <-ch:
-				switch ev.Type {
-				case "attention":
-					if ev.Pane != nil {
-						kind := notify.KindNeedsAttention
-						title := "需干预: " + ev.Pane.Target
-						if ev.Pane.Status == detector.StatusError {
-							kind = notify.KindError
-							title = "异常: " + ev.Pane.Target
-						}
-						notifier.Publish(notify.Alert{
-							Kind:             kind,
-							Node:             ev.Pane.Node,
-							PaneID:           ev.Pane.PaneID,
-							Target:           ev.Pane.Target,
-							SessionName:      ev.Pane.SessionName,
-							Command:          ev.Pane.CurrentCommand,
-							Title:            title,
-							Body:             ev.Pane.Preview,
-							Reason:           ev.Pane.Reason,
-							SuggestedActions: ev.Pane.SuggestedActions,
-							CreatedAt:        ev.Timestamp,
-						})
-					}
-				case "new_text":
-					if ev.Pane != nil && ev.Message != "" {
-						notifier.Publish(notify.Alert{
-							Kind:        notify.KindNewText,
-							Node:        ev.Pane.Node,
-							PaneID:      ev.Pane.PaneID,
-							Target:      ev.Pane.Target,
-							SessionName: ev.Pane.SessionName,
-							Command:     ev.Pane.CurrentCommand,
-							Title:       "新输出: " + ev.Pane.Target,
-							Body:        ev.Message,
-							Reason:      "终端有新文本",
-							CreatedAt:   ev.Timestamp,
-						})
-					}
-				case "auto_handled":
-					if ev.Message != "" {
-						alert := notify.Alert{
-							Kind:      notify.KindAutoHandled,
-							Node:      host,
-							Title:     "自动规则已处理",
-							Body:      ev.Message,
-							CreatedAt: ev.Timestamp,
-						}
-						if ev.Pane != nil {
-							if ev.Pane.Node != "" {
-								alert.Node = ev.Pane.Node
-							}
-							alert.PaneID = ev.Pane.PaneID
-							alert.Target = ev.Pane.Target
-							alert.SessionName = ev.Pane.SessionName
-							alert.Command = ev.Pane.CurrentCommand
-							if alert.Target != "" {
-								alert.Title = "自动规则已处理: " + alert.Target
-							}
-						}
-						notifier.Publish(alert)
-					}
-				}
+				bridgeHubEvent(notifier, host, ev)
 			}
 		}
 	}()
@@ -280,4 +219,72 @@ func migrateLegacyPins(st *store.Store, legacyPinsPath, originNode string) (bool
 		return false, err
 	}
 	return true, nil
+}
+
+func bridgeHubEvent(notifier *notify.Manager, host string, ev hub.HubEvent) {
+	switch ev.Type {
+	case "attention":
+		if ev.Pane != nil {
+			kind := notify.KindNeedsAttention
+			title := "需干预: " + ev.Pane.Target
+			if ev.Pane.Status == detector.StatusError {
+				kind = notify.KindError
+				title = "异常: " + ev.Pane.Target
+			}
+			notifier.Publish(notify.Alert{
+				ID:               ev.EventID,
+				Kind:             kind,
+				Node:             ev.Pane.Node,
+				PaneID:           ev.Pane.PaneID,
+				Target:           ev.Pane.Target,
+				SessionName:      ev.Pane.SessionName,
+				Command:          ev.Pane.CurrentCommand,
+				Title:            title,
+				Body:             ev.Pane.Preview,
+				Reason:           ev.Pane.Reason,
+				SuggestedActions: ev.Pane.SuggestedActions,
+				CreatedAt:        ev.Timestamp,
+			})
+		}
+	case "new_text":
+		if ev.Pane != nil && ev.Message != "" {
+			notifier.Publish(notify.Alert{
+				ID:          ev.EventID,
+				Kind:        notify.KindNewText,
+				Node:        ev.Pane.Node,
+				PaneID:      ev.Pane.PaneID,
+				Target:      ev.Pane.Target,
+				SessionName: ev.Pane.SessionName,
+				Command:     ev.Pane.CurrentCommand,
+				Title:       "新输出: " + ev.Pane.Target,
+				Body:        ev.Message,
+				Reason:      "终端有新文本",
+				CreatedAt:   ev.Timestamp,
+			})
+		}
+	case "auto_handled":
+		if ev.Message != "" {
+			alert := notify.Alert{
+				ID:        ev.EventID,
+				Kind:      notify.KindAutoHandled,
+				Node:      host,
+				Title:     "自动规则已处理",
+				Body:      ev.Message,
+				CreatedAt: ev.Timestamp,
+			}
+			if ev.Pane != nil {
+				if ev.Pane.Node != "" {
+					alert.Node = ev.Pane.Node
+				}
+				alert.PaneID = ev.Pane.PaneID
+				alert.Target = ev.Pane.Target
+				alert.SessionName = ev.Pane.SessionName
+				alert.Command = ev.Pane.CurrentCommand
+				if alert.Target != "" {
+					alert.Title = "自动规则已处理: " + alert.Target
+				}
+			}
+			notifier.Publish(alert)
+		}
+	}
 }
