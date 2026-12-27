@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -141,23 +142,25 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) sessionCookieValue() string {
+	return base64.RawURLEncoding.EncodeToString([]byte(s.cfg.Token))
+}
+
 func (s *Server) checkToken(r *http.Request) bool {
-	var provided string
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	}
-	if provided == "" {
-		if c, err := r.Cookie(sessionCookieName); err == nil {
-			provided = strings.TrimSpace(c.Value)
+		if provided := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); provided != "" {
+			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 		}
 	}
-	if provided == "" {
-		provided = r.URL.Query().Get("token")
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		if provided := strings.TrimSpace(c.Value); provided != "" {
+			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.sessionCookieValue())) == 1
+		}
 	}
-	if provided == "" {
-		return false
+	if provided := r.URL.Query().Get("token"); provided != "" {
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+	return false
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -174,7 +177,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
-		Value:    s.cfg.Token,
+		Value:    s.sessionCookieValue(),
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   s.cfg.TLSEnabled() || r.TLS != nil,

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -279,5 +280,91 @@ func TestWSEventsLocalScope(t *testing.T) {
 	local := readInitialSnapshot("/ws/events?scope=local&token=" + token)
 	if len(local.Panes) != 0 {
 		t.Fatalf("local /ws/events?scope=local panes = %+v, want empty", local.Panes)
+	}
+}
+
+func TestAuthCookieHandlesSpecialCharacters(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const specialToken = "sec;ret\"\\中文"
+	_, agg, ts := newTestServer(t, "hub", specialToken)
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	loginBody, err := json.Marshal(map[string]string{"token": specialToken})
+	if err != nil {
+		t.Fatalf("marshal login body: %v", err)
+	}
+	resp, err := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("POST /api/auth/login: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("login status = %d, body = %s", resp.StatusCode, string(b))
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("missing %s cookie in login response", sessionCookieName)
+	}
+	wantVal := base64.RawURLEncoding.EncodeToString([]byte(specialToken))
+	if sessionCookie.Value != wantVal {
+		t.Fatalf("cookie value = %q, want %q", sessionCookie.Value, wantVal)
+	}
+
+	// Authenticated REST request via cookie only
+	panesReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
+	panesReq.AddCookie(sessionCookie)
+	panesResp, err := http.DefaultClient.Do(panesReq)
+	if err != nil {
+		t.Fatalf("GET /api/panes with cookie: %v", err)
+	}
+	defer panesResp.Body.Close()
+	if panesResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(panesResp.Body)
+		t.Fatalf("GET /api/panes status = %d, body = %s", panesResp.StatusCode, string(b))
+	}
+
+	// Authenticated WebSocket request via cookie only (no ?token= query param)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/events"
+	wsHeaders := http.Header{"Cookie": []string{sessionCookie.Name + "=" + sessionCookie.Value}}
+	conn, wsResp, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+	if err != nil {
+		status := 0
+		if wsResp != nil {
+			status = wsResp.StatusCode
+		}
+		t.Fatalf("dial %s with cookie failed (status=%d): %v", wsURL, status, err)
+	}
+	defer conn.Close()
+	var ev hub.HubEvent
+	if err := conn.ReadJSON(&ev); err != nil {
+		t.Fatalf("read initial snapshot over cookie-auth WS: %v", err)
+	}
+	if ev.Type != "snapshot" {
+		t.Fatalf("initial event type = %q, want snapshot", ev.Type)
+	}
+
+	// Invalid cookie is still rejected
+	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
+	badReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "wrong"})
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET /api/panes with bad cookie: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad cookie status = %d, want 401", badResp.StatusCode)
 	}
 }
