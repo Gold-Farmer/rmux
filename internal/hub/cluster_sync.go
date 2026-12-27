@@ -68,6 +68,7 @@ func (a *Aggregator) SetSelfPeer(cfg PeerConfig) error {
 	a.mu.Lock()
 	cp := cfg
 	a.selfPeer = &cp
+	a.selfPeerExplicit = true
 	a.mu.Unlock()
 	return nil
 }
@@ -187,7 +188,7 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 	}
 
 	a.mu.Lock()
-	if selfCandidate != nil {
+	if selfCandidate != nil && !a.selfPeerExplicit {
 		a.selfPeer = selfCandidate
 	}
 	if hasRemoved {

@@ -1617,3 +1617,64 @@ func TestHealthyOneWayPeerMutationPulledByPeriodicSync(t *testing.T) {
 	t.Fatalf("timed out waiting for periodic pull + fan-out: hubVer=%d repVer=%d ruleApplied=%d workerDials=%d workerPosts=%d",
 		hubSnap.Version, replica2Snap.Version, ruleApplied.Load(), workerWSDials, workerPostHits)
 }
+
+func TestSetSelfPeerPreservedOverReplicatedDirectory(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Persist an old self entry for node-a in SQLite.
+	if _, err := st.SaveSection(store.SectionPeers, []PeerConfig{
+		{Name: "node-a", BaseURL: "https://old.example:7681", Token: "old-tok"},
+		{Name: "node-b", BaseURL: "https://b.example:7681", Token: "tok-b"},
+	}, "node-a"); err != nil {
+		t.Fatalf("SaveSection: %v", err)
+	}
+
+	// Restart node-a with a new explicit --advertise URL/token before WireClusterStore restores SQLite.
+	aggA := NewAggregator("node-a", nil, "", nil)
+	if err := aggA.SetSelfPeer(PeerConfig{Name: "node-a", BaseURL: "https://new.example:8443/", Token: "new-tok"}); err != nil {
+		t.Fatalf("SetSelfPeer: %v", err)
+	}
+	_, applyA := WireClusterStore(st, "node-a", aggA, nil, nil)
+
+	wantSelf := PeerConfig{Name: "node-a", BaseURL: "https://new.example:8443", Token: "new-tok"}
+	checkDir := func(label string, dir []PeerConfig) {
+		t.Helper()
+		for _, p := range dir {
+			if p.Name == "node-a" {
+				if p != wantSelf {
+					t.Fatalf("%s: self entry = %+v, want %+v", label, p, wantSelf)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s: missing node-a in directory %+v", label, dir)
+	}
+	checkDir("after startup restore", aggA.ExportPeerDirectory())
+
+	// Receiving a newer replicated snapshot containing the obsolete self entry must not overwrite explicit config.
+	stalePeers, _ := json.Marshal([]PeerConfig{
+		{Name: "node-a", BaseURL: "https://stale.example:7681", Token: "stale-tok"},
+		{Name: "node-b", BaseURL: "https://b.example:7681", Token: "tok-b"},
+	})
+	if applied, err := applyA(store.ClusterSnapshot{
+		Version:    2,
+		UpdatedAt:  time.Now().UTC().Add(time.Second),
+		OriginNode: "node-b",
+		Peers:      stalePeers,
+	}); err != nil || !applied {
+		t.Fatalf("applyA(stale) = (%v, %v)", applied, err)
+	}
+	checkDir("after replicated snapshot", aggA.ExportPeerDirectory())
+
+	// A node without explicit SetSelfPeer still learns its own entry from replicated snapshots as a fallback.
+	aggFallback := NewAggregator("node-c", nil, "", nil)
+	aggFallback.ApplyPeerDirectory([]PeerConfig{{Name: "node-c", BaseURL: "https://c.example:7681", Token: "tok-c"}}, nil, false)
+	dirC := aggFallback.ExportPeerDirectory()
+	if len(dirC) != 1 || dirC[0].Name != "node-c" || dirC[0].BaseURL != "https://c.example:7681" || dirC[0].Token != "tok-c" {
+		t.Fatalf("fallback selfPeer not learned: %+v", dirC)
+	}
+}

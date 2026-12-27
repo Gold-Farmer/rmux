@@ -156,6 +156,7 @@ type Aggregator struct {
 	persistMu        sync.Mutex
 	localLLMEnabled  bool
 	selfPeer         *PeerConfig
+	selfPeerExplicit bool
 	peers            map[string]*peerRuntime
 	removedPeers     map[string]struct{}
 	subs             map[chan HubEvent]struct{}
