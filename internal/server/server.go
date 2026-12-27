@@ -1,0 +1,495 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/Gold-Farmer/rmux/internal/config"
+	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/tmux"
+	"github.com/Gold-Farmer/rmux/web"
+)
+
+type Server struct {
+	cfg      *config.Config
+	mgr      *tmux.ServerManager
+	watcher  *detector.Watcher
+	rules    *detector.RuleStore
+	hostname string
+	upgrader websocket.Upgrader
+}
+
+func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, rules *detector.RuleStore) *Server {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "remote-host"
+	}
+	return &Server{
+		cfg:      cfg,
+		mgr:      mgr,
+		watcher:  watcher,
+		rules:    rules,
+		hostname: host,
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin: func(r *http.Request) bool {
+				return true
+			},
+		},
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public health check
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Authenticated REST API
+	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
+	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
+	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
+	mux.HandleFunc("POST /api/panes/{id}/send", s.requireAuth(s.handleSendToPane))
+	mux.HandleFunc("POST /api/panes/{id}/analyze", s.requireAuth(s.handleAnalyzePane))
+	mux.HandleFunc("GET /api/panes/{id}/capture", s.requireAuth(s.handleCapturePane))
+
+	// Filter & Direct-Action Rules API
+	mux.HandleFunc("GET /api/rules", s.requireAuth(s.handleListRules))
+	mux.HandleFunc("POST /api/rules", s.requireAuth(s.handleUpsertRule))
+	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
+
+	// Authenticated WebSockets (pure Control Mode forwarding, zero PTY)
+	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
+	mux.HandleFunc("GET /ws/terminal", s.requireAuth(s.handleWSTerminal))
+
+	// Embedded Web / PWA static assets
+	staticFS, err := fs.Sub(web.Assets, ".")
+	if err != nil {
+		log.Fatalf("embed static fs: %v", err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) checkToken(r *http.Request) bool {
+	var provided string
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if provided == "" {
+		provided = r.URL.Query().Get("token")
+	}
+	if provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkToken(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"service":     "rtd",
+		"mode":        "tmux-control-mode",
+		"hostname":    s.hostname,
+		"sockets":     s.mgr.ActiveSockets(),
+		"llm_enabled": s.cfg.LLMEnabled(),
+	})
+}
+
+func (s *Server) handleListPanes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service":     "rtd",
+		"hostname":    s.hostname,
+		"mode":        "tmux-control-mode",
+		"sockets":     s.mgr.ActiveSockets(),
+		"llm_enabled": s.cfg.LLMEnabled(),
+		"panes":       s.watcher.Snapshot(),
+	})
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Socket  string `json:"socket"`
+		Name    string `json:"name"`
+		Dir     string `json:"dir"`
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.mgr.NewSession(r.Context(), req.Socket, req.Name, req.Dir, req.Command); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "name": req.Name})
+}
+
+func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session name is required"})
+		return
+	}
+	socketName := strings.TrimSpace(r.URL.Query().Get("socket"))
+	if err := s.mgr.KillSession(r.Context(), socketName, name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSendToPane(w http.ResponseWriter, r *http.Request) {
+	paneID := strings.TrimSpace(r.PathValue("id"))
+	if paneID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
+		return
+	}
+	var req struct {
+		Text  string `json:"text"`
+		Enter bool   `json:"enter"`
+		Key   string `json:"key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	var err error
+	if req.Key != "" {
+		err = s.mgr.SendSpecialKey(r.Context(), paneID, req.Key)
+	} else {
+		err = s.mgr.SendText(r.Context(), paneID, req.Text, req.Enter)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAnalyzePane(w http.ResponseWriter, r *http.Request) {
+	paneID := strings.TrimSpace(r.PathValue("id"))
+	if paneID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
+		return
+	}
+	state, err := s.watcher.AnalyzeNow(r.Context(), paneID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pane": state})
+}
+
+func (s *Server) handleCapturePane(w http.ResponseWriter, r *http.Request) {
+	paneID := strings.TrimSpace(r.PathValue("id"))
+	if paneID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pane id is required"})
+		return
+	}
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	if lines <= 0 || lines > 2000 {
+		lines = 100
+	}
+	out, err := s.mgr.CapturePane(r.Context(), paneID, lines, false)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pane_id": paneID,
+		"content": detector.StripANSI(out),
+	})
+}
+
+func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"rules": s.rules.List()})
+}
+
+func (s *Server) handleUpsertRule(w http.ResponseWriter, r *http.Request) {
+	var rule detector.ActionRule
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&rule); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.rules.Upsert(rule); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.watcher != nil {
+		s.watcher.ReinspectAll(r.Context())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": rule})
+}
+
+func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rule id is required"})
+		return
+	}
+	if err := s.rules.Delete(id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.watcher != nil {
+		s.watcher.ReinspectAll(r.Context())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	ch, cancel := s.watcher.Subscribe()
+	defer cancel()
+
+	initEvent := detector.Event{
+		Type:      "snapshot",
+		Timestamp: time.Now(),
+		Panes:     s.watcher.Snapshot(),
+	}
+	if err := conn.WriteJSON(initEvent); err != nil {
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-done:
+			return
+		case ev := <-ch:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteJSON(ev); err != nil {
+				return
+			}
+		case <-pingTicker.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+type termControlMsg struct {
+	Type string `json:"type"`
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
+}
+
+// handleWSTerminal is a pure Control Mode forwarder (ZERO PTY, ZERO extra tmux attach):
+//  1. Hydrates the client's terminal with `capture-pane -e -p -t <pane> -S -150`
+//  2. Streams live `%output` bytes pushed by tmux server directly to WebSocket
+//  3. Forwards client keystrokes back to tmux server via `send-keys -H`
+func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
+	paneID := strings.TrimSpace(r.URL.Query().Get("target"))
+	if paneID == "" {
+		paneID = strings.TrimSpace(r.URL.Query().Get("pane"))
+	}
+	if paneID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target pane id query param required"})
+		return
+	}
+
+	snap, cursor, outCh, cancelSub, err := s.mgr.SubscribeAndHydrate(r.Context(), paneID, 150, true)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	defer cancelSub()
+
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	var writeMu sync.Mutex
+	writeBin := func(data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.BinaryMessage, data)
+	}
+
+	// 1. Hydrate current visible screen + recent scrollback with ANSI colors and restore cursor
+	if hydrated := formatHydration(snap, cursor); hydrated != "" {
+		if err := writeBin([]byte(hydrated)); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{})
+
+	// 2. WebSocket -> tmux Control Mode (`send-keys -H`)
+	go func() {
+		defer close(done)
+		for {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if msgType == websocket.TextMessage && len(data) > 0 && data[0] == '{' {
+				var ctrl termControlMsg
+				if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" {
+					continue
+				}
+			}
+			if err := s.mgr.SendRawBytes(r.Context(), paneID, data); err != nil {
+				log.Printf("[ws/terminal] send to %s error: %v", paneID, err)
+			}
+		}
+	}()
+
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
+	// 3. tmux Control Mode `%output` -> WebSocket
+	for {
+		select {
+		case <-done:
+			return
+		case chunk, ok := <-outCh:
+			if !ok {
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "tmux server disconnected"))
+				writeMu.Unlock()
+				return
+			}
+			if err := writeBin(chunk); err != nil {
+				return
+			}
+		case <-pingTicker.C:
+			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			err := conn.WriteMessage(websocket.PingMessage, nil)
+			writeMu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func formatHydration(snap string, cursor *tmux.PaneCursor) string {
+	if snap == "" && cursor == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\x1b[r\x1b[2J\x1b[H")
+	if snap != "" {
+		b.WriteString(strings.ReplaceAll(snap, "\n", "\r\n"))
+	}
+	if cursor != nil {
+		// Restore scroll margins before positioning the cursor because DECSTBM homes the cursor.
+		if cursor.HasScrollRegion {
+			fmt.Fprintf(&b, "\x1b[%d;%dr", cursor.ScrollRegionUpper+1, cursor.ScrollRegionLower+1)
+		}
+		row := cursor.Y + 1
+		col := cursor.X + 1
+		if row < 1 {
+			row = 1
+		}
+		if col < 1 {
+			col = 1
+		}
+		fmt.Fprintf(&b, "\x1b[%d;%dH", row, col)
+		if cursor.Visible {
+			b.WriteString("\x1b[?25h")
+		} else {
+			b.WriteString("\x1b[?25l")
+		}
+		if cursor.KeypadCursor {
+			b.WriteString("\x1b[?1h")
+		} else {
+			b.WriteString("\x1b[?1l")
+		}
+		if cursor.KeypadApp {
+			b.WriteString("\x1b=")
+		} else {
+			b.WriteString("\x1b>")
+		}
+		if cursor.BracketedPaste {
+			b.WriteString("\x1b[?2004h")
+		} else {
+			b.WriteString("\x1b[?2004l")
+		}
+		// Reset mouse tracking/encoding modes before re-enabling active pane modes.
+		b.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l")
+		switch {
+		case cursor.MouseAll:
+			b.WriteString("\x1b[?1003h")
+		case cursor.MouseButton:
+			b.WriteString("\x1b[?1002h")
+		case cursor.MouseStandard:
+			b.WriteString("\x1b[?1000h")
+		}
+		if cursor.MouseUTF8 {
+			b.WriteString("\x1b[?1005h")
+		}
+		if cursor.MouseSGR {
+			b.WriteString("\x1b[?1006h")
+		}
+	}
+	return b.String()
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

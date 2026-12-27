@@ -1,0 +1,1196 @@
+(() => {
+  const state = {
+    nodes: [],
+    filter: "all",
+    search: "",
+    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid"
+    selectedKey: null,
+    requestedPaneID: null,
+    fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
+    notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
+    termWS: null,
+    termReconnectTimer: null,
+    termGen: 0,
+    term: null,
+    fitAddon: null,
+    resizeObserver: null,
+    cmdkIdx: 0,
+    cmdkItems: [],
+  };
+
+  const els = {
+    sidebar: document.getElementById("sidebar"),
+    connDot: document.getElementById("conn-dot"),
+    hostLabel: document.getElementById("host-label"),
+    paneList: document.getElementById("pane-list"),
+    searchInput: document.getElementById("search-input"),
+    attentionSummary: document.getElementById("attention-summary"),
+    attentionCountText: document.getElementById("attention-count-text"),
+    cntAll: document.getElementById("cnt-all"),
+    cntAtt: document.getElementById("cnt-att"),
+    cntRun: document.getElementById("cnt-run"),
+    cntIdle: document.getElementById("cnt-idle"),
+    btnViewTerm: document.getElementById("btn-view-term"),
+    btnViewGrid: document.getElementById("btn-view-grid"),
+    gridView: document.getElementById("grid-view"),
+    gridContainer: document.getElementById("grid-container"),
+    termView: document.getElementById("term-view"),
+    activeTarget: document.getElementById("active-target"),
+    activeStatusBadge: document.getElementById("active-status-badge"),
+    activeReason: document.getElementById("active-reason"),
+    termEmpty: document.getElementById("terminal-empty"),
+    termContainer: document.getElementById("terminal-container"),
+    touchKeybar: document.getElementById("touch-keybar"),
+    toastContainer: document.getElementById("toast-container"),
+    btnCmdk: document.getElementById("btn-cmdk"),
+    btnRules: document.getElementById("btn-rules"),
+    btnNotify: document.getElementById("btn-notify"),
+    btnNewSession: document.getElementById("btn-new-session"),
+    btnSettings: document.getElementById("btn-settings"),
+    btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+    btnAnalyze: document.getElementById("btn-analyze"),
+    btnFontDec: document.getElementById("btn-font-dec"),
+    btnFontInc: document.getElementById("btn-font-inc"),
+    btnToggleTouchbar: document.getElementById("btn-toggle-touchbar"),
+    btnKillSession: document.getElementById("btn-kill-session"),
+    quickReplyForm: document.getElementById("quick-reply-form"),
+    quickReplyInput: document.getElementById("quick-reply-input"),
+    authModal: document.getElementById("auth-modal"),
+    nodesList: document.getElementById("nodes-list"),
+    authForm: document.getElementById("auth-form"),
+    nodeUrlInput: document.getElementById("node-url-input"),
+    tokenInput: document.getElementById("token-input"),
+    btnCloseAuth: document.getElementById("btn-close-auth"),
+    rulesModal: document.getElementById("rules-modal"),
+    rulesHostLabel: document.getElementById("rules-host-label"),
+    rulesList: document.getElementById("rules-list"),
+    ruleForm: document.getElementById("rule-form"),
+    ruleName: document.getElementById("rule-name"),
+    ruleAction: document.getElementById("rule-action"),
+    rulePattern: document.getElementById("rule-pattern"),
+    ruleSession: document.getElementById("rule-session"),
+    ruleReplyFields: document.getElementById("rule-reply-fields"),
+    ruleReplyText: document.getElementById("rule-reply-text"),
+    ruleReplyKey: document.getElementById("rule-reply-key"),
+    btnCloseRules: document.getElementById("btn-close-rules"),
+    cmdkModal: document.getElementById("cmdk-modal"),
+    cmdkInput: document.getElementById("cmdk-input"),
+    cmdkResults: document.getElementById("cmdk-results"),
+    newSessionModal: document.getElementById("new-session-modal"),
+    newSessionForm: document.getElementById("new-session-form"),
+    newSessName: document.getElementById("new-sess-name"),
+    newSessDir: document.getElementById("new-sess-dir"),
+    newSessCmd: document.getElementById("new-sess-cmd"),
+    btnCancelNew: document.getElementById("btn-cancel-new"),
+  };
+
+  function statusPriority(s) {
+    if (s === "needs_attention") return 0;
+    if (s === "error") return 1;
+    if (s === "running") return 2;
+    return 3;
+  }
+
+  function statusLabel(s) {
+    switch (s) {
+      case "needs_attention": return "需干预";
+      case "error": return "异常";
+      case "running": return "运行中";
+      default: return "空闲";
+    }
+  }
+
+  function formatIdle(sec) {
+    if (sec < 5) return "刚刚";
+    if (sec < 60) return `${sec}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+    return `${Math.floor(sec / 3600)}h`;
+  }
+
+  function normalizeBaseURL(url) {
+    const u = (url || "").trim().replace(/\/+$/, "");
+    return u || location.origin;
+  }
+
+  function nodeWSURL(node, path) {
+    const base = normalizeBaseURL(node.baseURL);
+    const wsBase = base.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+    return `${wsBase}${path}`;
+  }
+
+  async function nodeAPI(node, path, opts = {}) {
+    const base = normalizeBaseURL(node.baseURL);
+    const headers = Object.assign(
+      { Authorization: `Bearer ${node.token}` },
+      opts.headers || {}
+    );
+    if (opts.body && typeof opts.body !== "string") {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(`${base}${path}`, Object.assign({}, opts, { headers }));
+    if (res.status === 401) {
+      showAuthModal();
+      const err = new Error("unauthorized");
+      err.status = 401;
+      throw err;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function showToast(title, body, kind = "info", onClick = null) {
+    const t = document.createElement("div");
+    t.className = `toast ${kind}`;
+    t.innerHTML = `<div class="toast-title">${escapeHTML(title)}</div><div class="toast-body">${escapeHTML(body)}</div>`;
+    if (onClick) {
+      t.onclick = () => {
+        onClick();
+        t.remove();
+      };
+    }
+    els.toastContainer.appendChild(t);
+    setTimeout(() => t.remove(), 6000);
+  }
+
+  function saveNodesConfig() {
+    const compact = state.nodes.map((n) => ({
+      id: n.id,
+      baseURL: n.baseURL,
+      token: n.token,
+    }));
+    localStorage.setItem("rtmux_nodes", JSON.stringify(compact));
+  }
+
+  function loadNodesConfig() {
+    const params = new URLSearchParams(location.search);
+    const urlToken = params.get("token");
+    const urlPane = params.get("pane");
+
+    if (urlPane) {
+      state.requestedPaneID = urlPane;
+      params.delete("pane");
+    }
+
+    let saved = [];
+    try {
+      saved = JSON.parse(localStorage.getItem("rtmux_nodes") || "[]");
+    } catch (_) {}
+
+    if (saved.length === 0) {
+      const legacy = localStorage.getItem("rtmux_token");
+      if (legacy) {
+        saved = [{ id: "local", baseURL: location.origin, token: legacy }];
+      }
+    }
+
+    if (urlToken) {
+      const existing = saved.find((n) => normalizeBaseURL(n.baseURL) === location.origin);
+      if (existing) {
+        existing.token = urlToken;
+      } else {
+        saved.unshift({ id: "local", baseURL: location.origin, token: urlToken });
+      }
+      params.delete("token");
+    }
+
+    if (urlToken || urlPane) {
+      const clean = params.toString() ? `?${params.toString()}` : location.pathname;
+      history.replaceState({}, "", clean);
+    }
+
+    state.nodes = saved.map((n, idx) => ({
+      id: n.id || `node-${idx}-${Date.now()}`,
+      baseURL: normalizeBaseURL(n.baseURL),
+      token: n.token || "",
+      hostname: new URL(normalizeBaseURL(n.baseURL)).host,
+      sockets: [],
+      llmEnabled: false,
+      connected: false,
+      panes: [],
+      ws: null,
+      wsRetryTimer: null,
+      retryTimer: null,
+      retryAttempts: 0,
+      connectGen: 0,
+    }));
+    saveNodesConfig();
+  }
+
+  function allPanes() {
+    const list = [];
+    for (const n of state.nodes) {
+      for (const p of n.panes) {
+        list.push(Object.assign({}, p, {
+          _node: n,
+          _key: `${n.id}::${p.pane_id}`,
+          _host: n.hostname || n.baseURL,
+        }));
+      }
+    }
+    list.sort((a, b) => {
+      const pa = statusPriority(a.status);
+      const pb = statusPriority(b.status);
+      if (pa !== pb) return pa - pb;
+      if (a._host !== b._host) return a._host.localeCompare(b._host);
+      if (a.session_name !== b.session_name) return a.session_name.localeCompare(b.session_name);
+      if (a.window_index !== b.window_index) return a.window_index - b.window_index;
+      return a.pane_index - b.pane_index;
+    });
+    return list;
+  }
+
+  function filteredPanes() {
+    const q = state.search.toLowerCase();
+    return allPanes().filter((p) => {
+      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error")) return false;
+      if (state.filter === "running" && p.status !== "running") return false;
+      if (state.filter === "idle" && p.status !== "idle") return false;
+      if (q) {
+        const hay = `${p._host} ${p.socket_name || ""} ${p.session_name} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function findSelectedPane() {
+    if (!state.selectedKey) return null;
+    return allPanes().find((p) => p._key === state.selectedKey) || null;
+  }
+
+  function applyRequestedPane() {
+    if (!state.requestedPaneID) return false;
+    const panes = allPanes();
+    const match = panes.find((p) => p._node.baseURL === location.origin && p.pane_id === state.requestedPaneID)
+      || panes.find((p) => p.pane_id === state.requestedPaneID);
+    if (!match) return false;
+    state.requestedPaneID = null;
+    if (state.viewMode !== "terminal") setViewMode("terminal");
+    if (state.selectedKey !== match._key) {
+      selectPane(match);
+    } else if (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING) {
+      openTerminalWS(match, { resetOnOpen: true });
+    }
+    return true;
+  }
+
+  function requestPaneSelection(paneID) {
+    if (!paneID) {
+      state.requestedPaneID = null;
+      return;
+    }
+    state.requestedPaneID = String(paneID);
+    applyRequestedPane();
+  }
+  window.__rtdSelectPane = requestPaneSelection;
+
+  function activeNode() {
+    const p = findSelectedPane();
+    return (p && p._node) || state.nodes[0] || null;
+  }
+
+  function setViewMode(mode) {
+    state.viewMode = mode;
+    localStorage.setItem("rtd_view", mode);
+    if (mode === "grid") {
+      closeTerminalWS();
+      els.btnViewGrid.classList.add("active");
+      els.btnViewTerm.classList.remove("active");
+      els.gridView.classList.remove("hidden");
+      els.termView.classList.add("hidden");
+      renderGridView();
+    } else {
+      els.btnViewTerm.classList.add("active");
+      els.btnViewGrid.classList.remove("active");
+      els.termView.classList.remove("hidden");
+      els.gridView.classList.add("hidden");
+      if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 30);
+    }
+  }
+
+  function updateConnectionHeader() {
+    const online = state.nodes.filter((n) => n.connected);
+    els.connDot.className = "conn-dot " + (online.length > 0 ? "online" : "offline");
+    if (state.nodes.length === 0) {
+      els.hostLabel.textContent = "未配置节点";
+    } else if (state.nodes.length === 1) {
+      const n = state.nodes[0];
+      const sockText = n.sockets && n.sockets.length > 0 ? ` · ${n.sockets.length} server` : "";
+      els.hostLabel.textContent = `${n.hostname}${sockText}${n.llmEnabled ? " · AI" : ""}`;
+    } else {
+      els.hostLabel.textContent = `${online.length}/${state.nodes.length} 台远程主机在线`;
+    }
+  }
+
+  function clearNodeRetry(node) {
+    if (node.retryTimer) {
+      clearTimeout(node.retryTimer);
+      node.retryTimer = null;
+    }
+  }
+
+  function scheduleNodeRetry(node, gen) {
+    clearNodeRetry(node);
+    if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+    const attempt = node.retryAttempts || 0;
+    const delay = Math.min(3000 * Math.pow(2, attempt), 30000);
+    node.retryAttempts = attempt + 1;
+    node.retryTimer = setTimeout(() => {
+      node.retryTimer = null;
+      if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+      connectNode(node, true);
+    }, delay);
+  }
+
+  async function connectNode(node, isRetry = false) {
+    clearNodeRetry(node);
+    clearNodeWSRetry(node);
+    const gen = (node.connectGen || 0) + 1;
+    node.connectGen = gen;
+    if (!isRetry) node.retryAttempts = 0;
+    if (!node.token || !state.nodes.includes(node)) return;
+    try {
+      const data = await nodeAPI(node, "/api/panes");
+      if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+      clearNodeRetry(node);
+      node.retryAttempts = 0;
+      node.hostname = data.hostname || node.hostname;
+      node.sockets = data.sockets || [];
+      node.llmEnabled = !!data.llm_enabled;
+      node.panes = data.panes || [];
+      node.connected = true;
+      updateConnectionHeader();
+      renderAll();
+      connectNodeWS(node);
+
+      if (state.requestedPaneID) {
+        applyRequestedPane();
+      } else if (!state.selectedKey && state.viewMode === "terminal") {
+        const first = allPanes()[0];
+        if (first) selectPane(first);
+      }
+    } catch (err) {
+      if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+      node.connected = false;
+      updateConnectionHeader();
+      console.error("connectNode error:", node.baseURL, err);
+      if (err && (err.status === 401 || err.status === 403)) {
+        clearNodeRetry(node);
+        return;
+      }
+      scheduleNodeRetry(node, gen);
+    }
+  }
+
+  function clearNodeWSRetry(node) {
+    if (node.wsRetryTimer) {
+      clearTimeout(node.wsRetryTimer);
+      node.wsRetryTimer = null;
+    }
+  }
+
+  function closeNodeWS(node) {
+    clearNodeWSRetry(node);
+    if (node.ws) {
+      const prev = node.ws;
+      node.ws = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      try { prev.close(); } catch (_) {}
+    }
+  }
+
+  function connectNodeWS(node) {
+    closeNodeWS(node);
+    if (!state.nodes.includes(node) || !node.token) return;
+    const ws = new WebSocket(nodeWSURL(node, `/ws/events?token=${encodeURIComponent(node.token)}`));
+    node.ws = ws;
+
+    ws.onopen = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      clearNodeWSRetry(node);
+      node.connected = true;
+      updateConnectionHeader();
+      if (state.viewMode === "terminal") {
+        const active = findSelectedPane();
+        if (active && active._node === node &&
+            (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
+          openTerminalWS(active, { resetOnOpen: true });
+        }
+      }
+    };
+    ws.onerror = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      try { ws.close(); } catch (_) {}
+    };
+    ws.onclose = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      node.ws = null;
+      node.connected = false;
+      updateConnectionHeader();
+      clearNodeWSRetry(node);
+      node.wsRetryTimer = setTimeout(() => {
+        node.wsRetryTimer = null;
+        if (!state.nodes.includes(node) || !node.token || node.ws) return;
+        connectNodeWS(node);
+      }, 3000);
+    };
+    ws.onmessage = (e) => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
+          node.panes = ev.panes;
+          renderAll();
+          if (state.requestedPaneID) {
+            applyRequestedPane();
+          }
+          updateActiveHeader();
+        } else if (ev.type === "attention" && ev.pane) {
+          handleAttentionEvent(node, ev.pane);
+        } else if (ev.type === "auto_handled" && ev.message) {
+          showToast("自动规则已处理", ev.message, "auto");
+        }
+      } catch (err) {
+        console.error("event parse error:", err);
+      }
+    };
+  }
+
+  function handleAttentionEvent(node, pane) {
+    showToast(
+      `需干预: ${pane.target}`,
+      `${pane.reason || "等待操作"}`,
+      "attention",
+      () => {
+        const found = allPanes().find((p) => p._key === `${node.id}::${pane.pane_id}`);
+        if (found) {
+          setViewMode("terminal");
+          selectPane(found);
+        }
+      }
+    );
+
+    if (!state.notifyEnabled) return;
+    if ("Notification" in window && Notification.permission === "granted") {
+      const n = new Notification(`[${node.hostname}] 需干预: ${pane.target}`, {
+        body: `${pane.reason || "等待操作"}\n${pane.preview || ""}`,
+        tag: `${node.id}:${pane.pane_id}`,
+      });
+      n.onclick = () => {
+        window.focus();
+        const found = allPanes().find((p) => p._key === `${node.id}::${pane.pane_id}`);
+        if (found) {
+          setViewMode("terminal");
+          selectPane(found);
+        }
+      };
+    }
+  }
+
+  function renderAll() {
+    renderPaneList();
+    if (state.viewMode === "grid") {
+      renderGridView();
+    }
+  }
+
+  function paneTitleHTML(p, multiHost) {
+    const hostPrefix = multiHost ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const sockPrefix = p.socket_name && p.socket_name !== "default"
+      ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
+      : "";
+    return `${hostPrefix}${sockPrefix}${escapeHTML(p.session_name)}:${p.window_index}.${p.pane_index} <span style="color:var(--text-muted);font-weight:400">${escapeHTML(p.window_name)}</span>`;
+  }
+
+  function buildActionsRow(p) {
+    if (!Array.isArray(p.suggested_actions) || p.suggested_actions.length === 0) return null;
+    const actRow = document.createElement("div");
+    actRow.className = "pane-actions";
+    for (const act of p.suggested_actions) {
+      const btn = document.createElement("button");
+      btn.className = "quick-act-btn";
+      btn.textContent = act.label;
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        await sendToPane(p._node, p.pane_id, act);
+      };
+      actRow.appendChild(btn);
+    }
+    return actRow;
+  }
+
+  function renderPaneList() {
+    const panes = allPanes();
+    let attCount = 0, runCount = 0, idleCount = 0;
+    for (const p of panes) {
+      if (p.status === "needs_attention" || p.status === "error") attCount++;
+      else if (p.status === "running") runCount++;
+      else idleCount++;
+    }
+
+    els.cntAll.textContent = panes.length;
+    els.cntAtt.textContent = attCount;
+    els.cntRun.textContent = runCount;
+    els.cntIdle.textContent = idleCount;
+
+    if (attCount > 0) {
+      els.attentionSummary.classList.remove("hidden");
+      els.attentionCountText.textContent = `${attCount} 个终端需要你干预`;
+      document.title = `(${attCount}) rtd · RemoteTmux`;
+    } else {
+      els.attentionSummary.classList.add("hidden");
+      document.title = "rtd — RemoteTmux Agent Console";
+    }
+
+    const filtered = filteredPanes();
+    if (filtered.length === 0) {
+      els.paneList.innerHTML = `<div class="empty-state">${panes.length === 0 ? "当前没有运行中的 tmux 会话，点击右上角 ＋ 创建。" : "没有匹配的终端。"}</div>`;
+      return;
+    }
+
+    const multiHost = state.nodes.length > 1;
+    els.paneList.innerHTML = "";
+    for (const p of filtered) {
+      const card = document.createElement("div");
+      card.className = `pane-card status-${p.status}` + (p._key === state.selectedKey ? " selected" : "");
+      card.onclick = () => {
+        setViewMode("terminal");
+        selectPane(p);
+        els.sidebar.classList.remove("open");
+      };
+
+      const sourceTag = p.source === "llm" ? " · AI" : p.source === "auto" ? " · 自动" : p.source === "filter" ? " · 过滤" : "";
+      const previewText = p.preview ? p.preview.split("\n").slice(-2).join("\n") : "(empty)";
+
+      card.innerHTML = `
+        <div class="pane-top">
+          <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
+          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+        </div>
+        <div class="pane-status-row">
+          <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
+          <span class="pane-reason">${escapeHTML(p.reason || "")}</span>
+          <span style="color:var(--text-muted);font-size:11px">${formatIdle(p.idle_seconds || 0)}</span>
+        </div>
+        <div class="pane-preview">${escapeHTML(previewText)}</div>
+      `;
+
+      const actRow = buildActionsRow(p);
+      if (actRow) card.appendChild(actRow);
+      els.paneList.appendChild(card);
+    }
+  }
+
+  function renderGridView() {
+    const filtered = filteredPanes();
+    if (filtered.length === 0) {
+      els.gridContainer.innerHTML = `<div class="empty-state">暂无可展示的 tmux 会话。</div>`;
+      return;
+    }
+
+    const multiHost = state.nodes.length > 1;
+    els.gridContainer.innerHTML = "";
+    for (const p of filtered) {
+      const card = document.createElement("div");
+      card.className = `grid-card status-${p.status}`;
+      card.onclick = () => {
+        setViewMode("terminal");
+        selectPane(p);
+      };
+
+      const sourceTag = p.source === "llm" ? " · AI" : p.source === "auto" ? " · 自动" : "";
+      card.innerHTML = `
+        <div class="pane-top">
+          <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
+          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+        </div>
+        <div class="pane-status-row">
+          <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
+          <span class="pane-reason">${escapeHTML(p.reason || "")}</span>
+          <span style="color:var(--text-muted);font-size:11px">${formatIdle(p.idle_seconds || 0)}</span>
+        </div>
+        <div class="grid-preview">${escapeHTML(p.preview || "(empty)")}</div>
+      `;
+      const actRow = buildActionsRow(p);
+      if (actRow) card.appendChild(actRow);
+      els.gridContainer.appendChild(card);
+    }
+  }
+
+  function updateActiveHeader() {
+    const p = findSelectedPane();
+    if (!p) {
+      els.activeTarget.textContent = "未选择终端";
+      els.activeStatusBadge.classList.add("hidden");
+      els.activeReason.textContent = "";
+      els.btnKillSession.classList.add("hidden");
+      els.btnAnalyze.classList.add("hidden");
+      return;
+    }
+    const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
+    els.activeTarget.textContent = `${prefix}${p.target} (${p.current_command})`;
+    els.activeStatusBadge.textContent = statusLabel(p.status);
+    els.activeStatusBadge.className = `status-badge ${p.status}`;
+    els.activeReason.textContent = p.reason || "";
+    els.btnKillSession.classList.remove("hidden");
+    if (p._node.llmEnabled) {
+      els.btnAnalyze.classList.remove("hidden");
+    } else {
+      els.btnAnalyze.classList.add("hidden");
+    }
+    syncTerminalGeometry(p);
+  }
+
+  function syncTerminalGeometry(pane) {
+    if (!state.term) return;
+    const cols = pane && Number(pane.width);
+    const rows = pane && Number(pane.height);
+    if (Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0) {
+      if (state.term.cols !== cols || state.term.rows !== rows) {
+        state.term.resize(cols, rows);
+      }
+      return;
+    }
+    if (state.fitAddon) {
+      try { state.fitAddon.fit(); } catch (_) {}
+    }
+  }
+
+  function ensureTerminal() {
+    if (state.term) return;
+    const term = new Terminal({
+      fontSize: state.fontSize,
+      fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+      cursorBlink: true,
+      scrollback: 5000,
+      theme: {
+        background: "#090c10",
+        foreground: "#e6edf3",
+        cursor: "#58a6ff",
+      },
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(els.termContainer);
+
+    term.onData((data) => {
+      if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
+        state.termWS.send(data);
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      syncTerminalGeometry(findSelectedPane());
+    });
+    ro.observe(els.termContainer);
+
+    state.term = term;
+    state.fitAddon = fitAddon;
+    state.resizeObserver = ro;
+  }
+
+  function clearTermReconnect() {
+    if (state.termReconnectTimer) {
+      clearTimeout(state.termReconnectTimer);
+      state.termReconnectTimer = null;
+    }
+  }
+
+  function closeTerminalWS() {
+    state.termGen++;
+    clearTermReconnect();
+    if (state.termWS) {
+      const prev = state.termWS;
+      state.termWS = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      try { prev.close(); } catch (_) {}
+    }
+  }
+
+  function scheduleTermReconnect(paneKey, gen) {
+    clearTermReconnect();
+    state.termReconnectTimer = setTimeout(() => {
+      state.termReconnectTimer = null;
+      if (gen !== state.termGen) return;
+      if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
+      const current = findSelectedPane();
+      if (!current || !state.nodes.includes(current._node) || !current._node.token) return;
+      openTerminalWS(current, { resetOnOpen: true });
+    }, 2500);
+  }
+
+  function openTerminalWS(pane, { resetOnOpen = false } = {}) {
+    closeTerminalWS();
+    const gen = state.termGen;
+    const paneKey = pane._key;
+    const url = nodeWSURL(
+      pane._node,
+      `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`
+    );
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    state.termWS = ws;
+
+    ws.onopen = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      clearTermReconnect();
+      if (resetOnOpen && state.term) {
+        state.term.reset();
+        syncTerminalGeometry(findSelectedPane() || pane);
+      }
+      if (state.term) state.term.focus();
+    };
+    ws.onmessage = (ev) => {
+      if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
+      if (ev.data instanceof ArrayBuffer) {
+        state.term.write(new Uint8Array(ev.data));
+      } else {
+        state.term.write(ev.data);
+      }
+    };
+    ws.onerror = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      try { ws.close(); } catch (_) {}
+    };
+    ws.onclose = () => {
+      if (gen !== state.termGen || state.termWS !== ws) return;
+      state.termWS = null;
+      if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
+      if (!state.nodes.includes(pane._node) || !pane._node.token) return;
+      scheduleTermReconnect(paneKey, gen);
+    };
+  }
+
+  function selectPane(pane) {
+    state.selectedKey = pane._key;
+    renderPaneList();
+    updateActiveHeader();
+
+    els.termEmpty.classList.add("hidden");
+    els.termContainer.classList.remove("hidden");
+    ensureTerminal();
+
+    if (state.term) {
+      state.term.reset();
+      syncTerminalGeometry(pane);
+    }
+
+    openTerminalWS(pane, { resetOnOpen: false });
+  }
+
+  async function sendToPane(node, paneId, payload) {
+    if (!node || !paneId) return;
+    try {
+      await nodeAPI(node, `/api/panes/${encodeURIComponent(paneId)}/send`, {
+        method: "POST",
+        body: payload,
+      });
+    } catch (err) {
+      console.error("sendToPane error:", err);
+    }
+  }
+
+  // Rules Manager
+  async function openRulesModal() {
+    const node = activeNode();
+    if (!node) return showAuthModal();
+    els.rulesHostLabel.textContent = node.hostname;
+    els.rulesModal.classList.remove("hidden");
+    await refreshRulesList(node);
+  }
+
+  async function refreshRulesList(node) {
+    try {
+      const data = await nodeAPI(node, "/api/rules");
+      const list = data.rules || [];
+      if (list.length === 0) {
+        els.rulesList.innerHTML = `<div class="empty-state" style="padding:12px">暂无自定义规则，可在下方添加。</div>`;
+        return;
+      }
+      els.rulesList.innerHTML = "";
+      for (const r of list) {
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        const extra = r.action === "reply" ? ` → ${r.reply_key || r.reply_text}` : "";
+        row.innerHTML = `<span><b>${escapeHTML(r.name)}</b> <code>[${escapeHTML(r.action)}${escapeHTML(extra)}]</code> /${escapeHTML(r.pattern)}/</span>`;
+        const del = document.createElement("button");
+        del.textContent = "删除";
+        del.onclick = async () => {
+          await nodeAPI(node, `/api/rules/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+          await refreshRulesList(node);
+        };
+        row.appendChild(del);
+        els.rulesList.appendChild(row);
+      }
+    } catch (err) {
+      els.rulesList.innerHTML = `<div class="empty-state">加载规则失败: ${escapeHTML(err.message)}</div>`;
+    }
+  }
+
+  // Cmd/Ctrl + K Quick Switcher
+  function openCmdK() {
+    els.cmdkInput.value = "";
+    state.cmdkIdx = 0;
+    renderCmdK();
+    els.cmdkModal.classList.remove("hidden");
+    setTimeout(() => els.cmdkInput.focus(), 30);
+  }
+
+  function closeCmdK() {
+    els.cmdkModal.classList.add("hidden");
+  }
+
+  function renderCmdK() {
+    const q = els.cmdkInput.value.trim().toLowerCase();
+    const items = allPanes().filter((p) => {
+      if (!q) return true;
+      return `${p._host} ${p.socket_name || ""} ${p.target} ${p.window_name} ${p.current_command} ${p.reason}`.toLowerCase().includes(q);
+    });
+    state.cmdkItems = items;
+    if (state.cmdkIdx >= items.length) state.cmdkIdx = Math.max(0, items.length - 1);
+
+    els.cmdkResults.innerHTML = "";
+    if (items.length === 0) {
+      els.cmdkResults.innerHTML = `<div class="empty-state" style="padding:14px">无匹配会话</div>`;
+      return;
+    }
+    items.forEach((p, idx) => {
+      const row = document.createElement("div");
+      row.className = "cmdk-item" + (idx === state.cmdkIdx ? " active" : "");
+      row.innerHTML = `
+        <span><b>${escapeHTML(p.target)}</b> <span style="color:var(--text-muted)">${escapeHTML(p.current_command)} · ${escapeHTML(p._host)}</span></span>
+        <span class="status-badge ${p.status}">${statusLabel(p.status)}</span>
+      `;
+      row.onclick = () => {
+        closeCmdK();
+        setViewMode("terminal");
+        selectPane(p);
+      };
+      els.cmdkResults.appendChild(row);
+    });
+  }
+
+  // Multi-Host Modal
+  function renderNodesList() {
+    els.nodesList.innerHTML = "";
+    for (const n of state.nodes) {
+      const row = document.createElement("div");
+      row.className = "node-row";
+      row.innerHTML = `<span>${n.connected ? "🟢" : "🔴"} <b>${escapeHTML(n.hostname)}</b> (${escapeHTML(n.baseURL)})</span>`;
+      const delBtn = document.createElement("button");
+      delBtn.textContent = "移除";
+      delBtn.onclick = () => {
+        n.connectGen = (n.connectGen || 0) + 1;
+        clearNodeRetry(n);
+        closeNodeWS(n);
+        const removedSelected = state.selectedKey && state.selectedKey.startsWith(`${n.id}::`);
+        state.nodes = state.nodes.filter((x) => x !== n);
+        if (removedSelected) {
+          state.selectedKey = null;
+          closeTerminalWS();
+          els.termContainer.classList.add("hidden");
+          els.termEmpty.classList.remove("hidden");
+          updateActiveHeader();
+        }
+        saveNodesConfig();
+        renderNodesList();
+        renderAll();
+        updateConnectionHeader();
+      };
+      row.appendChild(delBtn);
+      els.nodesList.appendChild(row);
+    }
+  }
+
+  function showAuthModal() {
+    renderNodesList();
+    els.nodeUrlInput.value = "";
+    els.tokenInput.value = "";
+    els.authModal.classList.remove("hidden");
+    setTimeout(() => els.tokenInput.focus(), 50);
+  }
+
+  function hideAuthModal() {
+    els.authModal.classList.add("hidden");
+  }
+
+  function escapeHTML(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Event Bindings
+  els.btnViewTerm.onclick = () => {
+    setViewMode("terminal");
+    const current = findSelectedPane();
+    if (current && (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
+      openTerminalWS(current, { resetOnOpen: true });
+    }
+  };
+  els.btnViewGrid.onclick = () => setViewMode("grid");
+
+  els.searchInput.oninput = () => {
+    state.search = els.searchInput.value.trim();
+    renderAll();
+  };
+
+  document.querySelectorAll(".filter-pill").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".filter-pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.filter = btn.dataset.filter;
+      renderAll();
+    };
+  });
+
+  els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("open");
+  els.btnSettings.onclick = () => showAuthModal();
+  els.btnCloseAuth.onclick = () => hideAuthModal();
+  els.btnCmdk.onclick = () => openCmdK();
+  els.btnRules.onclick = () => openRulesModal();
+  els.btnCloseRules.onclick = () => els.rulesModal.classList.add("hidden");
+
+  els.ruleAction.onchange = () => {
+    els.ruleReplyFields.classList.toggle("hidden", els.ruleAction.value !== "reply");
+  };
+
+  els.ruleForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const node = activeNode();
+    if (!node) return;
+    try {
+      await nodeAPI(node, "/api/rules", {
+        method: "POST",
+        body: {
+          id: "rule-" + Date.now(),
+          name: els.ruleName.value.trim(),
+          enabled: true,
+          action: els.ruleAction.value,
+          pattern: els.rulePattern.value.trim(),
+          session_regex: els.ruleSession.value.trim(),
+          reply_text: els.ruleReplyText.value,
+          reply_key: els.ruleReplyKey.value.trim(),
+          reply_enter: els.ruleReplyKey.value.trim() === "",
+        },
+      });
+      els.ruleName.value = "";
+      els.rulePattern.value = "";
+      els.ruleSession.value = "";
+      els.ruleReplyText.value = "";
+      els.ruleReplyKey.value = "";
+      await refreshRulesList(node);
+      showToast("规则已保存", "新规则立即生效", "auto");
+    } catch (err) {
+      alert("保存规则失败: " + err.message);
+    }
+  };
+
+  els.cmdkInput.oninput = () => {
+    state.cmdkIdx = 0;
+    renderCmdK();
+  };
+  els.cmdkInput.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      closeCmdK();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.cmdkIdx = Math.min(state.cmdkItems.length - 1, state.cmdkIdx + 1);
+      renderCmdK();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.cmdkIdx = Math.max(0, state.cmdkIdx - 1);
+      renderCmdK();
+    } else if (e.key === "Enter" && state.cmdkItems[state.cmdkIdx]) {
+      e.preventDefault();
+      const chosen = state.cmdkItems[state.cmdkIdx];
+      closeCmdK();
+      setViewMode("terminal");
+      selectPane(chosen);
+    }
+  };
+  els.cmdkModal.onclick = (e) => {
+    if (e.target === els.cmdkModal) closeCmdK();
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (els.cmdkModal.classList.contains("hidden")) openCmdK();
+      else closeCmdK();
+    }
+  });
+
+  els.authForm.onsubmit = (e) => {
+    e.preventDefault();
+    const baseURL = normalizeBaseURL(els.nodeUrlInput.value);
+    const token = els.tokenInput.value.trim();
+    if (!token) return;
+
+    let node = state.nodes.find((n) => normalizeBaseURL(n.baseURL) === baseURL);
+    if (node) {
+      node.token = token;
+    } else {
+      node = {
+        id: `node-${Date.now()}`,
+        baseURL,
+        token,
+        hostname: new URL(baseURL).host,
+        sockets: [],
+        llmEnabled: false,
+        connected: false,
+        panes: [],
+        ws: null,
+        wsRetryTimer: null,
+        retryTimer: null,
+        retryAttempts: 0,
+        connectGen: 0,
+      };
+      state.nodes.push(node);
+    }
+    saveNodesConfig();
+    hideAuthModal();
+    connectNode(node);
+  };
+
+  els.btnNewSession.onclick = () => {
+    els.newSessionModal.classList.remove("hidden");
+    setTimeout(() => els.newSessName.focus(), 50);
+  };
+  els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
+
+  els.newSessionForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const targetNode = activeNode();
+    if (!targetNode) return;
+    try {
+      await nodeAPI(targetNode, "/api/sessions", {
+        method: "POST",
+        body: {
+          name: els.newSessName.value.trim(),
+          dir: els.newSessDir.value.trim(),
+          command: els.newSessCmd.value.trim(),
+        },
+      });
+      els.newSessName.value = "";
+      els.newSessDir.value = "";
+      els.newSessCmd.value = "";
+      els.newSessionModal.classList.add("hidden");
+    } catch (err) {
+      alert("创建失败: " + err.message);
+    }
+  };
+
+  els.btnKillSession.onclick = async () => {
+    const p = findSelectedPane();
+    if (!p) return;
+    if (!confirm(`确定要结束 [${p._host}] 的 tmux 会话 "${p.session_name}" 吗？`)) return;
+    try {
+      const q = p.socket_name ? `?socket=${encodeURIComponent(p.socket_name)}` : "";
+      await nodeAPI(p._node, `/api/sessions/${encodeURIComponent(p.session_name)}${q}`, { method: "DELETE" });
+      state.selectedKey = null;
+      closeTerminalWS();
+      els.termContainer.classList.add("hidden");
+      els.termEmpty.classList.remove("hidden");
+      updateActiveHeader();
+    } catch (err) {
+      alert("结束失败: " + err.message);
+    }
+  };
+
+  els.btnAnalyze.onclick = async () => {
+    const p = findSelectedPane();
+    if (!p) return;
+    els.btnAnalyze.textContent = "⏳ 分析中...";
+    try {
+      await nodeAPI(p._node, `/api/panes/${encodeURIComponent(p.pane_id)}/analyze`, { method: "POST" });
+    } catch (err) {
+      alert("AI 分析失败: " + err.message);
+    } finally {
+      els.btnAnalyze.textContent = "✨ AI精判";
+    }
+  };
+
+  els.btnFontDec.onclick = () => {
+    state.fontSize = Math.max(10, state.fontSize - 1);
+    localStorage.setItem("rtmux_font", String(state.fontSize));
+    if (state.term) {
+      state.term.options.fontSize = state.fontSize;
+      syncTerminalGeometry(findSelectedPane());
+    }
+  };
+
+  els.btnFontInc.onclick = () => {
+    state.fontSize = Math.min(24, state.fontSize + 1);
+    localStorage.setItem("rtmux_font", String(state.fontSize));
+    if (state.term) {
+      state.term.options.fontSize = state.fontSize;
+      syncTerminalGeometry(findSelectedPane());
+    }
+  };
+
+  els.btnToggleTouchbar.onclick = () => {
+    els.touchKeybar.classList.toggle("hidden");
+    if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 50);
+  };
+
+  els.btnNotify.onclick = async () => {
+    if (!("Notification" in window)) {
+      alert("当前浏览器不支持桌面通知");
+      return;
+    }
+    if (Notification.permission === "default") {
+      await Notification.requestPermission();
+    }
+    state.notifyEnabled = !state.notifyEnabled && Notification.permission === "granted";
+    localStorage.setItem("rtmux_notify", state.notifyEnabled ? "1" : "0");
+    els.btnNotify.classList.toggle("active", state.notifyEnabled);
+  };
+  if (state.notifyEnabled) els.btnNotify.classList.add("active");
+
+  els.quickReplyForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const p = findSelectedPane();
+    if (!p) return;
+    const text = els.quickReplyInput.value;
+    els.quickReplyInput.value = "";
+    await sendToPane(p._node, p.pane_id, { text, enter: true });
+  };
+
+  els.touchKeybar.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = async () => {
+      const p = findSelectedPane();
+      if (!p) return;
+      if (btn.dataset.key) {
+        await sendToPane(p._node, p.pane_id, { key: btn.dataset.key });
+      } else if (btn.dataset.text !== undefined) {
+        await sendToPane(p._node, p.pane_id, {
+          text: btn.dataset.text,
+          enter: btn.dataset.enter === "true",
+        });
+      }
+    };
+  });
+
+  setViewMode(state.viewMode);
+  loadNodesConfig();
+  if (state.nodes.length === 0) {
+    showAuthModal();
+  } else {
+    state.nodes.forEach(connectNode);
+  }
+})();

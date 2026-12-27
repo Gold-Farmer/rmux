@@ -1,0 +1,113 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"flag"
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	ListenAddr   string
+	Token        string
+	TokenAutoGen bool
+
+	// tmux server connection
+	TmuxBin        string
+	SocketName     string // tmux -L <name>
+	SocketPath     string // tmux -S <path>
+	IgnoreSessions string // optional regex to ignore noisy sessions
+	RulesFile      string // optional JSON file for filter/auto-action rules
+
+	// Event-driven detection timings
+	SyncInterval   time.Duration // Fallback topology reconciliation interval
+	SettleDelay    time.Duration // Debounce after %output stops before inspecting pane
+	QuietThreshold time.Duration // Time without output before considered idle
+	LLMDelay       time.Duration // Time quiet after activity before calling LLM
+
+	// Optional OpenAI-compatible LLM classifier
+	LLMEndpoint string
+	LLMAPIKey   string
+	LLMModel    string
+	LLMTimeout  time.Duration
+}
+
+func Load() *Config {
+	cfg := &Config{}
+
+	flag.StringVar(&cfg.ListenAddr, "listen", envOr("RTMUX_LISTEN", "0.0.0.0:7681"), "HTTP listen address (host:port)")
+	flag.StringVar(&cfg.Token, "token", os.Getenv("RTMUX_TOKEN"), "Auth bearer token (auto-generated if empty)")
+	flag.StringVar(&cfg.TmuxBin, "tmux", envOr("RTMUX_BIN", "tmux"), "Path to tmux binary")
+	flag.StringVar(&cfg.SocketName, "L", os.Getenv("RTMUX_SOCKET_NAME"), "tmux server socket name (-L)")
+	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
+	flag.StringVar(&cfg.IgnoreSessions, "ignore-sessions", os.Getenv("RTMUX_IGNORE_SESSIONS"), "Regex of tmux session names to ignore")
+	flag.StringVar(&cfg.RulesFile, "rules", os.Getenv("RTMUX_RULES_FILE"), "Optional JSON file with custom filter/auto-action rules")
+
+	syncSec := flag.Int("sync", envIntOr("RTMUX_SYNC_SEC", 10), "Fallback tmux session reconciliation interval in seconds")
+	settleMs := flag.Int("settle-ms", envIntOr("RTMUX_SETTLE_MS", 1200), "Milliseconds after %output stops before screening pane")
+	quietSec := flag.Int("quiet", envIntOr("RTMUX_QUIET_SEC", 12), "Seconds without output before pane is considered idle")
+	llmDelaySec := flag.Int("llm-delay", envIntOr("RTMUX_LLM_DELAY_SEC", 6), "Seconds quiet after activity before triggering LLM check")
+
+	flag.StringVar(&cfg.LLMEndpoint, "llm-endpoint", os.Getenv("RTMUX_LLM_ENDPOINT"), "Optional OpenAI-compatible chat completions endpoint")
+	flag.StringVar(&cfg.LLMAPIKey, "llm-key", os.Getenv("RTMUX_LLM_KEY"), "API key for optional LLM classifier")
+	flag.StringVar(&cfg.LLMModel, "llm-model", envOr("RTMUX_LLM_MODEL", "gpt-4o-mini"), "Model name for optional LLM classifier")
+	llmTimeoutSec := flag.Int("llm-timeout", envIntOr("RTMUX_LLM_TIMEOUT_SEC", 15), "LLM HTTP request timeout in seconds")
+
+	flag.Parse()
+
+	if *syncSec < 3 {
+		*syncSec = 3
+	}
+	if *settleMs < 300 {
+		*settleMs = 300
+	}
+	if *quietSec < 3 {
+		*quietSec = 3
+	}
+	if *llmDelaySec < 2 {
+		*llmDelaySec = 2
+	}
+
+	cfg.SyncInterval = time.Duration(*syncSec) * time.Second
+	cfg.SettleDelay = time.Duration(*settleMs) * time.Millisecond
+	cfg.QuietThreshold = time.Duration(*quietSec) * time.Second
+	cfg.LLMDelay = time.Duration(*llmDelaySec) * time.Second
+	cfg.LLMTimeout = time.Duration(*llmTimeoutSec) * time.Second
+
+	if cfg.Token == "" {
+		cfg.Token = generateToken(24)
+		cfg.TokenAutoGen = true
+	}
+
+	return cfg
+}
+
+func (c *Config) LLMEnabled() bool {
+	return c.LLMEndpoint != "" && c.LLMModel != ""
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func generateToken(numBytes int) string {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "rtmux-dev-token"
+	}
+	return hex.EncodeToString(b)
+}

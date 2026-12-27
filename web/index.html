@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="rtd · RemoteTmux" />
+  <meta name="theme-color" content="#0d1117" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>rtd — RemoteTmux Agent Console</title>
+  <link rel="stylesheet" href="/vendor/xterm.min.css" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span id="conn-dot" class="conn-dot offline" title="连接状态"></span>
+          <div>
+            <div class="brand-title">rtd <span class="brand-badge">tmux -C</span></div>
+            <div id="host-label" class="brand-sub">connecting...</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-cmdk" class="icon-btn" title="快捷跳转 (Ctrl/Cmd + K)">⌘</button>
+          <button id="btn-rules" class="icon-btn" title="过滤与自动处理规则">🛡️</button>
+          <button id="btn-notify" class="icon-btn" title="开启需干预桌面提醒">🔔</button>
+          <button id="btn-new-session" class="icon-btn" title="新建 tmux 会话">＋</button>
+          <button id="btn-settings" class="icon-btn" title="多主机节点与 Token 设置">⚙️</button>
+        </div>
+      </div>
+
+      <div id="attention-summary" class="attention-banner hidden">
+        <span class="pulse-dot"></span>
+        <span id="attention-count-text">0 个终端需要干预</span>
+      </div>
+
+      <div class="search-bar">
+        <input id="search-input" type="search" placeholder="搜索会话 / 主机 / Socket / 命令..." autocomplete="off" />
+      </div>
+
+      <div class="filter-bar">
+        <button class="filter-pill active" data-filter="all">全部 <span id="cnt-all">0</span></button>
+        <button class="filter-pill" data-filter="attention">需干预 <span id="cnt-att">0</span></button>
+        <button class="filter-pill" data-filter="running">运行中 <span id="cnt-run">0</span></button>
+        <button class="filter-pill" data-filter="idle">空闲 <span id="cnt-idle">0</span></button>
+      </div>
+
+      <div id="pane-list" class="pane-list">
+        <div class="empty-state">加载 tmux 会话中...</div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-area">
+      <header class="term-toolbar">
+        <div class="term-toolbar-left">
+          <button id="btn-toggle-sidebar" class="icon-btn mobile-only" title="会话列表">☰</button>
+          <div class="view-switch">
+            <button id="btn-view-term" class="view-tab active">终端</button>
+            <button id="btn-view-grid" class="view-tab">总览矩阵</button>
+          </div>
+          <div class="active-meta">
+            <span id="active-target" class="active-target">未选择终端</span>
+            <span id="active-status-badge" class="status-badge hidden"></span>
+            <span id="active-reason" class="active-reason"></span>
+          </div>
+        </div>
+        <div class="term-toolbar-right">
+          <button id="btn-analyze" class="small-btn hidden" title="调用 LLM 立即判读当前屏幕">✨ AI精判</button>
+          <button id="btn-font-dec" class="small-btn" title="缩小字体">A-</button>
+          <button id="btn-font-inc" class="small-btn" title="放大字体">A+</button>
+          <button id="btn-toggle-touchbar" class="small-btn" title="切换触控快捷栏">⌨️</button>
+          <button id="btn-kill-session" class="small-btn danger hidden" title="关闭当前会话">结束</button>
+        </div>
+      </header>
+
+      <!-- Grid Wall View (for monitoring dozens of remote sessions at once) -->
+      <section id="grid-view" class="grid-view hidden">
+        <div id="grid-container" class="grid-container"></div>
+      </section>
+
+      <!-- Interactive Terminal View -->
+      <section id="term-view" class="term-view">
+        <div id="terminal-wrap" class="terminal-wrap">
+          <div id="terminal-empty" class="terminal-empty">
+            <div class="empty-logo">rtd · RemoteTmux</div>
+            <p>在左侧选择一个 tmux 会话开始交互，或切换到 <b>总览矩阵</b> 同屏监控所有会话。</p>
+            <p class="hint">快捷键 <b>Ctrl/Cmd + K</b> 可在几十个远程会话间毫秒跳转。</p>
+          </div>
+          <div id="terminal-container" class="terminal-container hidden"></div>
+        </div>
+
+        <!-- Quick Reply + Touch Key Bar -->
+        <div id="bottom-controls" class="bottom-controls">
+          <form id="quick-reply-form" class="quick-reply-bar">
+            <input id="quick-reply-input" type="text" placeholder="快捷发送指令或回复给当前终端 (支持 iPad 原生键盘/语音输入)..." autocomplete="off" />
+            <button type="submit" class="send-btn">发送 ↵</button>
+          </form>
+          <div id="touch-keybar" class="touch-keybar">
+            <button data-key="Escape">Esc</button>
+            <button data-key="Tab">Tab</button>
+            <button data-key="C-c" class="key-danger">Ctrl+C</button>
+            <button data-key="Up">↑</button>
+            <button data-key="Down">↓</button>
+            <button data-key="Left">←</button>
+            <button data-key="Right">→</button>
+            <button data-key="Enter" class="key-primary">Enter</button>
+            <button data-text="y" data-enter="true" class="key-ok">y ↵</button>
+            <button data-text="n" data-enter="true" class="key-warn">n ↵</button>
+            <button data-key="C-b">Prefix</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Auth / Multi-Host Modal -->
+  <div id="auth-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <h3>连接与多主机节点管理</h3>
+      <p>支持同时接入多台远程机器的 <code>rtd</code>，统一聚合「需干预」终端。</p>
+      <div id="nodes-list" class="nodes-list"></div>
+      <form id="auth-form">
+        <label>节点地址 (留空默认当前站点)</label>
+        <input id="node-url-input" type="text" placeholder="例如: http://100.64.0.2:7681" />
+        <label>Auth Token</label>
+        <input id="token-input" type="password" placeholder="粘贴 Bearer Token" required />
+        <div class="modal-actions">
+          <button type="button" id="btn-close-auth" class="btn-secondary">关闭</button>
+          <button type="submit" class="btn-primary">保存并连接</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Rules Manager Modal -->
+  <div id="rules-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <h3>过滤与自动处理规则 (<span id="rules-host-label">-</span>)</h3>
+      <p>对 tmux 输出做 <b>ignore</b>（过滤静音）、<b>notify</b>（自定义告警）或 <b>reply</b>（直接自动回复）。</p>
+      <div id="rules-list" class="rules-list"></div>
+      <form id="rule-form" class="rule-form">
+        <div class="form-row">
+          <div>
+            <label>规则名称</label>
+            <input id="rule-name" type="text" placeholder="例如: 忽略日志窗口" required />
+          </div>
+          <div>
+            <label>动作类型</label>
+            <select id="rule-action">
+              <option value="ignore">ignore (过滤静音)</option>
+              <option value="notify">notify (强制需干预)</option>
+              <option value="reply">reply (自动回复)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label>匹配输出正则 (必填)</label>
+            <input id="rule-pattern" type="text" placeholder="例如: --More--|watching" required />
+          </div>
+          <div>
+            <label>会话名正则 (可选)</label>
+            <input id="rule-session" type="text" placeholder="例如: ^logs-" />
+          </div>
+        </div>
+        <div id="rule-reply-fields" class="form-row hidden">
+          <div>
+            <label>自动发送文本</label>
+            <input id="rule-reply-text" type="text" placeholder="例如: y" />
+          </div>
+          <div>
+            <label>或特殊按键 (如 Enter / Space)</label>
+            <input id="rule-reply-key" type="text" placeholder="留空则发送文本+回车" />
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-close-rules" class="btn-secondary">关闭</button>
+          <button type="submit" class="btn-primary">添加规则</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Cmd/Ctrl + K Quick Switcher Modal -->
+  <div id="cmdk-modal" class="modal hidden">
+    <div class="modal-card modal-cmdk">
+      <input id="cmdk-input" type="text" placeholder="输入主机、会话名或命令快速跳转 (↑↓ 选择，Enter 打开，Esc 关闭)..." autocomplete="off" />
+      <div id="cmdk-results" class="cmdk-results"></div>
+    </div>
+  </div>
+
+  <!-- New Session Modal -->
+  <div id="new-session-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3>新建 tmux 会话</h3>
+      <form id="new-session-form">
+        <label>会话名称</label>
+        <input id="new-sess-name" type="text" placeholder="例如: agent-backend" required />
+        <label>工作目录 (可选)</label>
+        <input id="new-sess-dir" type="text" placeholder="例如: /home/user/project" />
+        <label>启动命令 (可选)</label>
+        <input id="new-sess-cmd" type="text" placeholder="例如: claude 或 codex" />
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-new" class="btn-secondary">取消</button>
+          <button type="submit" class="btn-primary">创建</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/vendor/xterm.min.js"></script>
+  <script src="/vendor/addon-fit.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
