@@ -152,7 +152,7 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -573,11 +573,9 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch, cancel := s.notifier.Subscribe()
+	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(50)
 	defer cancel()
 
-	alerts, unread := s.notifier.List(false, 50)
-	cfg := s.notifier.GetConfig()
 	initEv := notify.StreamEvent{
 		Type:        "init",
 		Timestamp:   time.Now(),
@@ -620,11 +618,9 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	ch, cancel := s.notifier.Subscribe()
+	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(50)
 	defer cancel()
 
-	alerts, unread := s.notifier.List(false, 50)
-	cfg := s.notifier.GetConfig()
 	initEv := notify.StreamEvent{
 		Type:        "init",
 		Timestamp:   time.Now(),

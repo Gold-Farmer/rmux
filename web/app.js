@@ -603,10 +603,12 @@
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice(0, 200) : [];
           renderAlertsList();
         } else if (ev.type === "alert" && ev.alert) {
-          node.alerts.unshift(ev.alert);
-          if (node.alerts.length > 200) node.alerts.pop();
-          renderAlertsList();
-          onLiveAlert(node, ev.alert);
+          if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
+            node.alerts.unshift(ev.alert);
+            if (node.alerts.length > 200) node.alerts.pop();
+            renderAlertsList();
+            onLiveAlert(node, ev.alert);
+          }
         } else if (ev.type === "ack" && ev.alert_id) {
           const item = node.alerts.find((a) => a.id === ev.alert_id);
           if (item) item.acked = true;

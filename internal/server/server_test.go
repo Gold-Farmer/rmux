@@ -704,3 +704,32 @@ func TestLocalAtSocketNotForwardedAsRemotePeer(t *testing.T) {
 		t.Fatalf("expected remote pane @work/@work:%%0 to be forwarded to peer")
 	}
 }
+
+func TestCORSPreflightAllowsPUTForAlertConfig(t *testing.T) {
+	srv, _, ts := newTestServer(t, "hub", "secret-token")
+	srv.cfg.CORSOrigin = "https://console.example"
+
+	req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/alerts/config", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Origin", "https://console.example")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPut)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do preflight: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+	methods := resp.Header.Get("Access-Control-Allow-Methods")
+	if !strings.Contains(methods, http.MethodPut) {
+		t.Fatalf("Access-Control-Allow-Methods = %q, want to include PUT", methods)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://console.example" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "https://console.example")
+	}
+}

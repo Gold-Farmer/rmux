@@ -1,9 +1,11 @@
 package notify
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -128,5 +130,114 @@ func TestNewManagerLoadsReadOnlyConfigWithoutRewriting(t *testing.T) {
 	}
 	if _, err := NewManager(50, badPath); err == nil {
 		t.Fatalf("expected NewManager to reject invalid ignore_session_regex")
+	}
+}
+
+func TestAutoHandledAlertRespectsSessionRegexes(t *testing.T) {
+	m, err := NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.IgnoreSessionRegex = "^noisy-"
+	cfg.OnlySessionRegex = "^agent-"
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%1", SessionName: "noisy-1", Body: "auto"}); ok {
+		t.Fatalf("expected auto_handled alert for ignored session to be filtered")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%2", SessionName: "other-1", Body: "auto"}); ok {
+		t.Fatalf("expected auto_handled alert outside only_session_regex to be filtered")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%3", SessionName: "agent-1", Body: "auto"}); !ok {
+		t.Fatalf("expected auto_handled alert matching only_session_regex to be emitted")
+	}
+}
+
+func TestSubscribeWithSnapshotAtomic(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	// Publish concurrently with SubscribeWithSnapshot; every ID must appear in either snapshot or live channel, never both.
+	const total = 25
+	for round := 0; round < 10; round++ {
+		m.Clear()
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			for i := 0; i < total; i++ {
+				id := fmt.Sprintf("r%d-a-%03d", round, i)
+				m.Publish(Alert{ID: id, Kind: KindAutoHandled, PaneID: "%1", SessionName: "agent", Body: id})
+			}
+		}()
+
+		snap, unread, gotCfg, ch, unsub := m.SubscribeWithSnapshot(200)
+		if unread != len(snap) {
+			unsub()
+			wg.Wait()
+			t.Fatalf("unread=%d != len(snap)=%d", unread, len(snap))
+		}
+		if gotCfg.MinNewChars != 1 {
+			unsub()
+			wg.Wait()
+			t.Fatalf("unexpected cfg: %+v", gotCfg)
+		}
+		seen := make(map[string]bool, total)
+		for _, a := range snap {
+			if seen[a.ID] {
+				unsub()
+				wg.Wait()
+				t.Fatalf("duplicate alert %s in snapshot", a.ID)
+			}
+			seen[a.ID] = true
+		}
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Type == "alert" && ev.Alert != nil {
+					if seen[ev.Alert.ID] {
+						unsub()
+						wg.Wait()
+						t.Fatalf("duplicate alert %s appeared in both snapshot and live channel", ev.Alert.ID)
+					}
+					seen[ev.Alert.ID] = true
+				}
+			case <-done:
+				for {
+					select {
+					case ev := <-ch:
+						if ev.Type == "alert" && ev.Alert != nil {
+							if seen[ev.Alert.ID] {
+								unsub()
+								wg.Wait()
+								t.Fatalf("duplicate alert %s appeared in both snapshot and live channel", ev.Alert.ID)
+							}
+							seen[ev.Alert.ID] = true
+						}
+					default:
+						goto roundDone
+					}
+				}
+			}
+		}
+	roundDone:
+		unsub()
+		wg.Wait()
+		if len(seen) != total {
+			t.Fatalf("round %d: saw %d alerts across snapshot+stream, want %d", round, len(seen), total)
+		}
 	}
 }

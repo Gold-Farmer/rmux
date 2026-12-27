@@ -433,6 +433,121 @@ done:
 	}
 }
 
+func TestAutoHandledPreservesPaneMetadata(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hostname":"node-b"}`))
+		case "/ws/events":
+			up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			conn, err := up.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{
+				Type:      "auto_handled",
+				Timestamp: time.Now(),
+				Message:   "rule fired remote",
+				Pane: &AggregatedPane{
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "%5", SessionName: "agent-b", WindowName: "win", Target: "agent-b:0.0"}},
+					Node:      "node-b",
+				},
+			})
+			_ = conn.WriteJSON(HubEvent{
+				Type:      "auto_handled",
+				Timestamp: time.Now(),
+				Message:   "should skip looped remote",
+				Pane: &AggregatedPane{
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "agent-a", Target: "node-a/agent-a:0.0"}},
+					Node:      "node-a",
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	fw := newFakeLocalWatcher()
+	agg := NewAggregator("node-a", nil, "", nil)
+	agg.watcher = fw
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+	sub, cancelSub := agg.Subscribe()
+	defer cancelSub()
+	localSub, cancelLocal := agg.SubscribeLocal()
+	defer cancelLocal()
+
+	// Wait for forwardLocalEvents goroutine to register its watcher subscription.
+	waitSubDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(waitSubDeadline) {
+		fw.mu.RLock()
+		n := len(fw.subs)
+		fw.mu.RUnlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Local auto_handled preserves pane metadata in both full and local subscriptions.
+	fw.Emit(detector.Event{
+		Type:      "auto_handled",
+		Timestamp: time.Now(),
+		Message:   "rule fired local",
+		Pane:      &detector.PaneState{Pane: tmux.Pane{PaneID: "%2", SessionName: "agent-local", WindowName: "main", Target: "agent-local:0.0"}},
+	})
+	if err := agg.UpsertPeer(PeerConfig{Name: "node-b", BaseURL: srv.URL}, false); err != nil {
+		t.Fatalf("UpsertPeer: %v", err)
+	}
+
+	var gotLocal, gotRemote *AggregatedPane
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (gotLocal == nil || gotRemote == nil) {
+		select {
+		case ev := <-sub:
+			if ev.Type != "auto_handled" || ev.Pane == nil {
+				continue
+			}
+			if ev.Pane.PaneID == "%2" {
+				cp := *ev.Pane
+				gotLocal = &cp
+			} else if ev.Pane.PaneID == "@node-b:%5" {
+				cp := *ev.Pane
+				gotRemote = &cp
+			} else {
+				t.Fatalf("unexpected auto_handled pane: %+v", ev.Pane)
+			}
+		default:
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if gotLocal == nil || gotLocal.SessionName != "agent-local" || gotLocal.WindowName != "main" {
+		t.Fatalf("local auto_handled metadata lost: %+v", gotLocal)
+	}
+	if gotRemote == nil || gotRemote.SessionName != "agent-b" || gotRemote.Node != "node-b" {
+		t.Fatalf("remote auto_handled metadata lost: %+v", gotRemote)
+	}
+
+	select {
+	case ev := <-localSub:
+		if ev.Type != "auto_handled" || ev.Pane == nil || ev.Pane.SessionName != "agent-local" {
+			t.Fatalf("unexpected localSub auto_handled event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for localSub auto_handled event")
+	}
+}
+
 func TestHubEventMarshalJSON(t *testing.T) {
 	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 

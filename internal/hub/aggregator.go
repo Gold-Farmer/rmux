@@ -236,9 +236,15 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 					a.broadcastLocal(hubEv)
 				}
 			case "auto_handled":
+				var ap *AggregatedPane
+				if ev.Pane != nil {
+					p := AggregatedPane{PaneState: *ev.Pane, Node: a.localName}
+					ap = &p
+				}
 				hubEv := HubEvent{
 					Type:      "auto_handled",
 					Timestamp: ev.Timestamp,
+					Pane:      ap,
 					Message:   "[" + a.localName + "] " + ev.Message,
 				}
 				a.broadcast(hubEv)
@@ -552,9 +558,18 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				})
 			}
 		case "auto_handled":
+			var ap *AggregatedPane
+			if ev.Pane != nil {
+				if isRemoteAggregatedPane(*ev.Pane) {
+					continue
+				}
+				p := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState)
+				ap = &p
+			}
 			a.broadcast(HubEvent{
 				Type:      "auto_handled",
 				Timestamp: now,
+				Pane:      ap,
 				Message:   "[" + rt.cfg.Name + "] " + ev.Message,
 			})
 		}

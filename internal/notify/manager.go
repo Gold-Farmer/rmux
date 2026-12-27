@@ -158,17 +158,16 @@ func (m *Manager) applyConfig(cfg Config, persist bool) error {
 			persistErr = os.WriteFile(m.configFile, data, 0644)
 		}
 	}
-	m.mu.Unlock()
-
 	if persist {
 		cfgCopy := cfg
-		m.broadcast(StreamEvent{
+		m.broadcastLocked(StreamEvent{
 			Type:        "config",
 			Timestamp:   time.Now(),
 			UnreadCount: unread,
 			Config:      &cfgCopy,
 		})
 	}
+	m.mu.Unlock()
 	return persistErr
 }
 
@@ -240,22 +239,24 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 		m.alerts = m.alerts[:m.maxHistory]
 	}
 	unread := m.unreadCountLocked()
-	m.mu.Unlock()
-
 	cp := a
-	m.broadcast(StreamEvent{
+	m.broadcastLocked(StreamEvent{
 		Type:        "alert",
 		Timestamp:   now,
 		Alert:       &cp,
 		UnreadCount: unread,
 	})
+	m.mu.Unlock()
 	return a, true
 }
 
 func (m *Manager) List(unreadOnly bool, limit int) ([]Alert, int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.listLocked(unreadOnly, limit)
+}
 
+func (m *Manager) listLocked(unreadOnly bool, limit int) ([]Alert, int) {
 	unread := m.unreadCountLocked()
 	if limit <= 0 || limit > m.maxHistory {
 		limit = 50
@@ -286,16 +287,15 @@ func (m *Manager) Ack(id string) bool {
 		}
 	}
 	unread := m.unreadCountLocked()
-	m.mu.Unlock()
-
 	if found {
-		m.broadcast(StreamEvent{
+		m.broadcastLocked(StreamEvent{
 			Type:        "ack",
 			Timestamp:   now,
 			AlertID:     id,
 			UnreadCount: unread,
 		})
 	}
+	m.mu.Unlock()
 	return found
 }
 
@@ -316,29 +316,27 @@ func (m *Manager) AckAll(paneID string) int {
 		count++
 	}
 	unread := m.unreadCountLocked()
-	m.mu.Unlock()
-
 	if count > 0 {
-		m.broadcast(StreamEvent{
+		m.broadcastLocked(StreamEvent{
 			Type:        "ack_all",
 			Timestamp:   now,
 			PaneID:      paneID,
 			UnreadCount: unread,
 		})
 	}
+	m.mu.Unlock()
 	return count
 }
 
 func (m *Manager) Clear() {
 	m.mu.Lock()
 	m.alerts = nil
-	m.mu.Unlock()
-
-	m.broadcast(StreamEvent{
+	m.broadcastLocked(StreamEvent{
 		Type:        "cleared",
 		Timestamp:   time.Now(),
 		UnreadCount: 0,
 	})
+	m.mu.Unlock()
 }
 
 func (m *Manager) Subscribe() (chan StreamEvent, func()) {
@@ -347,6 +345,23 @@ func (m *Manager) Subscribe() (chan StreamEvent, func()) {
 	m.subs[ch] = struct{}{}
 	m.mu.Unlock()
 	return ch, func() {
+		m.mu.Lock()
+		delete(m.subs, ch)
+		m.mu.Unlock()
+	}
+}
+
+// SubscribeWithSnapshot atomically captures the current alert history, unread count, and config
+// while registering the live subscriber channel so no concurrent event is duplicated or skipped
+// across the init-to-stream boundary.
+func (m *Manager) SubscribeWithSnapshot(limit int) ([]Alert, int, Config, chan StreamEvent, func()) {
+	ch := make(chan StreamEvent, 32)
+	m.mu.Lock()
+	alerts, unread := m.listLocked(false, limit)
+	cfg := m.cfg
+	m.subs[ch] = struct{}{}
+	m.mu.Unlock()
+	return alerts, unread, cfg, ch, func() {
 		m.mu.Lock()
 		delete(m.subs, ch)
 		m.mu.Unlock()
@@ -363,9 +378,7 @@ func (m *Manager) unreadCountLocked() int {
 	return n
 }
 
-func (m *Manager) broadcast(ev StreamEvent) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+func (m *Manager) broadcastLocked(ev StreamEvent) {
 	for ch := range m.subs {
 		select {
 		case ch <- ev:

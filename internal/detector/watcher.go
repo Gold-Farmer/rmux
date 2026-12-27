@@ -479,6 +479,7 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 	preview := strings.Join(previewLines, "\n")
 
 	var autoReplyRule *ActionRule
+	var autoReplyPane *PaneState
 	var alertPane *PaneState
 	var newTextPane *PaneState
 	var newTextDelta string
@@ -530,6 +531,10 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 	if prevStatus != assessment.Status || tr.state.Preview != preview {
 		statusChanged = true
 	}
+	if autoReplyRule != nil {
+		cp := tr.state
+		autoReplyPane = &cp
+	}
 	if !suppressAlert && prevStatus != assessment.Status &&
 		(assessment.Status == StatusNeedsAttention || assessment.Status == StatusError) {
 		cp := tr.state
@@ -561,6 +566,7 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 			w.broadcast(Event{
 				Type:      "auto_handled",
 				Timestamp: now,
+				Pane:      autoReplyPane,
 				Message:   "规则 [" + autoReplyRule.Name + "] 已自动处理 " + paneID,
 			})
 		}

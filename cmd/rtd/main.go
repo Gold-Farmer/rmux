@@ -142,13 +142,26 @@ func main() {
 					}
 				case "auto_handled":
 					if ev.Message != "" {
-						notifier.Publish(notify.Alert{
+						alert := notify.Alert{
 							Kind:      notify.KindAutoHandled,
 							Node:      host,
 							Title:     "自动规则已处理",
 							Body:      ev.Message,
 							CreatedAt: ev.Timestamp,
-						})
+						}
+						if ev.Pane != nil {
+							if ev.Pane.Node != "" {
+								alert.Node = ev.Pane.Node
+							}
+							alert.PaneID = ev.Pane.PaneID
+							alert.Target = ev.Pane.Target
+							alert.SessionName = ev.Pane.SessionName
+							alert.Command = ev.Pane.CurrentCommand
+							if alert.Target != "" {
+								alert.Title = "自动规则已处理: " + alert.Target
+							}
+						}
+						notifier.Publish(alert)
 					}
 				}
 			}
