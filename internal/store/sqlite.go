@@ -173,13 +173,31 @@ func (s *Store) SaveSection(section string, value any, originNode string) (Clust
 // SaveSections atomically persists one or more state sections, increments cluster version once,
 // and returns the full resulting ClusterSnapshot for replication to peers.
 func (s *Store) SaveSections(sections map[string]any, originNode string) (ClusterSnapshot, error) {
-	encoded := make(map[string]string, len(sections))
-	for section, value := range sections {
+	return s.SaveSectionsWithDefaults(sections, nil, originNode)
+}
+
+// SaveSectionsWithDefaults atomically seeds any missing default sections (INSERT OR IGNORE),
+// persists updates (INSERT ... ON CONFLICT DO UPDATE), increments cluster version once,
+// and returns the full resulting ClusterSnapshot for replication to peers.
+func (s *Store) SaveSectionsWithDefaults(updates, defaults map[string]any, originNode string) (ClusterSnapshot, error) {
+	encodedDefaults := make(map[string]string, len(defaults))
+	for section, value := range defaults {
+		if _, overridden := updates[section]; overridden {
+			continue
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			return ClusterSnapshot{}, fmt.Errorf("marshal default section %s: %w", section, err)
+		}
+		encodedDefaults[section] = string(data)
+	}
+	encodedUpdates := make(map[string]string, len(updates))
+	for section, value := range updates {
 		data, err := json.Marshal(value)
 		if err != nil {
 			return ClusterSnapshot{}, fmt.Errorf("marshal section %s: %w", section, err)
 		}
-		encoded[section] = string(data)
+		encodedUpdates[section] = string(data)
 	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
@@ -193,7 +211,15 @@ func (s *Store) SaveSections(sections map[string]any, originNode string) (Cluste
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for section, payload := range encoded {
+	for section, payload := range encodedDefaults {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO cluster_sections (section, payload, updated_at) VALUES (?, ?, ?)`,
+			section, payload, nowStr,
+		); err != nil {
+			return ClusterSnapshot{}, err
+		}
+	}
+	for section, payload := range encodedUpdates {
 		if _, err := tx.Exec(
 			`INSERT INTO cluster_sections (section, payload, updated_at) VALUES (?, ?, ?)
 			 ON CONFLICT(section) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,

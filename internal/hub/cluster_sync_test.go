@@ -679,3 +679,271 @@ func TestStartBootstrapPeersDoNotAdvanceClusterVersion(t *testing.T) {
 		t.Fatalf("stale restarting node pushed state to newer peer %d times", peerPostCount.Load())
 	}
 }
+
+func TestReplicatedAlertPaneIDTranslationRoundTrip(t *testing.T) {
+	openNode := func(name string) (*store.Store, *notify.Manager, func(store.ClusterSnapshot) (bool, error)) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		nm, err := notify.NewManager(50, "")
+		if err != nil {
+			t.Fatalf("NewManager(%s): %v", name, err)
+		}
+		ag := NewAggregator(name, nil, "", nil)
+		ag.watcher = newFakeLocalWatcher()
+		_, apply := WireClusterStore(st, name, ag, nil, nm)
+		return st, nm, apply
+	}
+
+	stWorker, nmWorker, applyWorker := openNode("worker")
+	stHub, nmHub, applyHub := openNode("hub")
+	_, nmPeer2, applyPeer2 := openNode("peer2")
+
+	// Publish plain, named-socket, and @-socket alerts locally on worker.
+	a1, ok := nmWorker.Publish(notify.Alert{ID: "a-plain", Kind: notify.KindNeedsAttention, Node: "worker", PaneID: "%1", SessionName: "s1", Body: "plain"})
+	if !ok {
+		t.Fatalf("publish a-plain failed")
+	}
+	if _, ok := nmWorker.Publish(notify.Alert{ID: "a-sock", Kind: notify.KindNeedsAttention, Node: "worker", PaneID: "sock:%2", SessionName: "s2", Body: "sock"}); !ok {
+		t.Fatalf("publish a-sock failed")
+	}
+	if _, ok := nmWorker.Publish(notify.Alert{ID: "a-atsock", Kind: notify.KindNeedsAttention, Node: "worker", PaneID: "@sock:%3", SessionName: "s3", Body: "atsock"}); !ok {
+		t.Fatalf("publish a-atsock failed")
+	}
+
+	// Worker in-memory alerts stay unqualified.
+	paneByID := func(nm *notify.Manager) map[string]notify.Alert {
+		list, _ := nm.List(false, 50)
+		m := make(map[string]notify.Alert, len(list))
+		for _, a := range list {
+			m[a.ID] = a
+		}
+		return m
+	}
+	if got := paneByID(nmWorker); got["a-plain"].PaneID != "%1" || got["a-sock"].PaneID != "sock:%2" || got["a-atsock"].PaneID != "@sock:%3" {
+		t.Fatalf("worker local pane IDs unexpectedly modified: %+v", got)
+	}
+
+	// SQLite stores canonical node-independent @worker/<raw> pane IDs.
+	workerSnap, err := stWorker.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("stWorker.LoadSnapshot: %v", err)
+	}
+	var dbAlerts []notify.Alert
+	if err := json.Unmarshal(workerSnap.Alerts, &dbAlerts); err != nil {
+		t.Fatalf("unmarshal canonical alerts: %v", err)
+	}
+	dbMap := map[string]string{}
+	for _, a := range dbAlerts {
+		dbMap[a.ID] = a.PaneID
+	}
+	if dbMap["a-plain"] != "@worker/%1" || dbMap["a-sock"] != "@worker/sock:%2" || dbMap["a-atsock"] != "@worker/@sock:%3" {
+		t.Fatalf("unexpected canonical SQLite pane IDs: %+v", dbMap)
+	}
+
+	// Worker -> Hub: translated to @worker/<raw>.
+	if applied, err := applyHub(workerSnap); err != nil || !applied {
+		t.Fatalf("applyHub(workerSnap) = (%v, %v)", applied, err)
+	}
+	hubAlerts := paneByID(nmHub)
+	if hubAlerts["a-plain"].PaneID != "@worker/%1" || hubAlerts["a-sock"].PaneID != "@worker/sock:%2" || hubAlerts["a-atsock"].PaneID != "@worker/@sock:%3" {
+		t.Fatalf("unexpected hub pane IDs: %+v", hubAlerts)
+	}
+
+	// Hub acks a-plain and replicates Hub -> Worker and Hub -> Peer2.
+	if !nmHub.Ack(a1.ID) {
+		t.Fatalf("nmHub.Ack failed")
+	}
+	hubSnap, err := stHub.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("stHub.LoadSnapshot: %v", err)
+	}
+	if applied, err := applyWorker(hubSnap); err != nil || !applied {
+		t.Fatalf("applyWorker(hubSnap) = (%v, %v)", applied, err)
+	}
+	if applied, err := applyPeer2(hubSnap); err != nil || !applied {
+		t.Fatalf("applyPeer2(hubSnap) = (%v, %v)", applied, err)
+	}
+
+	// Worker unqualifies back to local pane IDs and receives Acked=true.
+	workerAfter := paneByID(nmWorker)
+	if workerAfter["a-plain"].PaneID != "%1" || !workerAfter["a-plain"].Acked ||
+		workerAfter["a-sock"].PaneID != "sock:%2" || workerAfter["a-atsock"].PaneID != "@sock:%3" {
+		t.Fatalf("unexpected worker pane IDs after hub round-trip: %+v", workerAfter)
+	}
+
+	// Peer2 retains @worker/<raw> qualified pane IDs.
+	peer2Alerts := paneByID(nmPeer2)
+	if peer2Alerts["a-plain"].PaneID != "@worker/%1" || !peer2Alerts["a-plain"].Acked ||
+		peer2Alerts["a-sock"].PaneID != "@worker/sock:%2" || peer2Alerts["a-atsock"].PaneID != "@worker/@sock:%3" {
+		t.Fatalf("unexpected peer2 pane IDs: %+v", peer2Alerts)
+	}
+
+	// Legacy snapshot with unqualified PaneID and empty Node uses OriginNode as owner.
+	legacyRaw, _ := json.Marshal([]notify.Alert{{ID: "a-legacy", Kind: notify.KindNeedsAttention, PaneID: "%9", Body: "legacy"}})
+	legacySnap := store.ClusterSnapshot{
+		Version:    hubSnap.Version + 1,
+		UpdatedAt:  time.Now().UTC().Add(time.Second),
+		OriginNode: "worker",
+		Alerts:     legacyRaw,
+	}
+	if applied, err := applyHub(legacySnap); err != nil || !applied {
+		t.Fatalf("applyHub(legacySnap) = (%v, %v)", applied, err)
+	}
+	if got := paneByID(nmHub)["a-legacy"]; got.PaneID != "@worker/%9" || got.Node != "worker" {
+		t.Fatalf("legacy alert on hub = %+v, want @worker/%%9 (node=worker)", got)
+	}
+	if applied, err := applyWorker(legacySnap); err != nil || !applied {
+		t.Fatalf("applyWorker(legacySnap) = (%v, %v)", applied, err)
+	}
+	if got := paneByID(nmWorker)["a-legacy"]; got.PaneID != "%9" || got.Node != "worker" {
+		t.Fatalf("legacy alert on worker = %+v, want %%9 (node=worker)", got)
+	}
+}
+
+func TestInitialConfigSeededOnFirstMutationWithoutBumpingStartupVersion(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "rules.json")
+	if err := os.WriteFile(rulesFile, []byte(`[{"id":"init-r1","name":"mute-debug","enabled":true,"pattern":"DEBUG","action":"ignore"}]`), 0600); err != nil {
+		t.Fatalf("write rulesFile: %v", err)
+	}
+	notifyFile := filepath.Join(dir, "notify.json")
+	if err := os.WriteFile(notifyFile, []byte(`{"notify_on_new_text":false,"notify_on_attention":true,"cooldown_seconds":77,"min_new_chars":4}`), 0600); err != nil {
+		t.Fatalf("write notifyFile: %v", err)
+	}
+
+	rules, err := detector.NewRuleStore(rulesFile)
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	notifier, err := notify.NewManagerWithPins(50, notifyFile, "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	agg := NewAggregator("hub-1", nil, "", nil)
+	WireClusterStore(st, "hub-1", agg, rules, notifier)
+
+	// Startup must NOT bump SQLite version before recovery can run.
+	snap0, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot initial: %v", err)
+	}
+	if snap0.Version != 0 {
+		t.Fatalf("expected startup version 0 before first local mutation, got %d", snap0.Version)
+	}
+
+	// Pinning a single session must seed missing loaded rules and notify_config into v1.
+	if _, err := notifier.PinSession(notify.PinnedSession{Node: "hub-1", Session: "main"}); err != nil {
+		t.Fatalf("PinSession: %v", err)
+	}
+	snap1, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot after pin: %v", err)
+	}
+	if snap1.Version != 1 || len(snap1.Rules) == 0 || len(snap1.NotifyConfig) == 0 || len(snap1.Pins) == 0 {
+		t.Fatalf("incomplete v1 snapshot after pin: v=%d rules=%s cfg=%s pins=%s",
+			snap1.Version, string(snap1.Rules), string(snap1.NotifyConfig), string(snap1.Pins))
+	}
+
+	// A replacement hub recovering solely from snap1 must restore rules, notify_config, and pins.
+	repDB, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open replica: %v", err)
+	}
+	defer repDB.Close()
+	repRules, _ := detector.NewRuleStore("")
+	repNotify, _ := notify.NewManager(50, "")
+	repAgg := NewAggregator("hub-2", nil, "", nil)
+	_, repApply := WireClusterStore(repDB, "hub-2", repAgg, repRules, repNotify)
+	if applied, err := repApply(snap1); err != nil || !applied {
+		t.Fatalf("repApply(snap1) = (%v, %v)", applied, err)
+	}
+	if got := repRules.List(); len(got) != 1 || got[0].ID != "init-r1" {
+		t.Fatalf("replacement hub lost initial rules: %+v", got)
+	}
+	if gotCfg := repNotify.GetConfig(); gotCfg.NotifyOnNewText || gotCfg.CooldownSeconds != 77 || gotCfg.MinNewChars != 4 {
+		t.Fatalf("replacement hub lost initial notify config: %+v", gotCfg)
+	}
+	if gotPins := repNotify.ListPins(); len(gotPins) != 1 || gotPins[0].Session != "main" {
+		t.Fatalf("replacement hub lost pins: %+v", gotPins)
+	}
+}
+
+func TestSyncClusterStateWithPeerEqualVersionTieBreak(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tBase := time.Now().UTC().Truncate(time.Second)
+	localSnap := store.ClusterSnapshot{
+		Version:    2,
+		UpdatedAt:  tBase.Add(5 * time.Second),
+		OriginNode: "hub",
+		Pins:       json.RawMessage(`[{"node":"hub","socket":"default","session":"winner"}]`),
+	}
+	peerSnap := store.ClusterSnapshot{
+		Version:    2,
+		UpdatedAt:  tBase,
+		OriginNode: "peer",
+		Pins:       json.RawMessage(`[{"node":"peer","socket":"default","session":"loser"}]`),
+	}
+
+	var (
+		mu     sync.Mutex
+		pushed []store.ClusterSnapshot
+	)
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cluster/state" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(peerSnap)
+			return
+		}
+		var got store.ClusterSnapshot
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode pushed snapshot: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		pushed = append(pushed, got)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "applied": true})
+	}))
+	defer peerSrv.Close()
+
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.SetClusterSync(
+		func() (store.ClusterSnapshot, error) { return localSnap, nil },
+		func(store.ClusterSnapshot) (bool, error) {
+			t.Fatalf("peer snapshot is older and must not be applied")
+			return false, nil
+		},
+	)
+
+	// Equal version, local UpdatedAt strictly newer -> must push localSnap.
+	agg.syncClusterStateWithPeer(ctx, PeerConfig{Name: "peer", BaseURL: peerSrv.URL})
+	mu.Lock()
+	if len(pushed) != 1 || pushed[0].OriginNode != "hub" || pushed[0].Version != 2 {
+		t.Fatalf("expected local tie-break winner to be pushed, got %+v", pushed)
+	}
+	pushed = nil
+	mu.Unlock()
+
+	// Equal version and equal UpdatedAt -> must neither push nor pull.
+	peerSnap.UpdatedAt = localSnap.UpdatedAt
+	agg.syncClusterStateWithPeer(ctx, PeerConfig{Name: "peer", BaseURL: peerSrv.URL})
+	mu.Lock()
+	if len(pushed) != 0 {
+		t.Fatalf("expected no push on identical version+timestamp, got %+v", pushed)
+	}
+	mu.Unlock()
+}

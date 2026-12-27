@@ -213,4 +213,31 @@ func TestSQLiteStoreAllSectionsConcurrencyAndEdgeCases(t *testing.T) {
 	if err != nil || !applied || string(repSnap.RemovedPeers) != `["node-old"]` {
 		t.Fatalf("ApplyRemoteSnapshot RemovedPeers = (applied=%v raw=%s err=%v)", applied, string(repSnap.RemovedPeers), err)
 	}
+
+	// SaveSectionsWithDefaults seeds only missing sections without overwriting existing rows.
+	seedDB, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open seedDB: %v", err)
+	}
+	defer seedDB.Close()
+	if _, err := seedDB.SaveSection(SectionRemovedPeers, []string{"node-old"}, "hub-a"); err != nil {
+		t.Fatalf("seedDB SaveSection removed_peers: %v", err)
+	}
+	seeded, err := seedDB.SaveSectionsWithDefaults(
+		map[string]any{SectionPins: []map[string]string{{"session": "new-pin"}}},
+		map[string]any{
+			SectionRules:        []map[string]string{{"id": "seed-rule"}},
+			SectionRemovedPeers: []string{"should-not-overwrite"},
+		},
+		"hub-b",
+	)
+	if err != nil {
+		t.Fatalf("SaveSectionsWithDefaults: %v", err)
+	}
+	if string(seeded.RemovedPeers) != `["node-old"]` {
+		t.Fatalf("SaveSectionsWithDefaults overwrote existing removed_peers: %s", string(seeded.RemovedPeers))
+	}
+	if string(seeded.Rules) != `[{"id":"seed-rule"}]` {
+		t.Fatalf("SaveSectionsWithDefaults did not seed missing rules: %s", string(seeded.Rules))
+	}
 }

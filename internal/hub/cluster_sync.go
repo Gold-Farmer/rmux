@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -74,6 +75,20 @@ func (a *Aggregator) ExportPeerConfigs() []PeerConfig {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.exportPeerConfigsLocked()
+}
+
+// ExportPeerDirectory returns a sorted copy of remote peers plus selfPeer when known.
+func (a *Aggregator) ExportPeerDirectory() []PeerConfig {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.exportPeerDirectoryLocked()
+}
+
+// ExportRemovedPeers returns a sorted copy of explicitly removed peer tombstones.
+func (a *Aggregator) ExportRemovedPeers() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.exportRemovedPeersLocked()
 }
 
 func (a *Aggregator) exportPeerConfigsLocked() []PeerConfig {
@@ -263,7 +278,9 @@ func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfi
 		return
 	}
 
-	if localSnap.Version > peerSnap.Version {
+	localNewer := localSnap.Version > peerSnap.Version ||
+		(localSnap.Version == peerSnap.Version && localSnap.Version > 0 && localSnap.UpdatedAt.After(peerSnap.UpdatedAt))
+	if localNewer {
 		if err := a.pushClusterStateToPeer(sctx, cfg, localSnap); err != nil {
 			log.Printf("[cluster] push v%d to peer %q failed: %v", localSnap.Version, cfg.Name, err)
 		} else {
@@ -319,6 +336,104 @@ func (a *Aggregator) pushClusterStateToPeer(ctx context.Context, cfg PeerConfig,
 	return nil
 }
 
+func canonicalizeAlertsForCluster(alerts []notify.Alert, localNode string) []notify.Alert {
+	out := make([]notify.Alert, len(alerts))
+	for i, a := range alerts {
+		out[i] = canonicalizeAlert(a, localNode)
+	}
+	return out
+}
+
+func canonicalizeAlert(a notify.Alert, defaultNode string) notify.Alert {
+	if a.PaneID == "" {
+		if strings.TrimSpace(a.Node) == "" && strings.TrimSpace(defaultNode) != "" {
+			a.Node = strings.TrimSpace(defaultNode)
+		}
+		return a
+	}
+	if targetNode, rawPaneID, isQualified := SplitNodePaneID(a.PaneID); isQualified {
+		a.Node = targetNode
+		a.PaneID = QualifyPeerPaneID(targetNode, rawPaneID)
+		return a
+	}
+	owner := strings.TrimSpace(a.Node)
+	if owner == "" {
+		owner = strings.TrimSpace(defaultNode)
+	}
+	if owner == "" {
+		return a
+	}
+	a.Node = owner
+	if sanitized := sanitizePeerName(owner); sanitized != "" {
+		a.PaneID = QualifyPeerPaneID(sanitized, a.PaneID)
+	}
+	return a
+}
+
+func canonicalizeAlertsRaw(raw json.RawMessage, originNode string) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var alerts []notify.Alert
+	if err := json.Unmarshal(raw, &alerts); err != nil {
+		return raw
+	}
+	encoded, err := json.Marshal(canonicalizeAlertsForCluster(alerts, originNode))
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func localizeAlertsForNode(raw json.RawMessage, originNode, localNode string) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var alerts []notify.Alert
+	if err := json.Unmarshal(raw, &alerts); err != nil {
+		return raw
+	}
+	localTrim := strings.TrimSpace(localNode)
+	localSan := sanitizePeerName(localTrim)
+	for i, a := range alerts {
+		if a.PaneID == "" {
+			continue
+		}
+		if targetNode, rawPaneID, isQualified := SplitNodePaneID(a.PaneID); isQualified {
+			if a.Node == "" {
+				a.Node = targetNode
+			}
+			if localTrim != "" && (targetNode == localTrim || targetNode == localSan) {
+				a.PaneID = rawPaneID
+			} else {
+				a.PaneID = QualifyPeerPaneID(targetNode, rawPaneID)
+			}
+		} else {
+			owner := strings.TrimSpace(a.Node)
+			if owner == "" {
+				owner = strings.TrimSpace(originNode)
+			}
+			if owner != "" {
+				if a.Node == "" {
+					a.Node = owner
+				}
+				ownerSan := sanitizePeerName(owner)
+				if localTrim != "" && (owner == localTrim || ownerSan == localSan) {
+					// Already unqualified for this local node.
+				} else if ownerSan != "" {
+					a.PaneID = QualifyPeerPaneID(ownerSan, a.PaneID)
+				}
+			}
+		}
+		alerts[i] = a
+	}
+	encoded, err := json.Marshal(alerts)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 // WireClusterStore binds a local SQLite store to the Aggregator, RuleStore, and Notify Manager:
 //   - Restores any existing SQLite snapshot into memory on startup.
 //   - Persists every local mutation to SQLite (bumping version) and replicates to connected peers.
@@ -341,7 +456,8 @@ func WireClusterStore(
 			}
 		}
 		if notifier != nil {
-			notifier.ApplySnapshot(snap.NotifyConfig, snap.Pins, snap.Alerts)
+			localizedAlerts := localizeAlertsForNode(snap.Alerts, snap.OriginNode, localNode)
+			notifier.ApplySnapshot(snap.NotifyConfig, snap.Pins, localizedAlerts)
 		}
 		if (len(snap.Peers) > 0 || len(snap.RemovedPeers) > 0) && agg != nil {
 			var loaded []PeerConfig
@@ -370,10 +486,34 @@ func WireClusterStore(
 		log.Printf("[cluster] loaded local SQLite state v%d (origin=%s) from %s", snap.Version, snap.OriginNode, st.Path())
 	}
 
-	saveAndReplicate := func(section string, value any) {
-		snap, err := st.SaveSection(section, value, localNode)
+	saveSectionsAndReplicate := func(updates map[string]any) {
+		defaults := make(map[string]any, 6)
+		if rules != nil {
+			defaults[store.SectionRules] = rules.List()
+		}
+		if notifier != nil {
+			defaults[store.SectionNotifyConfig] = notifier.GetConfig()
+			pins := notifier.ListPins()
+			if pins == nil {
+				pins = []notify.PinnedSession{}
+			}
+			defaults[store.SectionPins] = pins
+			alerts, _ := notifier.List(false, math.MaxInt)
+			defaults[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, localNode)
+		}
+		if agg != nil {
+			defaults[store.SectionPeers] = agg.ExportPeerDirectory()
+			defaults[store.SectionRemovedPeers] = agg.ExportRemovedPeers()
+		}
+		if rawAlerts, ok := updates[store.SectionAlerts]; ok {
+			if alerts, ok := rawAlerts.([]notify.Alert); ok {
+				updates[store.SectionAlerts] = canonicalizeAlertsForCluster(alerts, localNode)
+			}
+		}
+
+		snap, err := st.SaveSectionsWithDefaults(updates, defaults, localNode)
 		if err != nil {
-			log.Printf("[cluster] save section %s error: %v", section, err)
+			log.Printf("[cluster] save sections error: %v", err)
 			return
 		}
 		if agg != nil {
@@ -383,25 +523,20 @@ func WireClusterStore(
 
 	if rules != nil {
 		rules.SetOnChange(func(list []detector.ActionRule) {
-			saveAndReplicate(store.SectionRules, list)
+			saveSectionsAndReplicate(map[string]any{store.SectionRules: list})
 		})
 	}
 	if notifier != nil {
 		notifier.SetOnChange(func(section string, value any) {
-			saveAndReplicate(section, value)
+			saveSectionsAndReplicate(map[string]any{section: value})
 		})
 	}
 	if agg != nil {
 		agg.SetOnPeerDirectoryChange(func(peers []PeerConfig, removed []string) {
-			snap, err := st.SaveSections(map[string]any{
+			saveSectionsAndReplicate(map[string]any{
 				store.SectionPeers:        peers,
 				store.SectionRemovedPeers: removed,
-			}, localNode)
-			if err != nil {
-				log.Printf("[cluster] save peer directory error: %v", err)
-				return
-			}
-			agg.ReplicateClusterState(snap)
+			})
 		})
 	}
 
@@ -413,6 +548,9 @@ func WireClusterStore(
 		applyMu.Lock()
 		defer applyMu.Unlock()
 
+		if len(incoming.Alerts) > 0 {
+			incoming.Alerts = canonicalizeAlertsRaw(incoming.Alerts, incoming.OriginNode)
+		}
 		applied, next, err := st.ApplyRemoteSnapshot(incoming)
 		if err != nil || !applied {
 			return applied, err
