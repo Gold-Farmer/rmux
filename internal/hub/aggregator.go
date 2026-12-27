@@ -97,8 +97,9 @@ type Aggregator struct {
 	localName  string
 	watcher    localWatcher
 	peersFile  string
-	httpClient *http.Client
-	wsDialer   *websocket.Dialer
+	httpClient    *http.Client
+	forwardClient *http.Client
+	wsDialer      *websocket.Dialer
 
 	mu              sync.RWMutex
 	localLLMEnabled bool
@@ -139,6 +140,10 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		peersFile: peersFile,
 		httpClient: &http.Client{
 			Timeout:   15 * time.Second,
+			Transport: transport,
+		},
+		forwardClient: &http.Client{
+			Timeout:   0,
 			Transport: transport,
 		},
 		wsDialer:  &dialer,
@@ -705,13 +710,28 @@ func (a *Aggregator) ForwardHTTP(ctx context.Context, peerName, method, pathWith
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := a.httpClient.Do(req)
+	client := a.httpClient
+	if isAnalyzeForward(method, pathWithQuery) {
+		client = a.forwardClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return http.StatusBadGateway, nil, err
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	return resp.StatusCode, respBytes, err
+}
+
+func isAnalyzeForward(method, pathWithQuery string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	pathOnly := pathWithQuery
+	if idx := strings.IndexByte(pathOnly, '?'); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	return strings.HasPrefix(pathOnly, "/api/panes/") && strings.HasSuffix(pathOnly, "/analyze")
 }
 
 // ProxyTerminalWS transparently bridges a client WebSocket to a remote peer's /ws/terminal.

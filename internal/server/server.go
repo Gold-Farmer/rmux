@@ -152,13 +152,13 @@ func (s *Server) checkToken(r *http.Request) bool {
 			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 		}
 	}
+	if provided := r.URL.Query().Get("token"); provided != "" {
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+	}
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		if provided := strings.TrimSpace(c.Value); provided != "" {
 			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.sessionCookieValue())) == 1
 		}
-	}
-	if provided := r.URL.Query().Get("token"); provided != "" {
-		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 	}
 	return false
 }

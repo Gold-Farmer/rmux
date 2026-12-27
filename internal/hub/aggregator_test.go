@@ -688,3 +688,44 @@ func TestAggregatedPanesPreservePeerLLMCapability(t *testing.T) {
 		t.Fatalf("remote attention pane = %+v, want @gpu1:%%2 with llm_enabled=true", gotAttention)
 	}
 }
+
+func TestForwardHTTPAnalyzeTimeoutAndCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(60 * time.Millisecond):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.httpClient.Timeout = 20 * time.Millisecond
+	agg.peers["gpu1"] = &peerRuntime{
+		cfg: PeerConfig{Name: "gpu1", BaseURL: srv.URL},
+	}
+
+	// Forwarded /analyze outlives httpClient.Timeout (20ms) and succeeds after 60ms.
+	status, body, err := agg.ForwardHTTP(context.Background(), "gpu1", http.MethodPost, "/api/panes/%251/analyze", nil)
+	if err != nil {
+		t.Fatalf("forwarded /analyze failed prematurely: status=%d err=%v", status, err)
+	}
+	if status != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("unexpected /analyze response: status=%d body=%s", status, string(body))
+	}
+
+	// Forwarded /analyze still honors caller context cancellation/deadline.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	status, _, err = agg.ForwardHTTP(cancelCtx, "gpu1", http.MethodPost, "/api/panes/%251/analyze", nil)
+	if err == nil || status != http.StatusBadGateway {
+		t.Fatalf("expected context deadline error (502), got status=%d err=%v", status, err)
+	}
+
+	// Non-analyze control requests keep using httpClient.Timeout.
+	status, _, err = agg.ForwardHTTP(context.Background(), "gpu1", http.MethodGet, "/api/panes/%251/capture", nil)
+	if err == nil || status != http.StatusBadGateway {
+		t.Fatalf("expected non-analyze request to time out via httpClient (502), got status=%d err=%v", status, err)
+	}
+}

@@ -482,3 +482,67 @@ func TestListPanesPreservesPerPeerLLMCapability(t *testing.T) {
 		t.Fatalf("ws pane = %v, want @gpu1:%%5 with llm_enabled=true", wsPane)
 	}
 }
+
+func TestQueryTokenTakesPrecedenceOverCookie(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const token = "instance-b-token"
+	_, agg, ts := newTestServer(t, "node-b", token)
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	staleCookie := &http.Cookie{Name: sessionCookieName, Value: base64.RawURLEncoding.EncodeToString([]byte("instance-a-token"))}
+
+	// Mismatched cookie + valid query token succeeds for REST.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes?token="+token, nil)
+	req.AddCookie(staleCookie)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/panes with valid query token and stale cookie: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, string(b))
+	}
+
+	// Mismatched cookie + valid query token succeeds for WebSocket upgrade.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/events?token=" + token
+	wsHeaders := http.Header{"Cookie": []string{staleCookie.Name + "=" + staleCookie.Value}}
+	conn, wsResp, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+	if err != nil {
+		status := 0
+		if wsResp != nil {
+			status = wsResp.StatusCode
+		}
+		t.Fatalf("dial %s with valid query token and stale cookie failed (status=%d): %v", wsURL, status, err)
+	}
+	conn.Close()
+
+	// Mismatched cookie + invalid query token is rejected with 401.
+	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes?token=wrong", nil)
+	badReq.AddCookie(staleCookie)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET /api/panes with invalid query token: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid query token status = %d, want 401", badResp.StatusCode)
+	}
+
+	// Valid cookie + invalid query token is also rejected because explicit query credential wins.
+	validCookie := &http.Cookie{Name: sessionCookieName, Value: base64.RawURLEncoding.EncodeToString([]byte(token))}
+	overrideReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes?token=wrong", nil)
+	overrideReq.AddCookie(validCookie)
+	overrideResp, err := http.DefaultClient.Do(overrideReq)
+	if err != nil {
+		t.Fatalf("GET /api/panes with valid cookie and invalid query token: %v", err)
+	}
+	defer overrideResp.Body.Close()
+	if overrideResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("override invalid query token status = %d, want 401", overrideResp.StatusCode)
+	}
+}
