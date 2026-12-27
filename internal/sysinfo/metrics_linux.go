@@ -1,0 +1,215 @@
+//go:build linux
+
+package sysinfo
+
+import (
+	"bufio"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
+	// CPU usage via /proc/stat delta
+	if total, idle, ok := readProcStatCPU(); ok {
+		if c.hasPrevCPU && total > c.prevCPUTotal {
+			dTotal := float64(total - c.prevCPUTotal)
+			dIdle := float64(idle - c.prevCPUIdle)
+			if dTotal > 0 {
+				pct := (1.0 - dIdle/dTotal) * 100.0
+				m.CPUPercent = clampPercent(pct)
+			}
+		} else {
+			m.CPUPercent = c.last.CPUPercent
+		}
+		c.prevCPUTotal = total
+		c.prevCPUIdle = idle
+		c.hasPrevCPU = true
+	}
+
+	// Load average (1m) via /proc/loadavg
+	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 1 {
+			if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				m.LoadAvg1m = round1(v)
+			}
+		}
+	}
+
+	// Memory via /proc/meminfo
+	if total, used, ok := readProcMemInfo(); ok {
+		m.MemTotalBytes = total
+		m.MemUsedBytes = used
+		if total > 0 {
+			m.MemPercent = clampPercent(float64(used) / float64(total) * 100.0)
+		}
+	}
+
+	// Disk via statfs("/")
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
+		bsize := uint64(st.Bsize)
+		total := st.Blocks * bsize
+		avail := st.Bavail * bsize
+		var used uint64
+		if total >= avail {
+			used = total - avail
+		}
+		m.DiskPath = "/"
+		m.DiskTotalBytes = total
+		m.DiskUsedBytes = used
+		if total > 0 {
+			m.DiskPercent = clampPercent(float64(used) / float64(total) * 100.0)
+		}
+	}
+
+	// Network via /proc/net/dev delta (excluding loopback)
+	if rx, tx, ok := readProcNetDev(); ok {
+		m.NetRxTotalBytes = rx
+		m.NetTxTotalBytes = tx
+		if c.hasPrevNet && now.After(c.prevNetAt) {
+			secs := now.Sub(c.prevNetAt).Seconds()
+			if secs > 0 {
+				if rx >= c.prevNetRx {
+					m.NetRxBytesPerS = round1(float64(rx-c.prevNetRx) / secs)
+				}
+				if tx >= c.prevNetTx {
+					m.NetTxBytesPerS = round1(float64(tx-c.prevNetTx) / secs)
+				}
+			}
+		}
+		c.prevNetRx = rx
+		c.prevNetTx = tx
+		c.prevNetAt = now
+		c.hasPrevNet = true
+	}
+}
+
+func readProcStatCPU() (total, idle uint64, ok bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return 0, 0, false
+	}
+	fields := strings.Fields(sc.Text())
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i := 1; i < len(fields); i++ {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			continue
+		}
+		total += v
+		// field 4 is idle, field 5 is iowait
+		if i == 4 || i == 5 {
+			idle += v
+		}
+	}
+	return total, idle, total > 0
+}
+
+func readProcMemInfo() (total, used uint64, ok bool) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	var memTotalKB, memAvailKB, memFreeKB, buffersKB, cachedKB uint64
+	var hasAvail bool
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		val, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			memTotalKB = val
+		case "MemAvailable:":
+			memAvailKB = val
+			hasAvail = true
+		case "MemFree:":
+			memFreeKB = val
+		case "Buffers:":
+			buffersKB = val
+		case "Cached:":
+			cachedKB = val
+		}
+	}
+	if memTotalKB == 0 {
+		return 0, 0, false
+	}
+	availKB := memAvailKB
+	if !hasAvail {
+		availKB = memFreeKB + buffersKB + cachedKB
+	}
+	var usedKB uint64
+	if memTotalKB >= availKB {
+		usedKB = memTotalKB - availKB
+	}
+	return memTotalKB * 1024, usedKB * 1024, true
+}
+
+func readProcNetDev() (rx, tx uint64, ok bool) {
+	f, err := os.Open("/proc/net/dev")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		if lineNo <= 2 {
+			continue
+		}
+		line := strings.TrimSpace(sc.Text())
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colon])
+		if iface == "lo" || iface == "" {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) < 9 {
+			continue
+		}
+		r, err1 := strconv.ParseUint(fields[0], 10, 64)
+		t, err2 := strconv.ParseUint(fields[8], 10, 64)
+		if err1 == nil && err2 == nil {
+			rx += r
+			tx += t
+			ok = true
+		}
+	}
+	return rx, tx, ok
+}
+
+func clampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return round1(v)
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}

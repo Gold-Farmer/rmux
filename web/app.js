@@ -3,8 +3,11 @@
     nodes: [],
     filter: "all",
     search: "",
-    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid"
+    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid" | "nodes"
     selectedKey: null,
+    focusedNodeName: null,
+    nodesMetricsTimer: null,
+    hubNodesCache: {},
     requestedPaneID: null,
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
@@ -35,9 +38,15 @@
     cntIdle: document.getElementById("cnt-idle"),
     btnViewTerm: document.getElementById("btn-view-term"),
     btnViewGrid: document.getElementById("btn-view-grid"),
+    btnViewNodes: document.getElementById("btn-view-nodes"),
     gridView: document.getElementById("grid-view"),
     gridContainer: document.getElementById("grid-container"),
+    nodesView: document.getElementById("nodes-view"),
+    nodesViewSummary: document.getElementById("nodes-view-summary"),
+    nodesGridContainer: document.getElementById("nodes-grid-container"),
+    btnRefreshNodes: document.getElementById("btn-refresh-nodes"),
     termView: document.getElementById("term-view"),
+    btnActiveNode: document.getElementById("btn-active-node"),
     activeTarget: document.getElementById("active-target"),
     activeStatusBadge: document.getElementById("active-status-badge"),
     activeReason: document.getElementById("active-reason"),
@@ -471,22 +480,219 @@
     return (p && p._node) || state.nodes[0] || null;
   }
 
+  function stopNodesRefreshTimer() {
+    if (state.nodesMetricsTimer) {
+      clearInterval(state.nodesMetricsTimer);
+      state.nodesMetricsTimer = null;
+    }
+  }
+
   function setViewMode(mode) {
     state.viewMode = mode;
     localStorage.setItem("rtd_view", mode);
+    stopNodesRefreshTimer();
+    els.btnViewTerm.classList.toggle("active", mode === "terminal");
+    els.btnViewGrid.classList.toggle("active", mode === "grid");
+    if (els.btnViewNodes) els.btnViewNodes.classList.toggle("active", mode === "nodes");
+    els.termView.classList.toggle("hidden", mode !== "terminal");
+    els.gridView.classList.toggle("hidden", mode !== "grid");
+    if (els.nodesView) els.nodesView.classList.toggle("hidden", mode !== "nodes");
+
     if (mode === "grid") {
       closeTerminalWS();
-      els.btnViewGrid.classList.add("active");
-      els.btnViewTerm.classList.remove("active");
-      els.gridView.classList.remove("hidden");
-      els.termView.classList.add("hidden");
       renderGridView();
+    } else if (mode === "nodes") {
+      closeTerminalWS();
+      refreshNodesView();
+      state.nodesMetricsTimer = setInterval(() => {
+        if (state.viewMode === "nodes") refreshNodesView();
+      }, 5000);
     } else {
-      els.btnViewTerm.classList.add("active");
-      els.btnViewGrid.classList.remove("active");
-      els.termView.classList.remove("hidden");
-      els.gridView.classList.add("hidden");
       if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 30);
+    }
+  }
+
+  function openNodeView(nodeName) {
+    state.focusedNodeName = nodeName || null;
+    setViewMode("nodes");
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  }
+
+  function formatRate(bps) {
+    return `${formatBytes(bps)}/s`;
+  }
+
+  function metricBarClass(pct) {
+    if (pct >= 90) return "danger";
+    if (pct >= 75) return "warn";
+    return "";
+  }
+
+  async function refreshNodesView() {
+    if (!els.nodesGridContainer) return;
+    const hubs = state.nodes.filter((n) => n.token);
+    if (hubs.length === 0) {
+      els.nodesViewSummary.textContent = "尚未配置 Hub 节点";
+      els.nodesGridContainer.innerHTML = `<div class="empty-state">请先连接 Hub 节点。</div>`;
+      return;
+    }
+    const results = await Promise.all(
+      hubs.map(async (hubNode) => {
+        try {
+          const data = await nodeAPI(hubNode, "/api/nodes", { skipAuthModal: true });
+          const list = Array.isArray(data.nodes) ? data.nodes : [];
+          state.hubNodesCache[hubNode.id] = list;
+          return { hubNode, nodes: list };
+        } catch (err) {
+          return { hubNode, nodes: state.hubNodesCache[hubNode.id] || [], error: err.message };
+        }
+      })
+    );
+    renderNodesView(results);
+  }
+
+  function renderNodesView(hubResults) {
+    if (!els.nodesGridContainer) return;
+    const flat = [];
+    for (const r of hubResults) {
+      for (const info of r.nodes) {
+        flat.push({ hubNode: r.hubNode, info });
+      }
+    }
+    const onlineCount = flat.filter((x) => x.info.connected).length;
+    const totalSessions = flat.reduce((s, x) => s + (x.info.session_count || 0), 0);
+    const totalPanes = flat.reduce((s, x) => s + (x.info.pane_count || 0), 0);
+    els.nodesViewSummary.textContent = `${onlineCount}/${flat.length} 个节点在线 · 共 ${totalSessions} 个会话 · ${totalPanes} 个窗格`;
+
+    if (flat.length === 0) {
+      els.nodesGridContainer.innerHTML = `<div class="empty-state">暂无节点信息。</div>`;
+      return;
+    }
+
+    els.nodesGridContainer.innerHTML = "";
+    let focusedCard = null;
+    for (const { hubNode, info } of flat) {
+      const card = document.createElement("div");
+      const isFocused = state.focusedNodeName && info.name === state.focusedNodeName;
+      card.className = "node-metric-card" + (isFocused ? " highlighted" : "");
+      if (isFocused) focusedCard = card;
+
+      const m = info.metrics || null;
+      const cpuPct = m ? (m.cpu_percent || 0) : 0;
+      const memPct = m ? (m.mem_percent || 0) : 0;
+      const diskPct = m ? (m.disk_percent || 0) : 0;
+      const osTag = m && m.os ? `${m.os}/${m.arch || ""}` : "";
+
+      const metricsHTML = m ? `
+        <div class="metric-bars">
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>CPU (${m.cpu_cores || "-"} 核${m.load_avg_1m ? ` · load ${m.load_avg_1m}` : ""})</span>
+              <strong>${cpuPct.toFixed(1)}%</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(cpuPct)}" style="width:${Math.min(100, cpuPct)}%"></div></div>
+          </div>
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>内存</span>
+              <strong>${m.mem_total_bytes ? `${formatBytes(m.mem_used_bytes)} / ${formatBytes(m.mem_total_bytes)} (${memPct.toFixed(1)}%)` : "N/A"}</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(memPct)}" style="width:${Math.min(100, memPct)}%"></div></div>
+          </div>
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>磁盘 (${escapeHTML(m.disk_path || "/")})</span>
+              <strong>${m.disk_total_bytes ? `${formatBytes(m.disk_used_bytes)} / ${formatBytes(m.disk_total_bytes)} (${diskPct.toFixed(1)}%)` : "N/A"}</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(diskPct)}" style="width:${Math.min(100, diskPct)}%"></div></div>
+          </div>
+          <div class="node-net-row">
+            <span>网络吞吐</span>
+            <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>
+          </div>
+        </div>
+      ` : `<div class="empty-state" style="padding:10px">${info.connected ? "暂未采集到指标" : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
+
+      card.innerHTML = `
+        <div class="node-metric-head">
+          <div class="node-metric-title">
+            <span class="conn-dot ${info.connected ? "online" : "offline"}"></span>
+            <span>${escapeHTML(info.name)}</span>
+            <span class="node-role-tag ${info.role === "peer" ? "peer" : ""}">${info.role === "hub" ? "Hub" : "Peer"}</span>
+          </div>
+          <span style="font-size:11px;color:var(--text-muted)">${escapeHTML(osTag || info.base_url || "")}</span>
+        </div>
+        <div class="node-stats-pills">
+          <span class="node-stat-pill"><strong>${info.session_count || 0}</strong> 个会话</span>
+          <span class="node-stat-pill"><strong>${info.pane_count || 0}</strong> 个窗格</span>
+          ${info.attention_count > 0 ? `<span class="node-stat-pill att">${info.attention_count} 需干预</span>` : ""}
+          ${info.llm_enabled ? `<span class="node-stat-pill">✨ AI</span>` : ""}
+        </div>
+        ${metricsHTML}
+        <div class="node-sessions-box"></div>
+        <div class="node-card-actions"></div>
+      `;
+
+      const sessBox = card.querySelector(".node-sessions-box");
+      const sessions = Array.isArray(info.sessions) ? info.sessions : [];
+      if (sessions.length === 0) {
+        sessBox.innerHTML = `<span style="font-size:11px;color:var(--text-muted)">当前无运行中的 tmux 会话</span>`;
+      } else {
+        for (const sessName of sessions) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "node-session-chip";
+          chip.textContent = sessName;
+          chip.title = `跳转到 ${info.name} 的会话 ${sessName}`;
+          chip.onclick = () => {
+            const match = allPanes().find((p) => p._node === hubNode && p._host === info.name && p.session_name === sessName);
+            if (match) {
+              setViewMode("terminal");
+              selectPane(match);
+            }
+          };
+          sessBox.appendChild(chip);
+        }
+      }
+
+      const actions = card.querySelector(".node-card-actions");
+      const btnNew = document.createElement("button");
+      btnNew.type = "button";
+      btnNew.className = "small-btn";
+      btnNew.textContent = "＋ 在此节点新建会话";
+      btnNew.onclick = () => {
+        openNewSessionModalForNode(hubNode, info.role === "peer" ? info.name : "");
+      };
+      actions.appendChild(btnNew);
+
+      const btnFilter = document.createElement("button");
+      btnFilter.type = "button";
+      btnFilter.className = "small-btn";
+      btnFilter.textContent = "筛选该节点会话";
+      btnFilter.onclick = () => {
+        state.search = info.name;
+        els.searchInput.value = info.name;
+        renderAll();
+      };
+      actions.appendChild(btnFilter);
+
+      els.nodesGridContainer.appendChild(card);
+    }
+
+    if (focusedCard) {
+      focusedCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   }
 
@@ -1568,8 +1774,7 @@
   }
 
   function paneTitleHTML(p, multiHost) {
-    const hasRemoteNode = p.node && p._node && p.node !== p._node.hostname;
-    const hostPrefix = (multiHost || hasRemoteNode) ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const hostPrefix = `<span class="host-tag clickable" data-node-link="${escapeHTML(p._host)}" title="查看节点 ${escapeHTML(p._host)} 的资源与会话">${escapeHTML(p._host)}</span>`;
     const sockPrefix = p.socket_name && p.socket_name !== "default"
       ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
       : "";
@@ -1658,6 +1863,14 @@
           togglePinPane(p);
         };
       }
+      const nodeLink = card.querySelector("[data-node-link]");
+      if (nodeLink) {
+        nodeLink.onclick = (ev) => {
+          ev.stopPropagation();
+          openNodeView(p._host);
+          els.sidebar.classList.remove("open");
+        };
+      }
 
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
@@ -1705,6 +1918,14 @@
           togglePinPane(p);
         };
       }
+      const nodeLink = card.querySelector("[data-node-link]");
+      if (nodeLink) {
+        nodeLink.onclick = (ev) => {
+          ev.stopPropagation();
+          openNodeView(p._host);
+          els.sidebar.classList.remove("open");
+        };
+      }
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
       els.gridContainer.appendChild(card);
@@ -1714,6 +1935,7 @@
   function updateActiveHeader() {
     const p = findSelectedPane();
     if (!p) {
+      if (els.btnActiveNode) els.btnActiveNode.classList.add("hidden");
       els.activeTarget.textContent = "未选择终端";
       els.activeStatusBadge.classList.add("hidden");
       els.activeReason.textContent = "";
@@ -1722,8 +1944,11 @@
       if (els.btnPinSession) els.btnPinSession.classList.add("hidden");
       return;
     }
-    const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
-    els.activeTarget.textContent = `${prefix}${p.target} (${p.current_command})`;
+    if (els.btnActiveNode) {
+      els.btnActiveNode.textContent = `🖥 ${p._host}`;
+      els.btnActiveNode.classList.remove("hidden");
+    }
+    els.activeTarget.textContent = `${p.target} (${p.current_command})`;
     els.activeStatusBadge.textContent = statusLabel(p.status);
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
@@ -2076,6 +2301,21 @@
     }
   };
   els.btnViewGrid.onclick = () => setViewMode("grid");
+  if (els.btnViewNodes) {
+    els.btnViewNodes.onclick = () => {
+      state.focusedNodeName = null;
+      setViewMode("nodes");
+    };
+  }
+  if (els.btnRefreshNodes) {
+    els.btnRefreshNodes.onclick = () => refreshNodesView();
+  }
+  if (els.btnActiveNode) {
+    els.btnActiveNode.onclick = () => {
+      const p = findSelectedPane();
+      if (p) openNodeView(p._host);
+    };
+  }
 
   els.searchInput.oninput = () => {
     state.search = els.searchInput.value.trim();
@@ -2362,13 +2602,10 @@
     };
   }
 
-  els.btnNewSession.onclick = async () => {
-    const hubNode = activeNode();
+  async function openNewSessionModalForNode(hubNode, defaultPeer) {
     if (!hubNode) return showAuthModal();
     const gen = ++newSessionModalGen;
     newSessionNodeTouched = false;
-    const selectedPane = findSelectedPane();
-    const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
 
     // Immediately populate from panes we already know
     const knownPeers = [];
@@ -2388,6 +2625,14 @@
       if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden")) return;
       renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer, { preserveSelection: true });
     } catch (_) {}
+  }
+
+  els.btnNewSession.onclick = () => {
+    const hubNode = activeNode();
+    if (!hubNode) return showAuthModal();
+    const selectedPane = findSelectedPane();
+    const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
+    openNewSessionModalForNode(hubNode, defaultPeer);
   };
   els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
 

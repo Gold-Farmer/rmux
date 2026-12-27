@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/sysinfo"
 	"github.com/gorilla/websocket"
 )
 
@@ -84,6 +85,26 @@ type peerRuntime struct {
 	lastError  string
 	lastSyncAt time.Time
 	panes      []AggregatedPane
+	metrics    *sysinfo.Metrics
+	metricsAt  time.Time
+}
+
+// NodeInfo describes a Hub or remote peer machine, its active session/pane counts,
+// and its latest host resource usage (CPU, memory, disk, network).
+type NodeInfo struct {
+	Name           string           `json:"name"`
+	Role           string           `json:"role"` // "hub" | "peer"
+	BaseURL        string           `json:"base_url"`
+	Hostname       string           `json:"hostname,omitempty"`
+	Connected      bool             `json:"connected"`
+	LLMEnabled     bool             `json:"llm_enabled"`
+	SessionCount   int              `json:"session_count"`
+	PaneCount      int              `json:"pane_count"`
+	AttentionCount int              `json:"attention_count"`
+	Sessions       []string         `json:"sessions,omitempty"`
+	LastError      string           `json:"last_error,omitempty"`
+	LastSyncAt     time.Time        `json:"last_sync_at,omitempty"`
+	Metrics        *sysinfo.Metrics `json:"metrics,omitempty"`
 }
 
 type localWatcher interface {
@@ -103,6 +124,7 @@ type Aggregator struct {
 	forwardClient        *http.Client
 	wsDialer             *websocket.Dialer
 	terminalPingInterval time.Duration
+	collector            *sysinfo.Collector
 
 	mu              sync.RWMutex
 	localLLMEnabled bool
@@ -137,9 +159,13 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 	if clientTLS != nil {
 		dialer.TLSClientConfig = clientTLS
 	}
+	var lw localWatcher
+	if watcher != nil {
+		lw = watcher
+	}
 	return &Aggregator{
 		localName: localName,
-		watcher:   watcher,
+		watcher:   lw,
 		peersFile: peersFile,
 		httpClient: &http.Client{
 			Timeout:   15 * time.Second,
@@ -151,6 +177,7 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		},
 		wsDialer:             &dialer,
 		terminalPingInterval: defaultTerminalPingInterval,
+		collector:            sysinfo.NewCollector(),
 		peers:                make(map[string]*peerRuntime),
 		subs:      make(map[chan HubEvent]struct{}),
 		localSubs: make(map[chan HubEvent]struct{}),
@@ -188,6 +215,9 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 }
 
 func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
+	if a.watcher == nil {
+		return
+	}
 	ch, cancel := a.watcher.Subscribe()
 	defer cancel()
 
@@ -437,6 +467,174 @@ func (a *Aggregator) ListPeers() []PeerStatus {
 	return out
 }
 
+// LocalMetrics returns the current host's resource usage snapshot.
+func (a *Aggregator) LocalMetrics() sysinfo.Metrics {
+	return a.collector.Sample()
+}
+
+func summarizePaneStates(panes []detector.PaneState) (sessionCount, paneCount, attentionCount int, sessions []string) {
+	seen := make(map[string]struct{})
+	for _, p := range panes {
+		paneCount++
+		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
+			attentionCount++
+		}
+		if p.SessionName != "" {
+			key := p.SocketName + "\x00" + p.SessionName
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				sessions = append(sessions, p.SessionName)
+			}
+		}
+	}
+	sort.Strings(sessions)
+	return len(seen), paneCount, attentionCount, sessions
+}
+
+func summarizeAggregatedPanes(panes []AggregatedPane) (sessionCount, paneCount, attentionCount int, sessions []string) {
+	seen := make(map[string]struct{})
+	for _, p := range panes {
+		paneCount++
+		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
+			attentionCount++
+		}
+		if p.SessionName != "" {
+			key := p.SocketName + "\x00" + p.SessionName
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				sessions = append(sessions, p.SessionName)
+			}
+		}
+	}
+	sort.Strings(sessions)
+	return len(seen), paneCount, attentionCount, sessions
+}
+
+// ListNodes returns the Hub local node plus all registered remote peer nodes,
+// including session/pane counts and fresh host metrics (CPU, memory, disk, network).
+func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
+	localM := a.LocalMetrics()
+	var localPanes []detector.PaneState
+	if a.watcher != nil {
+		localPanes = a.watcher.Snapshot()
+	}
+	ls, lp, la, lsess := summarizePaneStates(localPanes)
+	localNode := NodeInfo{
+		Name:           a.localName,
+		Role:           "hub",
+		BaseURL:        "local",
+		Hostname:       a.localName,
+		Connected:      true,
+		LLMEnabled:     a.isLocalLLMEnabled(),
+		SessionCount:   ls,
+		PaneCount:      lp,
+		AttentionCount: la,
+		Sessions:       lsess,
+		LastSyncAt:     time.Now(),
+		Metrics:        &localM,
+	}
+
+	type peerFetch struct {
+		name    string
+		baseURL string
+		token   string
+	}
+	var toFetch []peerFetch
+	now := time.Now()
+
+	a.mu.RLock()
+	for _, rt := range a.peers {
+		if rt.connected && (rt.metrics == nil || now.Sub(rt.metricsAt) >= 4*time.Second) {
+			toFetch = append(toFetch, peerFetch{
+				name:    rt.cfg.Name,
+				baseURL: rt.cfg.BaseURL,
+				token:   rt.cfg.Token,
+			})
+		}
+	}
+	a.mu.RUnlock()
+
+	if len(toFetch) > 0 {
+		var wg sync.WaitGroup
+		for _, pf := range toFetch {
+			wg.Add(1)
+			go func(pf peerFetch) {
+				defer wg.Done()
+				fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				m, err := a.fetchPeerMetrics(fctx, pf.baseURL, pf.token)
+				if err != nil {
+					return
+				}
+				a.mu.Lock()
+				if rt, ok := a.peers[pf.name]; ok {
+					cp := m
+					rt.metrics = &cp
+					rt.metricsAt = time.Now()
+				}
+				a.mu.Unlock()
+			}(pf)
+		}
+		wg.Wait()
+	}
+
+	a.mu.RLock()
+	peersOut := make([]NodeInfo, 0, len(a.peers))
+	for _, rt := range a.peers {
+		ps, pp, pa, psess := summarizeAggregatedPanes(rt.panes)
+		var mCopy *sysinfo.Metrics
+		if rt.metrics != nil {
+			cp := *rt.metrics
+			mCopy = &cp
+		}
+		peersOut = append(peersOut, NodeInfo{
+			Name:           rt.cfg.Name,
+			Role:           "peer",
+			BaseURL:        rt.cfg.BaseURL,
+			Hostname:       rt.hostname,
+			Connected:      rt.connected,
+			LLMEnabled:     rt.llmEnabled,
+			SessionCount:   ps,
+			PaneCount:      pp,
+			AttentionCount: pa,
+			Sessions:       psess,
+			LastError:      rt.lastError,
+			LastSyncAt:     rt.lastSyncAt,
+			Metrics:        mCopy,
+		})
+	}
+	a.mu.RUnlock()
+
+	sort.Slice(peersOut, func(i, j int) bool { return peersOut[i].Name < peersOut[j].Name })
+	out := make([]NodeInfo, 0, 1+len(peersOut))
+	out = append(out, localNode)
+	out = append(out, peersOut...)
+	return out
+}
+
+func (a *Aggregator) fetchPeerMetrics(ctx context.Context, baseURL, token string) (sysinfo.Metrics, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/metrics", nil)
+	if err != nil {
+		return sysinfo.Metrics{}, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return sysinfo.Metrics{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return sysinfo.Metrics{}, fmt.Errorf("peer /api/metrics returned %d", resp.StatusCode)
+	}
+	var m sysinfo.Metrics
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&m); err != nil {
+		return sysinfo.Metrics{}, err
+	}
+	return m, nil
+}
+
 func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 	backoff := 2 * time.Second
 	for {
@@ -630,6 +828,9 @@ func (a *Aggregator) fetchPeerHealth(ctx context.Context, cfg PeerConfig) (peerH
 
 // LocalSnapshot returns only local watcher panes, sorted by urgency.
 func (a *Aggregator) LocalSnapshot() []AggregatedPane {
+	if a.watcher == nil {
+		return nil
+	}
 	local := a.watcher.Snapshot()
 	llmEnabled := a.isLocalLLMEnabled()
 	out := make([]AggregatedPane, 0, len(local))

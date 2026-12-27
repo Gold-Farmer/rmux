@@ -108,6 +108,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
 
 	// Multi-Host Hub Peer Management & Auto-Registration API
+	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
+	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
 	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
@@ -458,6 +460,17 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		s.watcher.ReinspectAll(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hub":   s.hostname,
+		"nodes": s.hub.ListNodes(r.Context()),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.hub.LocalMetrics())
 }
 
 func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
