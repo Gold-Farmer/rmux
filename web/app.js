@@ -727,6 +727,7 @@
           updateActiveHeader();
           // Reconcile queue against refreshed history and current pane state in Pinned-first + FIFO order
           reconcilePermissionQueue(node, { fromInit: true });
+          resortPermissionQueue();
         } else if (ev.type === "pins") {
           resortPermissionQueue();
           renderAlertsList();
