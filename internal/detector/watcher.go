@@ -97,6 +97,10 @@ func (tr *paneTracker) selectAutoReply(matched *ActionRule, bottomText string) *
 	return matched
 }
 
+func isCustomRuleSource(source string) bool {
+	return source == "filter" || source == "rule" || source == "auto"
+}
+
 func (tr *paneTracker) evaluateActionRule(rules *RuleStore, bottomText string) (Assessment, *ActionRule) {
 	if rules != nil {
 		if matched := rules.Match(tr.state.SessionName, tr.state.CurrentCommand, bottomText); matched != nil {
@@ -335,6 +339,8 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 				tr.state.WindowIndex != p.WindowIndex ||
 				tr.state.WindowName != p.WindowName ||
 				tr.state.PaneIndex != p.PaneIndex ||
+				tr.state.Width != p.Width ||
+				tr.state.Height != p.Height ||
 				cmdChanged
 			tr.state.Pane = p
 			if metaChanged {
@@ -514,7 +520,7 @@ func (w *Watcher) maybeTriggerLLM(ctx context.Context, paneID string) {
 	}
 	if tr.llmCheckedHash == hash ||
 		(tr.llmInFlightHash == hash && tr.llmInFlightSeq == tr.outputSeq) ||
-		tr.state.Source == "filter" {
+		isCustomRuleSource(tr.state.Source) {
 		w.mu.Unlock()
 		return
 	}
@@ -562,7 +568,7 @@ func (w *Watcher) runLLMAsync(ctx context.Context, p tmux.Pane, output, hash str
 			tr.llmInFlightHash = ""
 			tr.llmInFlightSeq = 0
 		}
-		if tr.outputSeq == reqSeq && tr.contentHash == hash {
+		if tr.outputSeq == reqSeq && tr.contentHash == hash && !isCustomRuleSource(tr.state.Source) {
 			prevStatus := tr.state.Status
 			tr.llmCheckedHash = hash
 			tr.llmAssessment = &assessment

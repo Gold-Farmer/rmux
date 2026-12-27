@@ -214,6 +214,7 @@
       connected: false,
       panes: [],
       ws: null,
+      wsRetryTimer: null,
       retryTimer: null,
       retryAttempts: 0,
       connectGen: 0,
@@ -349,6 +350,7 @@
 
   async function connectNode(node, isRetry = false) {
     clearNodeRetry(node);
+    clearNodeWSRetry(node);
     const gen = (node.connectGen || 0) + 1;
     node.connectGen = gen;
     if (!isRetry) node.retryAttempts = 0;
@@ -386,14 +388,35 @@
     }
   }
 
-  function connectNodeWS(node) {
-    if (node.ws) {
-      try { node.ws.close(); } catch (_) {}
+  function clearNodeWSRetry(node) {
+    if (node.wsRetryTimer) {
+      clearTimeout(node.wsRetryTimer);
+      node.wsRetryTimer = null;
     }
+  }
+
+  function closeNodeWS(node) {
+    clearNodeWSRetry(node);
+    if (node.ws) {
+      const prev = node.ws;
+      node.ws = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      try { prev.close(); } catch (_) {}
+    }
+  }
+
+  function connectNodeWS(node) {
+    closeNodeWS(node);
+    if (!state.nodes.includes(node) || !node.token) return;
     const ws = new WebSocket(nodeWSURL(node, `/ws/events?token=${encodeURIComponent(node.token)}`));
     node.ws = ws;
 
     ws.onopen = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      clearNodeWSRetry(node);
       node.connected = true;
       updateConnectionHeader();
       if (state.viewMode === "terminal") {
@@ -404,14 +427,24 @@
         }
       }
     };
+    ws.onerror = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      try { ws.close(); } catch (_) {}
+    };
     ws.onclose = () => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
+      node.ws = null;
       node.connected = false;
       updateConnectionHeader();
-      setTimeout(() => {
-        if (state.nodes.includes(node) && node.token) connectNodeWS(node);
+      clearNodeWSRetry(node);
+      node.wsRetryTimer = setTimeout(() => {
+        node.wsRetryTimer = null;
+        if (!state.nodes.includes(node) || !node.token || node.ws) return;
+        connectNodeWS(node);
       }, 3000);
     };
     ws.onmessage = (e) => {
+      if (node.ws !== ws || !state.nodes.includes(node)) return;
       try {
         const ev = JSON.parse(e.data);
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
@@ -861,7 +894,7 @@
       delBtn.onclick = () => {
         n.connectGen = (n.connectGen || 0) + 1;
         clearNodeRetry(n);
-        if (n.ws) try { n.ws.close(); } catch (_) {}
+        closeNodeWS(n);
         const removedSelected = state.selectedKey && state.selectedKey.startsWith(`${n.id}::`);
         state.nodes = state.nodes.filter((x) => x !== n);
         if (removedSelected) {
@@ -1022,6 +1055,7 @@
         connected: false,
         panes: [],
         ws: null,
+        wsRetryTimer: null,
         retryTimer: null,
         retryAttempts: 0,
         connectGen: 0,
