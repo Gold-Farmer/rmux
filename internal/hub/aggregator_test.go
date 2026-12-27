@@ -463,7 +463,7 @@ func TestAutoHandledPreservesPaneMetadata(t *testing.T) {
 				Timestamp: time.Now(),
 				Message:   "should skip looped remote",
 				Pane: &AggregatedPane{
-					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "agent-a", Target: "node-a/agent-a:0.0"}},
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a/%0", SessionName: "agent-a", Target: "node-a/agent-a:0.0"}},
 					Node:      "node-a",
 				},
 			})
@@ -521,7 +521,7 @@ func TestAutoHandledPreservesPaneMetadata(t *testing.T) {
 			if ev.Pane.PaneID == "%2" {
 				cp := *ev.Pane
 				gotLocal = &cp
-			} else if ev.Pane.PaneID == "@node-b:%5" {
+			} else if ev.Pane.PaneID == "@node-b/%5" {
 				cp := *ev.Pane
 				gotRemote = &cp
 			} else {
