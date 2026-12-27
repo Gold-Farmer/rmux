@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -446,6 +447,113 @@ func TestLLMResultInvalidatedByNewOutput(t *testing.T) {
 	if freshStatus != StatusNeedsAttention || freshChecked != hash {
 		t.Fatalf("fresh LLM result not applied: status=%q checked=%q (want needs_attention, %q)",
 			freshStatus, freshChecked, hash)
+	}
+}
+
+func TestConcurrentRulePersistencePreservesOrder(t *testing.T) {
+	rs, err := NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{}, 1)
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		observed [][]ActionRule
+	)
+	rs.SetOnChange(func(list []ActionRule) error {
+		cp := append([]ActionRule(nil), list...)
+		mu.Lock()
+		calls++
+		callNum := calls
+		mu.Unlock()
+
+		if callNum == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		} else {
+			select {
+			case secondEntered <- struct{}{}:
+			default:
+			}
+		}
+
+		mu.Lock()
+		observed = append(observed, cp)
+		mu.Unlock()
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := rs.Upsert(ActionRule{ID: "r1", Name: "r1", Enabled: true, Pattern: "one", Action: "ignore"}); err != nil {
+			t.Errorf("Upsert(r1): %v", err)
+		}
+	}()
+
+	<-firstEntered
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := rs.Upsert(ActionRule{ID: "r2", Name: "r2", Enabled: true, Pattern: "two", Action: "ignore"}); err != nil {
+			t.Errorf("Upsert(r2): %v", err)
+		}
+	}()
+
+	select {
+	case <-secondEntered:
+		t.Fatalf("second onChange ran before first persistence finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+
+	mu.Lock()
+	if len(observed) != 2 || len(observed[0]) != 1 || len(observed[1]) != 2 {
+		t.Fatalf("unexpected persisted rule order: %+v", observed)
+	}
+	if observed[0][0].ID != "r1" || observed[1][0].ID != "r1" || observed[1][1].ID != "r2" {
+		t.Fatalf("unexpected persisted rule contents: %+v", observed)
+	}
+	mu.Unlock()
+
+	var burstSizes []int
+	rs.SetOnChange(func(list []ActionRule) error {
+		mu.Lock()
+		burstSizes = append(burstSizes, len(list))
+		mu.Unlock()
+		return nil
+	})
+	const extra = 12
+	for i := 0; i < extra; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := "extra-" + string(rune('a'+i))
+			if err := rs.Upsert(ActionRule{ID: id, Name: id, Enabled: true, Pattern: id, Action: "ignore"}); err != nil {
+				t.Errorf("Upsert(%s): %v", id, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(burstSizes) != extra {
+		t.Fatalf("got %d callbacks, want %d", len(burstSizes), extra)
+	}
+	for i, sz := range burstSizes {
+		if sz != 2+i+1 {
+			t.Fatalf("callback[%d] persisted len=%d, want %d (sizes=%v)", i, sz, 2+i+1, burstSizes)
+		}
 	}
 }
 

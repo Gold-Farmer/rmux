@@ -70,8 +70,8 @@ func TestManagerPublishFilterAndAck(t *testing.T) {
 	}
 
 	// 6. Ack one
-	if !m.Ack(a1.ID) {
-		t.Fatalf("expected Ack(%s) to succeed", a1.ID)
+	if ok, err := m.Ack(a1.ID); err != nil || !ok {
+		t.Fatalf("expected Ack(%s) to succeed, got ok=%v err=%v", a1.ID, ok, err)
 	}
 	_, unread = m.List(true, 10)
 	if unread != 1 {
@@ -79,8 +79,8 @@ func TestManagerPublishFilterAndAck(t *testing.T) {
 	}
 
 	// 7. Ack all for pane
-	if n := m.AckAll("%1"); n != 1 {
-		t.Fatalf("expected AckAll to ack 1 remaining alert (%s), got %d", a2.ID, n)
+	if n, err := m.AckAll("%1"); err != nil || n != 1 {
+		t.Fatalf("expected AckAll to ack 1 remaining alert (%s), got n=%d err=%v", a2.ID, n, err)
 	}
 	_, unread = m.List(true, 10)
 	if unread != 0 {
@@ -173,7 +173,7 @@ func TestSubscribeWithSnapshotAtomic(t *testing.T) {
 	// Publish concurrently with SubscribeWithSnapshot; every ID must appear in either snapshot or live channel, never both.
 	const total = 25
 	for round := 0; round < 10; round++ {
-		m.Clear()
+		_ = m.Clear()
 		done := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -665,5 +665,258 @@ func TestStreamEventMarshalPins(t *testing.T) {
 				t.Fatalf("json = %s, must not contain %s", got, tc.rejectSub)
 			}
 		})
+	}
+}
+
+func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{}, 1)
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		observed [][]PinnedSession
+	)
+	m.SetOnChange(func(section string, value any) error {
+		if section != "pins" {
+			return nil
+		}
+		pins := append([]PinnedSession(nil), value.([]PinnedSession)...)
+		mu.Lock()
+		calls++
+		callNum := calls
+		mu.Unlock()
+
+		if callNum == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		} else {
+			select {
+			case secondEntered <- struct{}{}:
+			default:
+			}
+		}
+
+		mu.Lock()
+		observed = append(observed, pins)
+		mu.Unlock()
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "A"}); err != nil {
+			t.Errorf("PinSession(A): %v", err)
+		}
+	}()
+
+	<-firstEntered
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "B"}); err != nil {
+			t.Errorf("PinSession(B): %v", err)
+		}
+	}()
+
+	select {
+	case <-secondEntered:
+		t.Fatalf("second onChange ran before first persistence finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+
+	mu.Lock()
+	if len(observed) != 2 || len(observed[0]) != 1 || len(observed[1]) != 2 {
+		t.Fatalf("unexpected persisted pin order: %+v", observed)
+	}
+	if observed[0][0].Session != "A" || observed[1][0].Session != "A" || observed[1][1].Session != "B" {
+		t.Fatalf("unexpected persisted pin contents: %+v", observed)
+	}
+	mu.Unlock()
+
+	// Concurrent burst verifies strictly monotonic persisted lengths.
+	var burstSizes []int
+	m.SetOnChange(func(section string, value any) error {
+		if section != "pins" {
+			return nil
+		}
+		pins := value.([]PinnedSession)
+		mu.Lock()
+		burstSizes = append(burstSizes, len(pins))
+		mu.Unlock()
+		return nil
+	})
+	const extra = 12
+	for i := 0; i < extra; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := m.PinSession(PinnedSession{Node: "hub", Session: fmt.Sprintf("S-%02d", i)}); err != nil {
+				t.Errorf("PinSession(S-%02d): %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(burstSizes) != extra {
+		t.Fatalf("got %d callbacks, want %d", len(burstSizes), extra)
+	}
+	for i, sz := range burstSizes {
+		if sz != 2+i+1 {
+			t.Fatalf("callback[%d] persisted len=%d, want %d (sizes=%v)", i, sz, 2+i+1, burstSizes)
+		}
+	}
+}
+
+func TestApplySnapshotBroadcastsConfigPinsAndAlerts(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	var onChangeCalls int
+	m.SetOnChange(func(string, any) error {
+		onChangeCalls++
+		return nil
+	})
+
+	_, _, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	defer unsub()
+
+	readEvent := func() StreamEvent {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			return ev
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for stream event")
+			return StreamEvent{}
+		}
+	}
+
+	// 1. Config-only change emits "config" event.
+	cfg1 := DefaultConfig()
+	cfg1.NotifyOnNewText = false
+	cfg1.CooldownSeconds = 33
+	cfg1Raw, _ := json.Marshal(cfg1)
+	m.ApplySnapshot(cfg1Raw, nil, nil)
+	ev := readEvent()
+	if ev.Type != "config" || ev.Config == nil || ev.Config.CooldownSeconds != 33 || ev.Config.NotifyOnNewText {
+		t.Fatalf("unexpected config event: %+v", ev)
+	}
+
+	// 2. Pins-only change emits "pins" event.
+	pins1Raw, _ := json.Marshal([]PinnedSession{{Node: "gpu1", Socket: "default", Session: "train"}})
+	m.ApplySnapshot(cfg1Raw, pins1Raw, nil)
+	ev = readEvent()
+	if ev.Type != "pins" || len(ev.Pins) != 1 || ev.Pins[0].Session != "train" || ev.Config != nil {
+		t.Fatalf("unexpected pins event: %+v", ev)
+	}
+
+	// 3. Combined config + pins change carries both.
+	cfg2 := cfg1
+	cfg2.CooldownSeconds = 44
+	cfg2Raw, _ := json.Marshal(cfg2)
+	pins2Raw, _ := json.Marshal([]PinnedSession{
+		{Node: "gpu1", Socket: "default", Session: "train"},
+		{Node: "hub", Socket: "default", Session: "eval"},
+	})
+	m.ApplySnapshot(cfg2Raw, pins2Raw, nil)
+	ev = readEvent()
+	if ev.Type != "pins" || len(ev.Pins) != 2 || ev.Config == nil || ev.Config.CooldownSeconds != 44 {
+		t.Fatalf("unexpected combined pins+config event: %+v", ev)
+	}
+
+	// 4. New replicated alert emits "init" with alerts, unread count, config, and pins.
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	alerts1 := []Alert{{
+		ID:          "al-rep-1",
+		Kind:        KindNeedsAttention,
+		Node:        "gpu1",
+		PaneID:      "%1",
+		SessionName: "train",
+		Body:        "Proceed?",
+		CreatedAt:   now,
+	}}
+	alerts1Raw, _ := json.Marshal(alerts1)
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts1Raw)
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 1 || len(ev.Alerts) != 1 || ev.Alerts[0].ID != "al-rep-1" || ev.Config == nil || len(ev.Pins) != 2 {
+		t.Fatalf("unexpected replicated new-alert init event: %+v", ev)
+	}
+
+	// 5. Identical snapshot does not emit redundant events.
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts1Raw)
+	select {
+	case dup := <-ch:
+		t.Fatalf("unexpected event for identical snapshot: %+v", dup)
+	default:
+	}
+
+	// 6. Remotely acked alert emits "init" updating unread count and acked state.
+	ackedAt := now.Add(time.Second)
+	alerts2 := []Alert{{
+		ID:          "al-rep-1",
+		Kind:        KindNeedsAttention,
+		Node:        "gpu1",
+		PaneID:      "%1",
+		SessionName: "train",
+		Body:        "Proceed?",
+		CreatedAt:   now,
+		Acked:       true,
+		AckedAt:     &ackedAt,
+	}}
+	alerts2Raw, _ := json.Marshal(alerts2)
+	m.ApplySnapshot(cfg2Raw, pins2Raw, alerts2Raw)
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 0 || len(ev.Alerts) != 1 || !ev.Alerts[0].Acked {
+		t.Fatalf("unexpected replicated ack init event: %+v", ev)
+	}
+
+	// 7. Remotely cleared alerts emit "init" with empty alerts slice.
+	m.ApplySnapshot(cfg2Raw, pins2Raw, []byte(`[]`))
+	ev = readEvent()
+	if ev.Type != "init" || ev.UnreadCount != 0 || len(ev.Alerts) != 0 {
+		t.Fatalf("unexpected replicated clear init event: %+v", ev)
+	}
+
+	if onChangeCalls != 0 {
+		t.Fatalf("ApplySnapshot must never invoke onChange, got %d calls", onChangeCalls)
+	}
+}
+
+func TestPublishDeduplicatesByStableID(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+	a1, ok := m.Publish(Alert{ID: "ev_same1234", Kind: KindNeedsAttention, Node: "worker", PaneID: "%1", Body: "Proceed?"})
+	if !ok || a1.ID != "ev_same1234" {
+		t.Fatalf("initial Publish failed: ok=%v alert=%+v", ok, a1)
+	}
+	if ok, err := m.Ack("ev_same1234"); err != nil || !ok {
+		t.Fatalf("Ack failed: ok=%v err=%v", ok, err)
+	}
+	// Delayed duplicate with the same stable ID must not duplicate or reset Acked.
+	dup, ok := m.Publish(Alert{ID: "ev_same1234", Kind: KindNeedsAttention, Node: "worker", PaneID: "@worker/%1", Body: "Proceed?"})
+	if ok {
+		t.Fatalf("expected duplicate alert ID to be suppressed, got %+v", dup)
+	}
+	list, unread := m.List(false, 10)
+	if len(list) != 1 || !list[0].Acked || unread != 0 {
+		t.Fatalf("unexpected alerts after dedup: len=%d unread=%d list=%+v", len(list), unread, list)
 	}
 }
