@@ -122,6 +122,16 @@ func TestParsePaneCursor(t *testing.T) {
 	if _, err := ParsePaneCursor("-1 0 1"); err == nil {
 		t.Fatalf("expected error for negative cursor_x")
 	}
+
+	full, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\n")
+	if err != nil {
+		t.Fatalf("ParsePaneCursor full modes: %v", err)
+	}
+	if full.X != 7 || full.Y != 2 || !full.Visible ||
+		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
+		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR {
+		t.Fatalf("unexpected full cursor modes: %+v", full)
+	}
 }
 
 func TestControlHubOverflowClosesSubscriber(t *testing.T) {

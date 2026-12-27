@@ -567,7 +567,7 @@ func (h *ControlHub) SubscribeAndHydrate(ctx context.Context, paneID string, lin
 			ansiFlag = " -e"
 		}
 		captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(paneID), lines)
-		cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux("#{cursor_x} #{cursor_y} #{cursor_flag}"))
+		cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux(PaneStateFormat))
 		var captureDone atomic.Bool
 		var capturedSnap string
 		_, res2, err := conn.ExecPair(ctx, captureCmd, cursorCmd, func(first cmdResult) {
@@ -650,9 +650,9 @@ func (h *ControlHub) CapturePane(ctx context.Context, target string, lines int, 
 	return h.client.CapturePane(ctx, target, lines, withANSI)
 }
 
-// CapturePaneCursor queries a pane's cursor position via Control Mode pipe, falling back to CLI.
+// CapturePaneCursor queries a pane's cursor position and terminal modes via Control Mode pipe, falling back to CLI.
 func (h *ControlHub) CapturePaneCursor(ctx context.Context, target string) (PaneCursor, error) {
-	cmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(target), QuoteTmux("#{cursor_x} #{cursor_y} #{cursor_flag}"))
+	cmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(target), QuoteTmux(PaneStateFormat))
 	if out, err := h.Exec(ctx, cmd); err == nil {
 		if cur, perr := ParsePaneCursor(out); perr == nil {
 			return cur, nil

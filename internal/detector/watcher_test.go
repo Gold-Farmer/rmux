@@ -326,3 +326,80 @@ drained:
 		t.Fatalf("after deleting ignore rule: status=%q source=%q, want needs_attention/rules", st.Status, st.Source)
 	}
 }
+
+func TestSyncTopologySchedulesLLMForNewQuietPane(t *testing.T) {
+	dir := t.TempDir()
+	fakeTmux := filepath.Join(dir, "tmux")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    list-panes)
+      printf '%%0\037work\0370\037agent\0370\037claude\037/tmp\037agent\03780\03724\0371\0371\n'
+      exit 0
+      ;;
+    capture-pane)
+      printf 'Please choose between option A and option B before I continue.\n'
+      exit 0
+      ;;
+    -C)
+      exit 0
+      ;;
+  esac
+done
+exit 0
+`
+	if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]string{
+						"content": `{"status":"needs_attention","reason":"等待选择方案 A 或 B","suggested_actions":["A","B"]}`,
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	mgr := tmux.NewServerManager(fakeTmux, "test", "")
+	clf := NewLLMClassifier(srv.URL, "test-key", "test-model", 5*time.Second)
+	w := NewWatcher(mgr, clf, nil, "", time.Second, time.Millisecond, 5*time.Millisecond, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, unsub := w.Subscribe()
+	defer unsub()
+
+	w.syncTopology(ctx, true)
+
+	// Wait for the scheduled quiet-time LLM screening to classify the newly discovered quiet pane
+	// without any Control Mode %output event.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "attention" && ev.Pane != nil && ev.Pane.PaneID == "test:%0" && ev.Pane.Source == "llm" {
+				if llmCalls.Load() != 1 {
+					t.Fatalf("llmCalls = %d, want 1", llmCalls.Load())
+				}
+				return
+			}
+		case <-deadline:
+			w.mu.RLock()
+			tr := w.trackers["test:%0"]
+			var st PaneState
+			if tr != nil {
+				st = tr.state
+			}
+			w.mu.RUnlock()
+			t.Fatalf("timed out waiting for LLM attention event on newly discovered quiet pane (calls=%d state=%+v)", llmCalls.Load(), st)
+		}
+	}
+}

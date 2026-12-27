@@ -304,6 +304,7 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 	seen := make(map[string]bool, len(panes))
 	sessionsBySocket := make(map[string]map[string]bool)
 	var toInspect []string
+	var newPanes []string
 	changed := false
 
 	w.mu.Lock()
@@ -332,6 +333,7 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 			}
 			w.trackers[p.PaneID] = tr
 			toInspect = append(toInspect, p.PaneID)
+			newPanes = append(newPanes, p.PaneID)
 			changed = true
 		} else {
 			cmdChanged := tr.state.CurrentCommand != p.CurrentCommand
@@ -384,6 +386,30 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 	// Inspect only newly discovered or state-transitioned panes (not all panes!)
 	for _, paneID := range toInspect {
 		w.inspectPane(ctx, paneID, initial)
+	}
+
+	// Schedule quiet-time LLM screening for newly discovered panes so panes already
+	// blocked on ambiguous prompts at startup/discovery are classified without waiting
+	// for further terminal output.
+	if w.llm != nil && len(newPanes) > 0 {
+		w.mu.Lock()
+		for _, paneID := range newPanes {
+			tr, ok := w.trackers[paneID]
+			if !ok || tr.contentHash == "" || isCustomRuleSource(tr.state.Source) || tr.llmTimer != nil {
+				continue
+			}
+			delay := w.llmDelay - time.Since(tr.lastChangedAt)
+			if delay < 0 {
+				delay = 0
+			}
+			id := paneID
+			tr.llmTimer = time.AfterFunc(delay, func() {
+				if ctx.Err() == nil {
+					w.maybeTriggerLLM(ctx, id)
+				}
+			})
+		}
+		w.mu.Unlock()
 	}
 
 	if changed {

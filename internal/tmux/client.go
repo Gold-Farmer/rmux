@@ -142,16 +142,46 @@ func (c *Client) ListPanes(ctx context.Context) ([]Pane, error) {
 	return ParsePanes(out), nil
 }
 
-// PaneCursor holds a pane's 0-based cursor coordinates and visibility flag.
+// PaneStateFormat is the tmux format string for cursor position and terminal input modes.
+var PaneStateFormat = strings.Join([]string{
+	"#{cursor_x}",
+	"#{cursor_y}",
+	"#{cursor_flag}",
+	"#{keypad_cursor_flag}",
+	"#{keypad_flag}",
+	"#{bracket_paste_flag}",
+	"#{mouse_standard_flag}",
+	"#{mouse_button_flag}",
+	"#{mouse_all_flag}",
+	"#{mouse_utf8_flag}",
+	"#{mouse_sgr_flag}",
+}, ListPanesSep)
+
+// PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, and input modes.
 type PaneCursor struct {
-	X       int
-	Y       int
-	Visible bool
+	X              int
+	Y              int
+	Visible        bool
+	KeypadCursor   bool
+	KeypadApp      bool
+	BracketedPaste bool
+	MouseStandard  bool
+	MouseButton    bool
+	MouseAll       bool
+	MouseUTF8      bool
+	MouseSGR       bool
 }
 
-// ParsePaneCursor parses output produced by "display-message -p #{cursor_x} #{cursor_y} #{cursor_flag}".
+// ParsePaneCursor parses output produced by PaneStateFormat or the legacy
+// "display-message -p #{cursor_x} #{cursor_y} #{cursor_flag}" format.
 func ParsePaneCursor(out string) (PaneCursor, error) {
-	fields := strings.Fields(out)
+	trimmed := strings.TrimRight(out, "\r\n")
+	var fields []string
+	if strings.Contains(trimmed, ListPanesSep) {
+		fields = strings.Split(trimmed, ListPanesSep)
+	} else {
+		fields = strings.Fields(trimmed)
+	}
 	if len(fields) < 3 {
 		return PaneCursor{}, fmt.Errorf("unexpected cursor format %q", strings.TrimSpace(out))
 	}
@@ -163,10 +193,21 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 	if err != nil || y < 0 {
 		return PaneCursor{}, fmt.Errorf("invalid cursor_y %q", fields[1])
 	}
+	flag := func(idx int) bool {
+		return idx < len(fields) && fields[idx] == "1"
+	}
 	return PaneCursor{
-		X:       x,
-		Y:       y,
-		Visible: fields[2] != "0",
+		X:              x,
+		Y:              y,
+		Visible:        fields[2] != "0",
+		KeypadCursor:   flag(3),
+		KeypadApp:      flag(4),
+		BracketedPaste: flag(5),
+		MouseStandard:  flag(6),
+		MouseButton:    flag(7),
+		MouseAll:       flag(8),
+		MouseUTF8:      flag(9),
+		MouseSGR:       flag(10),
 	}, nil
 }
 
@@ -186,9 +227,9 @@ func (c *Client) CapturePane(ctx context.Context, target string, lines int, with
 	return strings.TrimSuffix(out, "\n"), nil
 }
 
-// CapturePaneCursor queries a pane's 0-based cursor coordinates and visibility flag.
+// CapturePaneCursor queries a pane's 0-based cursor coordinates, visibility flag, and input modes.
 func (c *Client) CapturePaneCursor(ctx context.Context, target string) (PaneCursor, error) {
-	out, stderr, err := c.run(ctx, "display-message", "-p", "-t", target, "#{cursor_x} #{cursor_y} #{cursor_flag}")
+	out, stderr, err := c.run(ctx, "display-message", "-p", "-t", target, PaneStateFormat)
 	if err != nil {
 		return PaneCursor{}, fmt.Errorf("tmux display-message cursor %s: %w (%s)", target, err, strings.TrimSpace(stderr))
 	}

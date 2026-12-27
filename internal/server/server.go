@@ -449,6 +449,37 @@ func formatHydration(snap string, cursor *tmux.PaneCursor) string {
 		} else {
 			b.WriteString("\x1b[?25l")
 		}
+		if cursor.KeypadCursor {
+			b.WriteString("\x1b[?1h")
+		} else {
+			b.WriteString("\x1b[?1l")
+		}
+		if cursor.KeypadApp {
+			b.WriteString("\x1b=")
+		} else {
+			b.WriteString("\x1b>")
+		}
+		if cursor.BracketedPaste {
+			b.WriteString("\x1b[?2004h")
+		} else {
+			b.WriteString("\x1b[?2004l")
+		}
+		// Reset mouse tracking/encoding modes before re-enabling active pane modes.
+		b.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l")
+		switch {
+		case cursor.MouseAll:
+			b.WriteString("\x1b[?1003h")
+		case cursor.MouseButton:
+			b.WriteString("\x1b[?1002h")
+		case cursor.MouseStandard:
+			b.WriteString("\x1b[?1000h")
+		}
+		if cursor.MouseUTF8 {
+			b.WriteString("\x1b[?1005h")
+		}
+		if cursor.MouseSGR {
+			b.WriteString("\x1b[?1006h")
+		}
 	}
 	return b.String()
 }
