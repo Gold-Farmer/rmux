@@ -91,15 +91,18 @@ type localWatcher interface {
 	Subscribe() (chan detector.Event, func())
 }
 
+const defaultTerminalPingInterval = 25 * time.Second
+
 // Aggregator combines local watcher panes with any number of remote rtd peers
 // into a single unified view and transparently proxies terminal/API calls.
 type Aggregator struct {
-	localName  string
-	watcher    localWatcher
-	peersFile  string
-	httpClient    *http.Client
-	forwardClient *http.Client
-	wsDialer      *websocket.Dialer
+	localName            string
+	watcher              localWatcher
+	peersFile            string
+	httpClient           *http.Client
+	forwardClient        *http.Client
+	wsDialer             *websocket.Dialer
+	terminalPingInterval time.Duration
 
 	mu              sync.RWMutex
 	localLLMEnabled bool
@@ -146,8 +149,9 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 			Timeout:   0,
 			Transport: transport,
 		},
-		wsDialer:  &dialer,
-		peers:     make(map[string]*peerRuntime),
+		wsDialer:             &dialer,
+		terminalPingInterval: defaultTerminalPingInterval,
+		peers:                make(map[string]*peerRuntime),
 		subs:      make(map[chan HubEvent]struct{}),
 		localSubs: make(map[chan HubEvent]struct{}),
 	}
@@ -761,17 +765,28 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 	}
 	defer clientConn.Close()
 
+	var clientWriteMu sync.Mutex
+	writeClient := func(mt int, data []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		_ = clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return clientConn.WriteMessage(mt, data)
+	}
+
 	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 
 	// peer -> client
 	go func() {
+		defer wg.Done()
 		defer func() { done <- struct{}{} }()
 		for {
 			mt, data, err := peerConn.ReadMessage()
 			if err != nil {
 				return
 			}
-			if err := clientConn.WriteMessage(mt, data); err != nil {
+			if err := writeClient(mt, data); err != nil {
 				return
 			}
 		}
@@ -779,6 +794,7 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 
 	// client -> peer
 	go func() {
+		defer wg.Done()
 		defer func() { done <- struct{}{} }()
 		for {
 			mt, data, err := clientConn.ReadMessage()
@@ -791,7 +807,29 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 		}
 	}()
 
-	<-done
+	defer func() {
+		_ = peerConn.Close()
+		_ = clientConn.Close()
+		wg.Wait()
+	}()
+
+	interval := a.terminalPingInterval
+	if interval <= 0 {
+		interval = defaultTerminalPingInterval
+	}
+	pingTicker := time.NewTicker(interval)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-done:
+			return
+		case <-pingTicker.C:
+			if err := writeClient(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func toWSURL(baseURL, pathAndQuery, token string) (string, error) {

@@ -729,3 +729,103 @@ func TestForwardHTTPAnalyzeTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("expected non-analyze request to time out via httpClient (502), got status=%d err=%v", status, err)
 	}
 }
+
+func TestProxyTerminalWSSendsClientPing(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	// Idle worker terminal that echoes any data back but emits no unsolicited output or pings.
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			mt, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(mt, data); err != nil {
+				return
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.terminalPingInterval = 25 * time.Millisecond
+	agg.peers["gpu1"] = &peerRuntime{
+		cfg: PeerConfig{Name: "gpu1", BaseURL: workerSrv.URL},
+	}
+
+	proxyDone := make(chan struct{})
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(proxyDone)
+		agg.ProxyTerminalWS(w, r, upgrader, "gpu1", "%1")
+	}))
+	defer hubSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/terminal?target=%40gpu1%3A%251"
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial proxy terminal: %v", err)
+	}
+
+	pingCh := make(chan struct{}, 8)
+	dataCh := make(chan string, 4)
+	defaultPing := clientConn.PingHandler()
+	clientConn.SetPingHandler(func(appData string) error {
+		select {
+		case pingCh <- struct{}{}:
+		default:
+		}
+		return defaultPing(appData)
+	})
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			_, data, err := clientConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			dataCh <- string(data)
+		}
+	}()
+
+	// Verify at least 2 browser-facing ping frames arrive while idle.
+	deadline := time.After(1 * time.Second)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-pingCh:
+		case <-deadline:
+			_ = clientConn.Close()
+			t.Fatalf("timed out waiting for ping %d from ProxyTerminalWS", i+1)
+		}
+	}
+
+	// Verify bidirectional data still works concurrently with ping heartbeats.
+	if err := clientConn.WriteMessage(websocket.BinaryMessage, []byte("hi")); err != nil {
+		_ = clientConn.Close()
+		t.Fatalf("write to proxy terminal: %v", err)
+	}
+	select {
+	case got := <-dataCh:
+		if got != "hi" {
+			_ = clientConn.Close()
+			t.Fatalf("echoed payload = %q, want %q", got, "hi")
+		}
+	case <-time.After(1 * time.Second):
+		_ = clientConn.Close()
+		t.Fatalf("timed out waiting for echoed payload")
+	}
+
+	_ = clientConn.Close()
+	select {
+	case <-proxyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ProxyTerminalWS did not shut down cleanly after client close")
+	}
+	<-readerDone
+}
