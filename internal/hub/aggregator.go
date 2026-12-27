@@ -63,19 +63,25 @@ type peerRuntime struct {
 	panes      []AggregatedPane
 }
 
+type localWatcher interface {
+	Snapshot() []detector.PaneState
+	Subscribe() (chan detector.Event, func())
+}
+
 // Aggregator combines local watcher panes with any number of remote rtd peers
 // into a single unified view and transparently proxies terminal/API calls.
 type Aggregator struct {
 	localName  string
-	watcher    *detector.Watcher
+	watcher    localWatcher
 	peersFile  string
 	httpClient *http.Client
 	wsDialer   *websocket.Dialer
 
-	mu    sync.RWMutex
-	peers map[string]*peerRuntime
-	subs  map[chan HubEvent]struct{}
-	ctx   context.Context
+	mu        sync.RWMutex
+	peers     map[string]*peerRuntime
+	subs      map[chan HubEvent]struct{}
+	localSubs map[chan HubEvent]struct{}
+	ctx       context.Context
 }
 
 func NewAggregator(localName string, watcher *detector.Watcher, peersFile string, clientTLS *tls.Config) *Aggregator {
@@ -98,9 +104,10 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 			Timeout:   15 * time.Second,
 			Transport: transport,
 		},
-		wsDialer: &dialer,
-		peers:    make(map[string]*peerRuntime),
-		subs:     make(map[chan HubEvent]struct{}),
+		wsDialer:  &dialer,
+		peers:     make(map[string]*peerRuntime),
+		subs:      make(map[chan HubEvent]struct{}),
+		localSubs: make(map[chan HubEvent]struct{}),
 	}
 }
 
@@ -150,21 +157,30 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 					Timestamp: ev.Timestamp,
 					Panes:     a.Snapshot(),
 				})
+				a.broadcastLocal(HubEvent{
+					Type:      "snapshot",
+					Timestamp: ev.Timestamp,
+					Panes:     a.LocalSnapshot(),
+				})
 			case "attention":
 				if ev.Pane != nil {
 					ap := AggregatedPane{PaneState: *ev.Pane, Node: a.localName}
-					a.broadcast(HubEvent{
+					hubEv := HubEvent{
 						Type:      "attention",
 						Timestamp: ev.Timestamp,
 						Pane:      &ap,
-					})
+					}
+					a.broadcast(hubEv)
+					a.broadcastLocal(hubEv)
 				}
 			case "auto_handled":
-				a.broadcast(HubEvent{
+				hubEv := HubEvent{
 					Type:      "auto_handled",
 					Timestamp: ev.Timestamp,
 					Message:   "[" + a.localName + "] " + ev.Message,
-				})
+				}
+				a.broadcast(hubEv)
+				a.broadcastLocal(hubEv)
 			}
 		}
 	}
@@ -379,7 +395,7 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		a.mu.Unlock()
 	}
 
-	wsURL, err := toWSURL(rt.cfg.BaseURL, "/ws/events", rt.cfg.Token)
+	wsURL, err := toWSURL(rt.cfg.BaseURL, "/ws/events?scope=local", rt.cfg.Token)
 	if err != nil {
 		return err
 	}
@@ -407,7 +423,7 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		if err != nil {
 			return err
 		}
-		var ev detector.Event
+		var ev HubEvent
 		if err := json.Unmarshal(msg, &ev); err != nil {
 			continue
 		}
@@ -417,7 +433,10 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		case "snapshot":
 			mapped := make([]AggregatedPane, 0, len(ev.Panes))
 			for _, p := range ev.Panes {
-				mapped = append(mapped, a.qualifyPeerPane(rt.cfg.Name, p))
+				if isRemoteAggregatedPane(p) {
+					continue
+				}
+				mapped = append(mapped, a.qualifyPeerPane(rt.cfg.Name, p.PaneState))
 			}
 			a.mu.Lock()
 			rt.panes = mapped
@@ -430,8 +449,8 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				Panes:     a.Snapshot(),
 			})
 		case "attention":
-			if ev.Pane != nil {
-				ap := a.qualifyPeerPane(rt.cfg.Name, *ev.Pane)
+			if ev.Pane != nil && !isRemoteAggregatedPane(*ev.Pane) {
+				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState)
 				a.broadcast(HubEvent{
 					Type:      "attention",
 					Timestamp: now,
@@ -446,6 +465,11 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			})
 		}
 	}
+}
+
+func isRemoteAggregatedPane(p AggregatedPane) bool {
+	_, _, isRemote := SplitNodePaneID(p.PaneID)
+	return isRemote
 }
 
 func (a *Aggregator) qualifyPeerPane(peerName string, p detector.PaneState) AggregatedPane {
@@ -477,16 +501,23 @@ func (a *Aggregator) fetchPeerHostname(ctx context.Context, cfg PeerConfig) (str
 	return h.Hostname, nil
 }
 
-// Snapshot returns the unified, urgency-sorted pane list across local + all connected remote peers.
-func (a *Aggregator) Snapshot() []AggregatedPane {
+// LocalSnapshot returns only local watcher panes, sorted by urgency.
+func (a *Aggregator) LocalSnapshot() []AggregatedPane {
 	local := a.watcher.Snapshot()
-	out := make([]AggregatedPane, 0, len(local)+16)
+	out := make([]AggregatedPane, 0, len(local))
 	for _, p := range local {
 		out = append(out, AggregatedPane{
 			PaneState: p,
 			Node:      a.localName,
 		})
 	}
+	sortPanes(out)
+	return out
+}
+
+// Snapshot returns the unified, urgency-sorted pane list across local + all connected remote peers.
+func (a *Aggregator) Snapshot() []AggregatedPane {
+	out := a.LocalSnapshot()
 
 	a.mu.RLock()
 	for _, rt := range a.peers {
@@ -496,6 +527,11 @@ func (a *Aggregator) Snapshot() []AggregatedPane {
 	}
 	a.mu.RUnlock()
 
+	sortPanes(out)
+	return out
+}
+
+func sortPanes(out []AggregatedPane) {
 	sort.Slice(out, func(i, j int) bool {
 		pi := statusPriority(out[i].Status)
 		pj := statusPriority(out[j].Status)
@@ -513,7 +549,6 @@ func (a *Aggregator) Snapshot() []AggregatedPane {
 		}
 		return out[i].PaneIndex < out[j].PaneIndex
 	})
-	return out
 }
 
 func statusPriority(s detector.Status) int {
@@ -541,10 +576,32 @@ func (a *Aggregator) Subscribe() (chan HubEvent, func()) {
 	}
 }
 
+func (a *Aggregator) SubscribeLocal() (chan HubEvent, func()) {
+	ch := make(chan HubEvent, 32)
+	a.mu.Lock()
+	a.localSubs[ch] = struct{}{}
+	a.mu.Unlock()
+	return ch, func() {
+		a.mu.Lock()
+		delete(a.localSubs, ch)
+		a.mu.Unlock()
+	}
+}
+
 func (a *Aggregator) broadcast(ev HubEvent) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	for ch := range a.subs {
+	broadcastTo(a.subs, ev)
+}
+
+func (a *Aggregator) broadcastLocal(ev HubEvent) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	broadcastTo(a.localSubs, ev)
+}
+
+func broadcastTo(subs map[chan HubEvent]struct{}, ev HubEvent) {
+	for ch := range subs {
 		select {
 		case ch <- ev:
 		default:

@@ -239,18 +239,25 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Node    string `json:"node"`
-		Socket  string `json:"socket"`
+		Node    string `json:"node,omitempty"`
+		Socket  string `json:"socket,omitempty"`
 		Name    string `json:"name"`
-		Dir     string `json:"dir"`
-		Command string `json:"command"`
+		Dir     string `json:"dir,omitempty"`
+		Command string `json:"command,omitempty"`
 	}
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	if req.Node != "" && req.Node != s.hostname {
-		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), req.Node, http.MethodPost, "/api/sessions", rawBody)
+		peerName := req.Node
+		req.Node = ""
+		forwardBody, err := json.Marshal(req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode request failed"})
+			return
+		}
+		status, respBytes, ferr := s.hub.ForwardHTTP(r.Context(), peerName, http.MethodPost, "/api/sessions", forwardBody)
 		if ferr != nil {
 			writeJSON(w, status, map[string]string{"error": ferr.Error()})
 			return
@@ -488,13 +495,24 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	ch, cancel := s.hub.Subscribe()
+	var (
+		ch     chan hub.HubEvent
+		cancel func()
+		panes  []hub.AggregatedPane
+	)
+	if r.URL.Query().Get("scope") == "local" {
+		ch, cancel = s.hub.SubscribeLocal()
+		panes = s.hub.LocalSnapshot()
+	} else {
+		ch, cancel = s.hub.Subscribe()
+		panes = s.hub.Snapshot()
+	}
 	defer cancel()
 
 	initEvent := hub.HubEvent{
 		Type:      "snapshot",
 		Timestamp: time.Now(),
-		Panes:     s.hub.Snapshot(),
+		Panes:     panes,
 	}
 	if err := conn.WriteJSON(initEvent); err != nil {
 		return

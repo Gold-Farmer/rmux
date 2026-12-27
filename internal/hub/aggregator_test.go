@@ -1,8 +1,18 @@
 package hub
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/Gold-Farmer/rmux/internal/detector"
+	"github.com/Gold-Farmer/rmux/internal/tmux"
+	"github.com/gorilla/websocket"
 )
 
 func TestParsePeersFlag(t *testing.T) {
@@ -68,5 +78,336 @@ func TestResolveRemotePeerURL(t *testing.T) {
 	u2, err := ResolveRemotePeerURL(RegisterRequest{Name: "gpu1", BaseURL: "https://gpu1.ts.net/"}, "10.0.0.1:1234")
 	if err != nil || u2 != "https://gpu1.ts.net" {
 		t.Fatalf("got (%q, %v)", u2, err)
+	}
+}
+
+type fakeLocalWatcher struct {
+	mu    sync.RWMutex
+	panes []detector.PaneState
+	subs  map[chan detector.Event]struct{}
+}
+
+func newFakeLocalWatcher(panes ...detector.PaneState) *fakeLocalWatcher {
+	return &fakeLocalWatcher{
+		panes: panes,
+		subs:  make(map[chan detector.Event]struct{}),
+	}
+}
+
+func (f *fakeLocalWatcher) Snapshot() []detector.PaneState {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make([]detector.PaneState, len(f.panes))
+	copy(out, f.panes)
+	return out
+}
+
+func (f *fakeLocalWatcher) Subscribe() (chan detector.Event, func()) {
+	ch := make(chan detector.Event, 16)
+	f.mu.Lock()
+	f.subs[ch] = struct{}{}
+	f.mu.Unlock()
+	return ch, func() {
+		f.mu.Lock()
+		delete(f.subs, ch)
+		f.mu.Unlock()
+	}
+}
+
+func (f *fakeLocalWatcher) Emit(ev detector.Event) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for ch := range f.subs {
+		ch <- ev
+	}
+}
+
+func newTestPeerServer(t *testing.T, agg *Aggregator, hostname string) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"hostname": hostname})
+	})
+	mux.HandleFunc("GET /ws/events", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var (
+			ch     chan HubEvent
+			cancel func()
+			panes  []AggregatedPane
+		)
+		if r.URL.Query().Get("scope") == "local" {
+			ch, cancel = agg.SubscribeLocal()
+			panes = agg.LocalSnapshot()
+		} else {
+			ch, cancel = agg.Subscribe()
+			panes = agg.Snapshot()
+		}
+		defer cancel()
+
+		if err := conn.WriteJSON(HubEvent{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     panes,
+		}); err != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		for {
+			select {
+			case <-done:
+				return
+			case ev := <-ch:
+				if err := conn.WriteJSON(ev); err != nil {
+					return
+				}
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestBidirectionalPeeringNoFeedbackLoop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	wA := newFakeLocalWatcher(detector.PaneState{
+		Pane:   tmux.Pane{PaneID: "%0", SessionName: "dev", Target: "dev:0.0"},
+		Status: detector.StatusIdle,
+	})
+	wB := newFakeLocalWatcher(detector.PaneState{
+		Pane:   tmux.Pane{PaneID: "%1", SessionName: "work", Target: "work:0.0"},
+		Status: detector.StatusRunning,
+	})
+
+	aggA := NewAggregator("node-a", nil, "", nil)
+	aggA.watcher = wA
+	aggB := NewAggregator("node-b", nil, "", nil)
+	aggB.watcher = wB
+
+	if err := aggA.Start(ctx, nil); err != nil {
+		t.Fatalf("aggA.Start: %v", err)
+	}
+	if err := aggB.Start(ctx, nil); err != nil {
+		t.Fatalf("aggB.Start: %v", err)
+	}
+
+	srvA := newTestPeerServer(t, aggA, "node-a")
+	srvB := newTestPeerServer(t, aggB, "node-b")
+
+	subA, cancelSubA := aggA.Subscribe()
+	defer cancelSubA()
+	localSubA, cancelLocalSubA := aggA.SubscribeLocal()
+	defer cancelLocalSubA()
+	subB, cancelSubB := aggB.Subscribe()
+	defer cancelSubB()
+
+	if err := aggA.UpsertPeer(PeerConfig{Name: "node-b", BaseURL: srvB.URL}, false); err != nil {
+		t.Fatalf("aggA.UpsertPeer: %v", err)
+	}
+	if err := aggB.UpsertPeer(PeerConfig{Name: "node-a", BaseURL: srvA.URL}, false); err != nil {
+		t.Fatalf("aggB.UpsertPeer: %v", err)
+	}
+
+	waitForFullSnapshot := func(name string, ch chan HubEvent) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Type == "snapshot" && len(ev.Panes) == 2 {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for initial 2-pane snapshot on %s", name)
+			}
+		}
+	}
+
+	waitForFullSnapshot("node-a", subA)
+	waitForFullSnapshot("node-b", subB)
+
+	// Drain any remaining buffered events from initial handshake.
+	drain := func(ch chan HubEvent) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	drain(subA)
+	drain(localSubA)
+	drain(subB)
+
+	// Emit one local snapshot, one attention, and one auto_handled event on node-a.
+	p0 := wA.Snapshot()[0]
+	wA.Emit(detector.Event{Type: "snapshot", Timestamp: time.Now(), Panes: []detector.PaneState{p0}})
+	wA.Emit(detector.Event{Type: "attention", Timestamp: time.Now(), Pane: &p0})
+	wA.Emit(detector.Event{Type: "auto_handled", Timestamp: time.Now(), Message: "approved"})
+
+	// Wait briefly to confirm events propagate once and do not amplify in a cycle.
+	time.Sleep(200 * time.Millisecond)
+
+	assertTwoPanes := func(name string, panes []AggregatedPane, wantLocal, wantRemote string) {
+		t.Helper()
+		if len(panes) != 2 {
+			t.Fatalf("%s snapshot has %d panes, want 2: %+v", name, len(panes), panes)
+		}
+		ids := map[string]bool{}
+		for _, p := range panes {
+			if strings.Count(p.PaneID, "@") > 1 {
+				t.Fatalf("%s has cyclically prefixed pane ID %q", name, p.PaneID)
+			}
+			ids[p.PaneID] = true
+		}
+		if !ids[wantLocal] || !ids[wantRemote] {
+			t.Fatalf("%s pane IDs = %v, want {%q, %q}", name, ids, wantLocal, wantRemote)
+		}
+	}
+
+	assertTwoPanes("node-a", aggA.Snapshot(), "%0", "@node-b:%1")
+	assertTwoPanes("node-b", aggB.Snapshot(), "%1", "@node-a:%0")
+
+	countEvents := func(ch chan HubEvent) map[string]int {
+		counts := map[string]int{}
+		for {
+			select {
+			case ev := <-ch:
+				counts[ev.Type]++
+			default:
+				return counts
+			}
+		}
+	}
+
+	countsLocalA := countEvents(localSubA)
+	countsA := countEvents(subA)
+	countsB := countEvents(subB)
+
+	if countsLocalA["snapshot"] != 1 || countsLocalA["attention"] != 1 || countsLocalA["auto_handled"] != 1 {
+		t.Fatalf("unexpected localSubA counts: %v", countsLocalA)
+	}
+	if countsA["snapshot"] != 1 || countsA["attention"] != 1 || countsA["auto_handled"] != 1 {
+		t.Fatalf("unexpected subA counts: %v", countsA)
+	}
+	if countsB["snapshot"] != 1 || countsB["attention"] != 1 || countsB["auto_handled"] != 1 {
+		t.Fatalf("unexpected subB counts: %v", countsB)
+	}
+}
+
+func TestPeerSkipsAlreadyRemotePanes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scopeCh := make(chan string, 1)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "node-b"})
+		case "/ws/events":
+			select {
+			case scopeCh <- r.URL.Query().Get("scope"):
+			default:
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			// Simulate a legacy/misbehaving peer that ignores scope=local and echoes a remote pane.
+			_ = conn.WriteJSON(HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes: []AggregatedPane{
+					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "%1", SessionName: "work", Target: "work:0.0"}}, Node: "node-b"},
+					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "dev", Target: "node-a/dev:0.0"}}, Node: "node-a"},
+				},
+			})
+			_ = conn.WriteJSON(HubEvent{
+				Type:      "attention",
+				Timestamp: time.Now(),
+				Pane: &AggregatedPane{
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "dev", Target: "node-a/dev:0.0"}},
+					Node:      "node-a",
+				},
+			})
+			_ = conn.WriteJSON(HubEvent{
+				Type:      "attention",
+				Timestamp: time.Now(),
+				Pane: &AggregatedPane{
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "%1", SessionName: "work", Target: "work:0.0"}},
+					Node:      "node-b",
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	agg := NewAggregator("node-a", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+	sub, cancelSub := agg.Subscribe()
+	defer cancelSub()
+
+	if err := agg.UpsertPeer(PeerConfig{Name: "node-b", BaseURL: srv.URL}, false); err != nil {
+		t.Fatalf("UpsertPeer: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var attentions []string
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-sub:
+			if ev.Type == "attention" && ev.Pane != nil {
+				attentions = append(attentions, ev.Pane.PaneID)
+			}
+		default:
+			if len(agg.Snapshot()) == 1 && len(attentions) == 1 {
+				goto done
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+done:
+	select {
+	case gotScope := <-scopeCh:
+		if gotScope != "local" {
+			t.Fatalf("peer subscribed with scope=%q, want \"local\"", gotScope)
+		}
+	default:
+		t.Fatalf("peer did not connect to /ws/events")
+	}
+	panes := agg.Snapshot()
+	if len(panes) != 1 || panes[0].PaneID != "@node-b:%1" {
+		t.Fatalf("unexpected panes: %+v", panes)
+	}
+	if len(attentions) != 1 || attentions[0] != "@node-b:%1" {
+		t.Fatalf("unexpected attentions: %v", attentions)
 	}
 }
