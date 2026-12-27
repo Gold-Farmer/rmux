@@ -928,4 +928,41 @@ func TestPinsAPISyncsOverWSAlerts(t *testing.T) {
 	if strings.Contains(string(rawAlert), `"pins"`) {
 		t.Fatalf("ws alert json = %s, must omit \"pins\"", string(rawAlert))
 	}
+
+	// Whitespace-padded session names must survive /api/pins round-trip unchanged.
+	wsReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/pins", strings.NewReader(`{"session":" spaced "}`))
+	wsReq.Header.Set("Authorization", "Bearer "+token)
+	wsReq.Header.Set("Content-Type", "application/json")
+	wsResp, err := http.DefaultClient.Do(wsReq)
+	if err != nil || wsResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/pins spaced status=%v err=%v", wsResp, err)
+	}
+	var spacedPinResp struct {
+		Pins []notify.PinnedSession `json:"pins"`
+	}
+	if err := json.NewDecoder(wsResp.Body).Decode(&spacedPinResp); err != nil {
+		_ = wsResp.Body.Close()
+		t.Fatalf("decode spaced pin response: %v", err)
+	}
+	_ = wsResp.Body.Close()
+	if len(spacedPinResp.Pins) != 1 || spacedPinResp.Pins[0].Session != " spaced " {
+		t.Fatalf("spaced pin response = %+v, want session %q", spacedPinResp.Pins, " spaced ")
+	}
+	unpinSpacedReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/pins?session="+url.QueryEscape(" spaced "), nil)
+	unpinSpacedReq.Header.Set("Authorization", "Bearer "+token)
+	unpinSpacedResp, err := http.DefaultClient.Do(unpinSpacedReq)
+	if err != nil || unpinSpacedResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/pins spaced status=%v err=%v", unpinSpacedResp, err)
+	}
+	var spacedUnpinResp struct {
+		Pins []notify.PinnedSession `json:"pins"`
+	}
+	if err := json.NewDecoder(unpinSpacedResp.Body).Decode(&spacedUnpinResp); err != nil {
+		_ = unpinSpacedResp.Body.Close()
+		t.Fatalf("decode spaced unpin response: %v", err)
+	}
+	_ = unpinSpacedResp.Body.Close()
+	if len(spacedUnpinResp.Pins) != 0 {
+		t.Fatalf("spaced unpin response = %+v, want empty", spacedUnpinResp.Pins)
+	}
 }

@@ -457,6 +457,65 @@ func TestPinSessionPersistenceAndBroadcast(t *testing.T) {
 	}
 }
 
+func TestPinSessionPreservesExactSessionWhitespace(t *testing.T) {
+	pinsFile := filepath.Join(t.TempDir(), "rtd", "pins.json")
+	m, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+
+	// Blank / whitespace-only session names must still be rejected.
+	if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "   \t"}); err == nil {
+		t.Fatalf("expected PinSession to reject whitespace-only session name")
+	}
+	if _, err := m.UnpinSession("hub", "default", "   \t"); err == nil {
+		t.Fatalf("expected UnpinSession to reject whitespace-only session name")
+	}
+
+	// Pinning " agent" and "agent" must store distinct exact identities.
+	if _, err := m.PinSession(PinnedSession{Node: "hub", Session: " agent"}); err != nil {
+		t.Fatalf("PinSession(\" agent\"): %v", err)
+	}
+	pins, err := m.PinSession(PinnedSession{Node: "hub", Session: "agent"})
+	if err != nil {
+		t.Fatalf("PinSession(\"agent\"): %v", err)
+	}
+	if len(pins) != 2 || pins[0].Session != " agent" || pins[1].Session != "agent" {
+		t.Fatalf("pins after distinct whitespace pin = %+v, want [\" agent\", \"agent\"]", pins)
+	}
+
+	// Reload from disk preserves exact whitespace names without deduplicating them.
+	m2, err := NewManagerWithPins(50, "", pinsFile)
+	if err != nil {
+		t.Fatalf("reload NewManagerWithPins: %v", err)
+	}
+	reloaded := m2.ListPins()
+	if len(reloaded) != 2 || reloaded[0].Session != " agent" || reloaded[1].Session != "agent" {
+		t.Fatalf("reloaded pins = %+v, want [\" agent\", \"agent\"]", reloaded)
+	}
+
+	// Unpinning " agent" removes only " agent" and leaves "agent".
+	after, err := m.UnpinSession("hub", "default", " agent")
+	if err != nil {
+		t.Fatalf("UnpinSession(\" agent\"): %v", err)
+	}
+	if len(after) != 1 || after[0].Session != "agent" {
+		t.Fatalf("pins after unpinning \" agent\" = %+v, want [\"agent\"]", after)
+	}
+
+	// Trailing whitespace is also distinct from the trimmed name.
+	if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "agent "}); err != nil {
+		t.Fatalf("PinSession(\"agent \"): %v", err)
+	}
+	after, err = m.UnpinSession("hub", "default", "agent")
+	if err != nil {
+		t.Fatalf("UnpinSession(\"agent\"): %v", err)
+	}
+	if len(after) != 1 || after[0].Session != "agent " {
+		t.Fatalf("pins after unpinning \"agent\" = %+v, want [\"agent \"]", after)
+	}
+}
+
 func TestStreamEventMarshalPins(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 

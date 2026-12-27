@@ -183,8 +183,7 @@ func normalizePin(p PinnedSession) (PinnedSession, bool) {
 	if p.Socket == "" {
 		p.Socket = "default"
 	}
-	p.Session = strings.TrimSpace(p.Session)
-	if p.Session == "" {
+	if strings.TrimSpace(p.Session) == "" {
 		return PinnedSession{}, false
 	}
 	return p, true
@@ -195,7 +194,7 @@ func pinKey(node, socket, session string) string {
 	if s == "" {
 		s = "default"
 	}
-	return strings.TrimSpace(node) + "\x00" + s + "\x00" + strings.TrimSpace(session)
+	return strings.TrimSpace(node) + "\x00" + s + "\x00" + session
 }
 
 func (m *Manager) persistPinsLocked(pins []PinnedSession) error {
@@ -262,8 +261,7 @@ func (m *Manager) PinSession(p PinnedSession) ([]PinnedSession, error) {
 }
 
 func (m *Manager) UnpinSession(node, socket, session string) ([]PinnedSession, error) {
-	session = strings.TrimSpace(session)
-	if session == "" {
+	if strings.TrimSpace(session) == "" {
 		return nil, fmt.Errorf("session name is required")
 	}
 	key := pinKey(node, socket, session)
