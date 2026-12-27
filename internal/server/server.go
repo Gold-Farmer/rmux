@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -358,11 +359,17 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteMessage(websocket.BinaryMessage, data)
 	}
 
-	// 1. Hydrate current visible screen + recent scrollback with ANSI colors
-	if snap, err := s.mgr.CapturePane(r.Context(), paneID, 150, true); err == nil && snap != "" {
-		hydrated := strings.ReplaceAll(strings.TrimRight(snap, "\n"), "\n", "\r\n") + "\r\n"
-		if err := writeBin([]byte(hydrated)); err != nil {
-			return
+	// 1. Hydrate current visible screen + recent scrollback with ANSI colors and restore cursor
+	snap, snapErr := s.mgr.CapturePane(r.Context(), paneID, 150, true)
+	var cursor *tmux.PaneCursor
+	if cur, curErr := s.mgr.CapturePaneCursor(r.Context(), paneID); curErr == nil {
+		cursor = &cur
+	}
+	if snapErr == nil {
+		if hydrated := formatHydration(snap, cursor); hydrated != "" {
+			if err := writeBin([]byte(hydrated)); err != nil {
+				return
+			}
 		}
 	}
 
@@ -396,7 +403,14 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-done:
 			return
-		case chunk := <-outCh:
+		case chunk, ok := <-outCh:
+			if !ok {
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "tmux server disconnected"))
+				writeMu.Unlock()
+				return
+			}
 			if err := writeBin(chunk); err != nil {
 				return
 			}
@@ -410,6 +424,34 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func formatHydration(snap string, cursor *tmux.PaneCursor) string {
+	if snap == "" && cursor == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\x1b[2J\x1b[H")
+	if snap != "" {
+		b.WriteString(strings.ReplaceAll(snap, "\n", "\r\n"))
+	}
+	if cursor != nil {
+		row := cursor.Y + 1
+		col := cursor.X + 1
+		if row < 1 {
+			row = 1
+		}
+		if col < 1 {
+			col = 1
+		}
+		fmt.Fprintf(&b, "\x1b[%d;%dH", row, col)
+		if cursor.Visible {
+			b.WriteString("\x1b[?25h")
+		} else {
+			b.WriteString("\x1b[?25l")
+		}
+	}
+	return b.String()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

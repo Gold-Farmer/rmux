@@ -300,7 +300,7 @@
       els.btnViewGrid.classList.remove("active");
       els.termView.classList.remove("hidden");
       els.gridView.classList.add("hidden");
-      if (state.fitAddon) setTimeout(() => state.fitAddon.fit(), 30);
+      if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 30);
     }
   }
 
@@ -572,6 +572,22 @@
     } else {
       els.btnAnalyze.classList.add("hidden");
     }
+    syncTerminalGeometry(p);
+  }
+
+  function syncTerminalGeometry(pane) {
+    if (!state.term) return;
+    const cols = pane && Number(pane.width);
+    const rows = pane && Number(pane.height);
+    if (Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0) {
+      if (state.term.cols !== cols || state.term.rows !== rows) {
+        state.term.resize(cols, rows);
+      }
+      return;
+    }
+    if (state.fitAddon) {
+      try { state.fitAddon.fit(); } catch (_) {}
+    }
   }
 
   function ensureTerminal() {
@@ -590,7 +606,6 @@
     const fitAddon = new FitAddon.FitAddon();
     term.loadAddon(fitAddon);
     term.open(els.termContainer);
-    fitAddon.fit();
 
     term.onData((data) => {
       if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
@@ -599,8 +614,7 @@
     });
 
     const ro = new ResizeObserver(() => {
-      if (!state.fitAddon || !state.term) return;
-      try { state.fitAddon.fit(); } catch (_) {}
+      syncTerminalGeometry(findSelectedPane());
     });
     ro.observe(els.termContainer);
 
@@ -657,9 +671,9 @@
     ws.onopen = () => {
       if (gen !== state.termGen || state.termWS !== ws) return;
       clearTermReconnect();
-      if (resetOnOpen && state.term && state.fitAddon) {
+      if (resetOnOpen && state.term) {
         state.term.reset();
-        state.fitAddon.fit();
+        syncTerminalGeometry(findSelectedPane() || pane);
       }
       if (state.term) state.term.focus();
     };
@@ -695,7 +709,7 @@
 
     if (state.term) {
       state.term.reset();
-      state.fitAddon.fit();
+      syncTerminalGeometry(pane);
     }
 
     openTerminalWS(pane, { resetOnOpen: false });
@@ -1035,7 +1049,7 @@
     localStorage.setItem("rtmux_font", String(state.fontSize));
     if (state.term) {
       state.term.options.fontSize = state.fontSize;
-      state.fitAddon.fit();
+      syncTerminalGeometry(findSelectedPane());
     }
   };
 
@@ -1044,13 +1058,13 @@
     localStorage.setItem("rtmux_font", String(state.fontSize));
     if (state.term) {
       state.term.options.fontSize = state.fontSize;
-      state.fitAddon.fit();
+      syncTerminalGeometry(findSelectedPane());
     }
   };
 
   els.btnToggleTouchbar.onclick = () => {
     els.touchKeybar.classList.toggle("hidden");
-    if (state.fitAddon) setTimeout(() => state.fitAddon.fit(), 50);
+    if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 50);
   };
 
   els.btnNotify.onclick = async () => {

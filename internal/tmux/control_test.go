@@ -63,3 +63,58 @@ func TestResolveHubFallback(t *testing.T) {
 		t.Fatalf("unexpected fallback result: hub=%p (want %p), rawID=%q (want %%0)", hub, otherHub, rawID)
 	}
 }
+
+func TestControlHubCloseAllClosesSubscribers(t *testing.T) {
+	hub := NewControlHub(NewClient("tmux", "default", ""))
+	ch, cancel := hub.SubscribePaneOutput("%0")
+
+	hub.CloseAll()
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected closed channel after CloseAll")
+		}
+	default:
+		t.Fatalf("expected subscriber channel to be immediately closed after CloseAll")
+	}
+
+	// Idempotent cleanup and repeated CloseAll must not panic.
+	cancel()
+	cancel()
+	hub.CloseAll()
+
+	// Subscribing after CloseAll must return an already-closed channel.
+	lateCh, lateCancel := hub.SubscribePaneOutput("%0")
+	select {
+	case _, ok := <-lateCh:
+		if ok {
+			t.Fatalf("expected closed channel when subscribing to closed hub")
+		}
+	default:
+		t.Fatalf("expected late subscriber channel to be closed immediately")
+	}
+	lateCancel()
+}
+
+func TestParsePaneCursor(t *testing.T) {
+	cur, err := ParsePaneCursor("13 4 1\n")
+	if err != nil {
+		t.Fatalf("ParsePaneCursor: %v", err)
+	}
+	if cur.X != 13 || cur.Y != 4 || !cur.Visible {
+		t.Fatalf("got %+v, want {X:13 Y:4 Visible:true}", cur)
+	}
+
+	hidden, err := ParsePaneCursor("0 0 0")
+	if err != nil {
+		t.Fatalf("ParsePaneCursor hidden: %v", err)
+	}
+	if hidden.X != 0 || hidden.Y != 0 || hidden.Visible {
+		t.Fatalf("got %+v, want {X:0 Y:0 Visible:false}", hidden)
+	}
+
+	if _, err := ParsePaneCursor("-1 0 1"); err == nil {
+		t.Fatalf("expected error for negative cursor_x")
+	}
+}

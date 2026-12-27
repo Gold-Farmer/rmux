@@ -107,6 +107,7 @@ func (c *ControlConn) readLoop(
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	inBlock := false
+	blockHasLine := false
 	isInitialHandshake := false
 	var blockBuf strings.Builder
 
@@ -117,6 +118,7 @@ func (c *ControlConn) readLoop(
 
 		if strings.HasPrefix(line, "%begin ") {
 			inBlock = true
+			blockHasLine = false
 			blockBuf.Reset()
 			// Format: %begin <time> <cmd_num> <flags>
 			// flags == "0" is tmux's initial attach handshake, not a command we queued.
@@ -128,6 +130,7 @@ func (c *ControlConn) readLoop(
 		if inBlock && (strings.HasPrefix(line, "%end ") || strings.HasPrefix(line, "%error ")) {
 			isErr := strings.HasPrefix(line, "%error ")
 			inBlock = false
+			blockHasLine = false
 			if !isInitialHandshake {
 				c.resolveNextPending(blockBuf.String(), isErr)
 			}
@@ -136,9 +139,10 @@ func (c *ControlConn) readLoop(
 		}
 
 		if inBlock {
-			if blockBuf.Len() > 0 {
+			if blockHasLine {
 				blockBuf.WriteByte('\n')
 			}
+			blockHasLine = true
 			blockBuf.WriteString(line)
 			continue
 		}
@@ -277,6 +281,7 @@ type ControlHub struct {
 	client *Client
 
 	mu       sync.RWMutex
+	closed   bool
 	conns    map[string]*ControlConn // sessionName -> ControlConn
 	paneSubs map[string]map[chan []byte]struct{}
 
@@ -310,6 +315,10 @@ func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
 	}
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	var toClose []*ControlConn
 	for name, conn := range h.conns {
 		if !wanted[name] {
@@ -348,7 +357,7 @@ func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
 			continue
 		}
 		h.mu.Lock()
-		if _, exists := h.conns[sessName]; !exists {
+		if _, exists := h.conns[sessName]; !h.closed && !exists {
 			h.conns[sessName] = conn
 		} else {
 			conn.Close()
@@ -391,6 +400,11 @@ func (h *ControlHub) handleTopology(ev ControlTopologyEvent) {
 func (h *ControlHub) SubscribePaneOutput(paneID string) (chan []byte, func()) {
 	ch := make(chan []byte, 128)
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	if h.paneSubs[paneID] == nil {
 		h.paneSubs[paneID] = make(map[chan []byte]struct{})
 	}
@@ -450,6 +464,17 @@ func (h *ControlHub) CapturePane(ctx context.Context, target string, lines int, 
 		return out, nil
 	}
 	return h.client.CapturePane(ctx, target, lines, withANSI)
+}
+
+// CapturePaneCursor queries a pane's cursor position via Control Mode pipe, falling back to CLI.
+func (h *ControlHub) CapturePaneCursor(ctx context.Context, target string) (PaneCursor, error) {
+	cmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(target), QuoteTmux("#{cursor_x} #{cursor_y} #{cursor_flag}"))
+	if out, err := h.Exec(ctx, cmd); err == nil {
+		if cur, perr := ParsePaneCursor(out); perr == nil {
+			return cur, nil
+		}
+	}
+	return h.client.CapturePaneCursor(ctx, target)
 }
 
 // SendRawBytes forwards raw client keystrokes directly to a pane using `send-keys -H` over Control Mode!
@@ -513,10 +538,18 @@ func (h *ControlHub) SendSpecialKey(ctx context.Context, target, key string) err
 
 func (h *ControlHub) CloseAll() {
 	h.mu.Lock()
+	h.closed = true
 	conns := h.conns
 	h.conns = make(map[string]*ControlConn)
+	subs := h.paneSubs
+	h.paneSubs = make(map[string]map[chan []byte]struct{})
 	h.mu.Unlock()
 	for _, c := range conns {
 		c.Close()
+	}
+	for _, m := range subs {
+		for ch := range m {
+			close(ch)
+		}
 	}
 }

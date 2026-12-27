@@ -251,6 +251,14 @@ func (m *ServerManager) CapturePane(ctx context.Context, qualifiedPaneID string,
 	return hub.CapturePane(ctx, rawID, lines, withANSI)
 }
 
+func (m *ServerManager) CapturePaneCursor(ctx context.Context, qualifiedPaneID string) (PaneCursor, error) {
+	hub, rawID, err := m.resolveHub(qualifiedPaneID)
+	if err != nil {
+		return PaneCursor{}, err
+	}
+	return hub.CapturePaneCursor(ctx, rawID)
+}
+
 func (m *ServerManager) SendRawBytes(ctx context.Context, qualifiedPaneID string, data []byte) error {
 	hub, rawID, err := m.resolveHub(qualifiedPaneID)
 	if err != nil {

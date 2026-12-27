@@ -142,6 +142,34 @@ func (c *Client) ListPanes(ctx context.Context) ([]Pane, error) {
 	return ParsePanes(out), nil
 }
 
+// PaneCursor holds a pane's 0-based cursor coordinates and visibility flag.
+type PaneCursor struct {
+	X       int
+	Y       int
+	Visible bool
+}
+
+// ParsePaneCursor parses output produced by "display-message -p #{cursor_x} #{cursor_y} #{cursor_flag}".
+func ParsePaneCursor(out string) (PaneCursor, error) {
+	fields := strings.Fields(out)
+	if len(fields) < 3 {
+		return PaneCursor{}, fmt.Errorf("unexpected cursor format %q", strings.TrimSpace(out))
+	}
+	x, err := strconv.Atoi(fields[0])
+	if err != nil || x < 0 {
+		return PaneCursor{}, fmt.Errorf("invalid cursor_x %q", fields[0])
+	}
+	y, err := strconv.Atoi(fields[1])
+	if err != nil || y < 0 {
+		return PaneCursor{}, fmt.Errorf("invalid cursor_y %q", fields[1])
+	}
+	return PaneCursor{
+		X:       x,
+		Y:       y,
+		Visible: fields[2] != "0",
+	}, nil
+}
+
 // CapturePane captures the last N lines of a pane. If withANSI is true, escape sequences are preserved.
 func (c *Client) CapturePane(ctx context.Context, target string, lines int, withANSI bool) (string, error) {
 	if lines <= 0 {
@@ -155,7 +183,16 @@ func (c *Client) CapturePane(ctx context.Context, target string, lines int, with
 	if err != nil {
 		return "", fmt.Errorf("tmux capture-pane %s: %w (%s)", target, err, strings.TrimSpace(stderr))
 	}
-	return out, nil
+	return strings.TrimSuffix(out, "\n"), nil
+}
+
+// CapturePaneCursor queries a pane's 0-based cursor coordinates and visibility flag.
+func (c *Client) CapturePaneCursor(ctx context.Context, target string) (PaneCursor, error) {
+	out, stderr, err := c.run(ctx, "display-message", "-p", "-t", target, "#{cursor_x} #{cursor_y} #{cursor_flag}")
+	if err != nil {
+		return PaneCursor{}, fmt.Errorf("tmux display-message cursor %s: %w (%s)", target, err, strings.TrimSpace(stderr))
+	}
+	return ParsePaneCursor(out)
 }
 
 // SendText sends literal text to a pane, optionally followed by Enter.
