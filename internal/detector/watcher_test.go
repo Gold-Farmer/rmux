@@ -403,3 +403,131 @@ exit 0
 		}
 	}
 }
+
+func TestAnalyzeNowRejectsStaleResult(t *testing.T) {
+	dir := t.TempDir()
+	fakeTmux := filepath.Join(dir, "tmux")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    capture-pane)
+      printf 'Old prompt?\n'
+      exit 0
+      ;;
+  esac
+done
+exit 0
+`
+	if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]string{
+						"content": `{"status":"idle","reason":"stale manual analysis","suggested_actions":["old"]}`,
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	mgr := tmux.NewServerManager(fakeTmux, "default", "")
+	mgr.DiscoverAndSync(context.Background())
+	clf := NewLLMClassifier(srv.URL, "test-key", "test-model", 5*time.Second)
+	w := NewWatcher(mgr, clf, nil, "", time.Second, time.Hour, time.Hour, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, unsub := w.Subscribe()
+	defer unsub()
+
+	tr := &paneTracker{
+		state: PaneState{
+			Pane: tmux.Pane{
+				PaneID:         "%0",
+				SessionName:    "work",
+				WindowName:     "agent",
+				CurrentCommand: "claude",
+			},
+			Status: StatusIdle,
+			Reason: "old idle",
+			Source: "rules",
+		},
+		outputSeq: 1,
+	}
+	w.mu.Lock()
+	w.trackers["%0"] = tr
+	w.mu.Unlock()
+
+	type result struct {
+		state PaneState
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		st, err := w.AnalyzeNow(ctx, "%0")
+		done <- result{state: st, err: err}
+	}()
+
+	<-started
+
+	// New output arrives and settles on a newer prompt while manual AnalyzeNow is in flight.
+	w.onControlOutput(tmux.ControlOutputEvent{PaneID: "%0", ReceivedAt: time.Now()})
+	w.mu.Lock()
+	if tr.settleTimer != nil {
+		tr.settleTimer.Stop()
+	}
+	if tr.llmTimer != nil {
+		tr.llmTimer.Stop()
+	}
+	tr.state.Status = StatusNeedsAttention
+	tr.state.Reason = "newer prompt"
+	tr.state.Source = "rules"
+	tr.state.SuggestedActions = []QuickAction{{Label: "Yes (y)", Text: "y", Enter: true}}
+	w.mu.Unlock()
+
+	// Drain running snapshot emitted by onControlOutput.
+	select {
+	case ev := <-ch:
+		if ev.Type != "snapshot" {
+			t.Fatalf("expected snapshot from onControlOutput, got %q", ev.Type)
+		}
+	default:
+		t.Fatalf("expected snapshot from onControlOutput")
+	}
+
+	close(release)
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("AnalyzeNow error: %v", res.err)
+	}
+	if res.state.Status != StatusNeedsAttention || res.state.Reason != "newer prompt" {
+		t.Fatalf("AnalyzeNow returned stale state: status=%q reason=%q", res.state.Status, res.state.Reason)
+	}
+
+	w.mu.RLock()
+	st := tr.state
+	gotAssessment := tr.llmAssessment
+	gotChecked := tr.llmCheckedHash
+	w.mu.RUnlock()
+	if st.Status != StatusNeedsAttention || st.Reason != "newer prompt" || st.Source != "rules" || len(st.SuggestedActions) != 1 || st.SuggestedActions[0].Label != "Yes (y)" {
+		t.Fatalf("stale AnalyzeNow overwrote newer pane state: %+v", st)
+	}
+	if gotAssessment != nil || gotChecked != "" {
+		t.Fatalf("expected stale AnalyzeNow not to cache LLM result: assessment=%v checked=%q", gotAssessment, gotChecked)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("expected no snapshot broadcast from stale AnalyzeNow, got %+v", ev)
+	default:
+	}
+}

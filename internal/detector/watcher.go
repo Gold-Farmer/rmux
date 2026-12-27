@@ -732,18 +732,20 @@ func (w *Watcher) AnalyzeNow(ctx context.Context, paneID string) (PaneState, err
 		return PaneState{}, nil
 	}
 
+	w.mu.RLock()
+	startTracker, startExists := w.trackers[paneID]
+	var startSeq uint64
+	var pane tmux.Pane
+	if startExists {
+		startSeq = startTracker.outputSeq
+		pane = startTracker.state.Pane
+	}
+	w.mu.RUnlock()
+
 	output, err := w.mgr.CapturePane(ctx, paneID, 80, false)
 	if err != nil {
 		return PaneState{}, err
 	}
-
-	w.mu.RLock()
-	tr, ok := w.trackers[paneID]
-	var pane tmux.Pane
-	if ok {
-		pane = tr.state.Pane
-	}
-	w.mu.RUnlock()
 
 	assessment, err := w.llm.Classify(ctx, pane.SessionName, pane.WindowName, pane.CurrentCommand, output)
 	if err != nil {
@@ -752,24 +754,31 @@ func (w *Watcher) AnalyzeNow(ctx context.Context, paneID string) (PaneState, err
 
 	hash := hashText(output)
 	var updated PaneState
+	applied := false
 	w.mu.Lock()
 	if tr, ok := w.trackers[paneID]; ok {
-		tr.llmCheckedHash = hash
-		tr.llmAssessment = &assessment
-		tr.state.Status = assessment.Status
-		tr.state.Reason = assessment.Reason
-		tr.state.Source = assessment.Source
-		tr.state.SuggestedActions = assessment.SuggestedActions
-		tr.state.UpdatedAt = time.Now()
 		updated = tr.state
+		if startExists && tr == startTracker && tr.outputSeq == startSeq {
+			tr.llmCheckedHash = hash
+			tr.llmAssessment = &assessment
+			tr.state.Status = assessment.Status
+			tr.state.Reason = assessment.Reason
+			tr.state.Source = assessment.Source
+			tr.state.SuggestedActions = assessment.SuggestedActions
+			tr.state.UpdatedAt = time.Now()
+			updated = tr.state
+			applied = true
+		}
 	}
 	w.mu.Unlock()
 
-	w.broadcast(Event{
-		Type:      "snapshot",
-		Timestamp: time.Now(),
-		Panes:     w.Snapshot(),
-	})
+	if applied {
+		w.broadcast(Event{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     w.Snapshot(),
+		})
+	}
 	return updated, nil
 }
 
