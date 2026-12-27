@@ -5,6 +5,7 @@
     search: "",
     viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid" | "nodes"
     selectedKey: null,
+    newSessionHubNode: null,
     focusedNodeName: null,
     nodesMetricsTimer: null,
     hubNodesCache: {},
@@ -275,6 +276,9 @@
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
+    if (state.newSessionHubNode === node) {
+      closeNewSessionModal();
+    }
   }
 
   function loadNodesConfig() {
@@ -671,18 +675,33 @@
       `;
 
       const sessBox = card.querySelector(".node-sessions-box");
-      const sessions = Array.isArray(info.sessions) ? info.sessions : [];
-      if (sessions.length === 0) {
+      const hasSessionDetails = Array.isArray(info.session_details);
+      const sessionEntries = hasSessionDetails
+        ? info.session_details
+        : (Array.isArray(info.sessions) ? info.sessions.map((name) => ({ name })) : []);
+      if (sessionEntries.length === 0) {
         sessBox.innerHTML = `<span style="font-size:11px;color:var(--text-muted)">当前无运行中的 tmux 会话</span>`;
       } else {
-        for (const sessName of sessions) {
+        for (const sess of sessionEntries) {
+          const sessName = sess && typeof sess === "object" ? String(sess.name || "") : String(sess || "");
+          if (!sessName) continue;
+          const sessSocket = hasSessionDetails && sess && typeof sess === "object"
+            ? String(sess.socket || "")
+            : "";
+          const displayLabel = sessSocket && sessSocket !== "default"
+            ? `${sessSocket}/${sessName}`
+            : sessName;
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "node-session-chip";
-          chip.textContent = sessName;
-          chip.title = `跳转到 ${info.name} 的会话 ${sessName}`;
+          chip.textContent = displayLabel;
+          chip.title = `跳转到 ${info.name} 的会话 ${displayLabel}`;
           chip.onclick = () => {
-            const match = allPanes().find((p) => p._node === hubNode && p._host === info.name && p.session_name === sessName);
+            const match = allPanes().find((p) => {
+              if (p._node !== hubNode || p._host !== info.name || p.session_name !== sessName) return false;
+              if (!hasSessionDetails) return true;
+              return (p.socket_name || "default") === (sessSocket || "default");
+            });
             if (match) {
               setViewMode("terminal");
               selectPane(match);
@@ -2611,14 +2630,14 @@
   if (els.newSessNode) {
     els.newSessNode.onchange = () => {
       newSessionNodeTouched = true;
-      const hubNode = activeNode();
+      const hubNode = state.newSessionHubNode || activeNode();
       if (!hubNode) return;
       renderNewSessionDirSuggestions(hubNode, els.newSessNode.value);
     };
   }
   if (els.newSessDir) {
     els.newSessDir.oninput = () => {
-      const hubNode = activeNode();
+      const hubNode = state.newSessionHubNode || activeNode();
       if (!hubNode || !els.newSessNode) return;
       const cur = els.newSessDir.value.trim();
       els.newSessDirChips.querySelectorAll(".dir-chip").forEach((c) => {
@@ -2627,8 +2646,17 @@
     };
   }
 
+  function closeNewSessionModal() {
+    newSessionModalGen++;
+    state.newSessionHubNode = null;
+    if (els.newSessionModal) {
+      els.newSessionModal.classList.add("hidden");
+    }
+  }
+
   async function openNewSessionModalForNode(hubNode, defaultPeer) {
-    if (!hubNode) return showAuthModal();
+    if (!isNodeActive(hubNode)) return showAuthModal();
+    state.newSessionHubNode = hubNode;
     const gen = ++newSessionModalGen;
     newSessionNodeTouched = false;
 
@@ -2647,7 +2675,7 @@
     // Refresh authoritative peer list from Hub (/api/peers)
     try {
       const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
-      if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden")) return;
+      if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden") || !isNodeActive(hubNode)) return;
       renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer, { preserveSelection: true });
     } catch (_) {}
   }
@@ -2659,12 +2687,16 @@
     const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
     openNewSessionModalForNode(hubNode, defaultPeer);
   };
-  els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
+  els.btnCancelNew.onclick = () => closeNewSessionModal();
 
   els.newSessionForm.onsubmit = async (e) => {
     e.preventDefault();
-    const targetNode = activeNode();
-    if (!targetNode) return;
+    const targetNode = state.newSessionHubNode || activeNode();
+    if (!targetNode || !isNodeActive(targetNode)) {
+      closeNewSessionModal();
+      return;
+    }
+    const gen = newSessionModalGen;
     const peerName = els.newSessNode ? els.newSessNode.value.trim() : "";
     const body = {
       name: els.newSessName.value.trim(),
@@ -2684,10 +2716,12 @@
       }
       const hostName = peerName || targetNode.hostname;
       showToast("会话已创建", `[${hostName}] ${body.name}`, "auto");
-      els.newSessName.value = "";
-      els.newSessDir.value = "";
-      els.newSessCmd.value = "";
-      els.newSessionModal.classList.add("hidden");
+      if (gen === newSessionModalGen) {
+        els.newSessName.value = "";
+        els.newSessDir.value = "";
+        els.newSessCmd.value = "";
+        closeNewSessionModal();
+      }
     } catch (err) {
       alert("创建失败: " + err.message);
     }

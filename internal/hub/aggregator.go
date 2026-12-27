@@ -89,6 +89,12 @@ type peerRuntime struct {
 	metricsAt  time.Time
 }
 
+// NodeSession identifies a tmux session on a specific socket.
+type NodeSession struct {
+	Name   string `json:"name"`
+	Socket string `json:"socket,omitempty"`
+}
+
 // NodeInfo describes a Hub or remote peer machine, its active session/pane counts,
 // and its latest host resource usage (CPU, memory, disk, network).
 type NodeInfo struct {
@@ -102,6 +108,7 @@ type NodeInfo struct {
 	PaneCount      int              `json:"pane_count"`
 	AttentionCount int              `json:"attention_count"`
 	Sessions       []string         `json:"sessions,omitempty"`
+	SessionDetails []NodeSession    `json:"session_details,omitempty"`
 	LastError      string           `json:"last_error,omitempty"`
 	LastSyncAt     time.Time        `json:"last_sync_at,omitempty"`
 	Metrics        *sysinfo.Metrics `json:"metrics,omitempty"`
@@ -472,26 +479,16 @@ func (a *Aggregator) LocalMetrics() sysinfo.Metrics {
 	return a.collector.Sample()
 }
 
-func summarizePaneStates(panes []detector.PaneState) (sessionCount, paneCount, attentionCount int, sessions []string) {
-	seen := make(map[string]struct{})
-	for _, p := range panes {
-		paneCount++
-		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
-			attentionCount++
+func sortNodeSessions(details []NodeSession) {
+	sort.Slice(details, func(i, j int) bool {
+		if details[i].Name != details[j].Name {
+			return details[i].Name < details[j].Name
 		}
-		if p.SessionName != "" {
-			key := p.SocketName + "\x00" + p.SessionName
-			if _, ok := seen[key]; !ok {
-				seen[key] = struct{}{}
-				sessions = append(sessions, p.SessionName)
-			}
-		}
-	}
-	sort.Strings(sessions)
-	return len(seen), paneCount, attentionCount, sessions
+		return details[i].Socket < details[j].Socket
+	})
 }
 
-func summarizeAggregatedPanes(panes []AggregatedPane) (sessionCount, paneCount, attentionCount int, sessions []string) {
+func summarizePaneStates(panes []detector.PaneState) (sessionCount, paneCount, attentionCount int, sessions []string, details []NodeSession) {
 	seen := make(map[string]struct{})
 	for _, p := range panes {
 		paneCount++
@@ -503,11 +500,40 @@ func summarizeAggregatedPanes(panes []AggregatedPane) (sessionCount, paneCount, 
 			if _, ok := seen[key]; !ok {
 				seen[key] = struct{}{}
 				sessions = append(sessions, p.SessionName)
+				details = append(details, NodeSession{
+					Name:   p.SessionName,
+					Socket: p.SocketName,
+				})
 			}
 		}
 	}
 	sort.Strings(sessions)
-	return len(seen), paneCount, attentionCount, sessions
+	sortNodeSessions(details)
+	return len(seen), paneCount, attentionCount, sessions, details
+}
+
+func summarizeAggregatedPanes(panes []AggregatedPane) (sessionCount, paneCount, attentionCount int, sessions []string, details []NodeSession) {
+	seen := make(map[string]struct{})
+	for _, p := range panes {
+		paneCount++
+		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
+			attentionCount++
+		}
+		if p.SessionName != "" {
+			key := p.SocketName + "\x00" + p.SessionName
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				sessions = append(sessions, p.SessionName)
+				details = append(details, NodeSession{
+					Name:   p.SessionName,
+					Socket: p.SocketName,
+				})
+			}
+		}
+	}
+	sort.Strings(sessions)
+	sortNodeSessions(details)
+	return len(seen), paneCount, attentionCount, sessions, details
 }
 
 // ListNodes returns the Hub local node plus all registered remote peer nodes,
@@ -518,7 +544,7 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 	if a.watcher != nil {
 		localPanes = a.watcher.Snapshot()
 	}
-	ls, lp, la, lsess := summarizePaneStates(localPanes)
+	ls, lp, la, lsess, ldetails := summarizePaneStates(localPanes)
 	localNode := NodeInfo{
 		Name:           a.localName,
 		Role:           "hub",
@@ -530,6 +556,7 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 		PaneCount:      lp,
 		AttentionCount: la,
 		Sessions:       lsess,
+		SessionDetails: ldetails,
 		LastSyncAt:     time.Now(),
 		Metrics:        &localM,
 	}
@@ -581,7 +608,7 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 	a.mu.RLock()
 	peersOut := make([]NodeInfo, 0, len(a.peers))
 	for _, rt := range a.peers {
-		ps, pp, pa, psess := summarizeAggregatedPanes(rt.panes)
+		ps, pp, pa, psess, pdetails := summarizeAggregatedPanes(rt.panes)
 		var mCopy *sysinfo.Metrics
 		if rt.metrics != nil {
 			cp := *rt.metrics
@@ -598,6 +625,7 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 			PaneCount:      pp,
 			AttentionCount: pa,
 			Sessions:       psess,
+			SessionDetails: pdetails,
 			LastError:      rt.lastError,
 			LastSyncAt:     rt.lastSyncAt,
 			Metrics:        mCopy,

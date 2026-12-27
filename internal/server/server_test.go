@@ -1117,3 +1117,94 @@ func TestNodesAPIIncludesLocalAndPeerMetrics(t *testing.T) {
 		t.Fatalf("unexpected peer metrics: %+v", peer.Metrics)
 	}
 }
+
+func TestNodesAPISessionDetailsPreservesSockets(t *testing.T) {
+	const token = "nodes-sockets-token"
+
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/metrics":
+			_ = json.NewEncoder(w).Encode(map[string]any{"cpu_cores": 4, "os": "linux", "arch": "amd64"})
+		case "/ws/events":
+			up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			conn, err := up.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(map[string]any{
+				"type": "snapshot",
+				"panes": []map[string]any{
+					{"pane_id": "@work:%1", "socket_name": "work", "session_name": "dev", "window_index": 0, "pane_index": 0, "status": "running"},
+					{"pane_id": "%2", "socket_name": "default", "session_name": "dev", "window_index": 0, "pane_index": 0, "status": "idle"},
+					{"pane_id": "%3", "socket_name": "default", "session_name": "dev", "window_index": 0, "pane_index": 1, "status": "running"},
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer peerSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := &config.Config{Token: token, NodeName: "hub-main"}
+	agg := hub.NewAggregator("hub-main", nil, "", nil)
+	if err := agg.Start(ctx, []hub.PeerConfig{{Name: "gpu1", BaseURL: peerSrv.URL, Token: token}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		peers := agg.ListPeers()
+		if len(peers) == 1 && peers[0].Connected && peers[0].PaneCount == 3 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	notifier, _ := notify.NewManager(50, "")
+	srv := New(cfg, nil, nil, agg, nil, notifier)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/nodes", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/nodes: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/nodes status = %d", resp.StatusCode)
+	}
+	var body struct {
+		Nodes []hub.NodeInfo `json:"nodes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/nodes: %v", err)
+	}
+	if len(body.Nodes) != 2 {
+		t.Fatalf("len(nodes) = %d, want 2", len(body.Nodes))
+	}
+	peer := body.Nodes[1]
+	if peer.SessionCount != 2 || peer.PaneCount != 3 {
+		t.Fatalf("peer counts = (sessions=%d panes=%d), want (2 3)", peer.SessionCount, peer.PaneCount)
+	}
+	if len(peer.Sessions) != 2 || peer.Sessions[0] != "dev" || peer.Sessions[1] != "dev" {
+		t.Fatalf("peer.Sessions = %v, want [dev dev]", peer.Sessions)
+	}
+	wantDetails := []hub.NodeSession{
+		{Name: "dev", Socket: "default"},
+		{Name: "dev", Socket: "work"},
+	}
+	if len(peer.SessionDetails) != len(wantDetails) || peer.SessionDetails[0] != wantDetails[0] || peer.SessionDetails[1] != wantDetails[1] {
+		t.Fatalf("peer.SessionDetails = %+v, want %+v", peer.SessionDetails, wantDetails)
+	}
+}
