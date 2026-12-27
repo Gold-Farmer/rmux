@@ -3171,6 +3171,7 @@
       setTimeout(() => hideQuickReplyHistory(), 120);
     };
     els.quickReplyInput.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (!replyHistoryMatches.length) return;
       if (e.key === "Escape") {
         hideQuickReplyHistory();
