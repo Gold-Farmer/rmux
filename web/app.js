@@ -694,7 +694,9 @@
           node.alertConfig = ev.config;
           if (activeNode() === node) syncAlertConfigUI();
         }
-        if (Array.isArray(ev.pins)) {
+        if (ev.type === "init" || ev.type === "pins") {
+          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
+        } else if (Array.isArray(ev.pins)) {
           node.pins = ev.pins.slice();
         }
         if (ev.type === "init") {

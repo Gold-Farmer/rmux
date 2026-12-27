@@ -827,12 +827,47 @@ func TestPinsAPISyncsOverWSAlerts(t *testing.T) {
 		t.Fatalf("dial /ws/alerts: %v", err)
 	}
 	defer conn.Close()
-	var initEv notify.StreamEvent
-	if err := conn.ReadJSON(&initEv); err != nil {
+	_, rawInit, err := conn.ReadMessage()
+	if err != nil {
 		t.Fatalf("read ws init: %v", err)
+	}
+	if !strings.Contains(string(rawInit), `"pins":[]`) {
+		t.Fatalf("ws init json = %s, want explicit empty \"pins\":[]", string(rawInit))
+	}
+	var initEv notify.StreamEvent
+	if err := json.Unmarshal(rawInit, &initEv); err != nil {
+		t.Fatalf("unmarshal ws init: %v", err)
 	}
 	if len(initEv.Pins) != 0 {
 		t.Fatalf("expected 0 initial pins, got %+v", initEv.Pins)
+	}
+
+	// Verify SSE /api/alerts/stream init also emits explicit empty "pins":[]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/alerts/stream?token="+token, nil)
+	if err != nil {
+		t.Fatalf("NewRequest SSE: %v", err)
+	}
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/alerts/stream: %v", err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	var sseInitData string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE init: %v", err)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			sseInitData = strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			break
+		}
+	}
+	if !strings.Contains(sseInitData, `"pins":[]`) {
+		t.Fatalf("sse init json = %s, want explicit empty \"pins\":[]", sseInitData)
 	}
 
 	// POST /api/pins (empty node defaults to Hub hostname)
@@ -862,11 +897,35 @@ func TestPinsAPISyncsOverWSAlerts(t *testing.T) {
 	}
 	_ = delResp.Body.Close()
 
-	var unpinEv notify.StreamEvent
-	if err := conn.ReadJSON(&unpinEv); err != nil {
+	_, rawUnpin, err := conn.ReadMessage()
+	if err != nil {
 		t.Fatalf("read ws unpin event: %v", err)
+	}
+	if !strings.Contains(string(rawUnpin), `"pins":[]`) {
+		t.Fatalf("ws unpin json = %s, want explicit empty \"pins\":[]", string(rawUnpin))
+	}
+	var unpinEv notify.StreamEvent
+	if err := json.Unmarshal(rawUnpin, &unpinEv); err != nil {
+		t.Fatalf("unmarshal ws unpin event: %v", err)
 	}
 	if unpinEv.Type != "pins" || len(unpinEv.Pins) != 0 {
 		t.Fatalf("unexpected ws unpin event: %+v", unpinEv)
+	}
+
+	// Non-pin events (e.g. alert) must omit "pins".
+	if _, ok := notifier.Publish(notify.Alert{
+		Kind:        notify.KindNeedsAttention,
+		PaneID:      "%1",
+		SessionName: "agent-1",
+		Body:        "confirm",
+	}); !ok {
+		t.Fatalf("expected alert to publish")
+	}
+	_, rawAlert, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ws alert event: %v", err)
+	}
+	if strings.Contains(string(rawAlert), `"pins"`) {
+		t.Fatalf("ws alert json = %s, must omit \"pins\"", string(rawAlert))
 	}
 }

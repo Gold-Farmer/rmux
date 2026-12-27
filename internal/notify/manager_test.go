@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -444,7 +445,99 @@ func TestPinSessionPersistenceAndBroadcast(t *testing.T) {
 		if ev.Type != "pins" || len(ev.Pins) != 0 {
 			t.Fatalf("unexpected unpin broadcast: %+v", ev)
 		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("marshal unpin broadcast: %v", err)
+		}
+		if !strings.Contains(string(raw), `"pins":[]`) {
+			t.Fatalf("unpin broadcast json = %s, want explicit empty \"pins\":[]", string(raw))
+		}
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for unpin broadcast")
+	}
+}
+
+func TestStreamEventMarshalPins(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+
+	for _, tc := range []struct {
+		name      string
+		ev        StreamEvent
+		wantSub   string
+		rejectSub string
+	}{
+		{
+			name:      "init with nil pins serializes empty array",
+			ev:        StreamEvent{Type: "init", Timestamp: now},
+			wantSub:   `"pins":[]`,
+			rejectSub: `"pins":null`,
+		},
+		{
+			name:      "init with empty slice serializes empty array",
+			ev:        StreamEvent{Type: "init", Timestamp: now, Pins: []PinnedSession{}},
+			wantSub:   `"pins":[]`,
+			rejectSub: `"pins":null`,
+		},
+		{
+			name:      "pins with nil slice serializes empty array",
+			ev:        StreamEvent{Type: "pins", Timestamp: now},
+			wantSub:   `"pins":[]`,
+			rejectSub: `"pins":null`,
+		},
+		{
+			name:      "pins with empty slice serializes empty array",
+			ev:        StreamEvent{Type: "pins", Timestamp: now, Pins: []PinnedSession{}},
+			wantSub:   `"pins":[]`,
+			rejectSub: `"pins":null`,
+		},
+		{
+			name:    "pins with entries serializes array",
+			ev:      StreamEvent{Type: "pins", Timestamp: now, Pins: []PinnedSession{{Node: "gpu1", Session: "train", PinnedAt: now}}},
+			wantSub: `"pins":[{"node":"gpu1","session":"train","pinned_at":"2023-11-14T22:13:20Z"}]`,
+		},
+		{
+			name:      "alert omits nil pins",
+			ev:        StreamEvent{Type: "alert", Timestamp: now},
+			rejectSub: `"pins"`,
+		},
+		{
+			name:      "alert omits empty pins slice",
+			ev:        StreamEvent{Type: "alert", Timestamp: now, Pins: []PinnedSession{}},
+			rejectSub: `"pins"`,
+		},
+		{
+			name:      "ack omits pins",
+			ev:        StreamEvent{Type: "ack", Timestamp: now, AlertID: "al_1"},
+			rejectSub: `"pins"`,
+		},
+		{
+			name:      "ack_all omits pins",
+			ev:        StreamEvent{Type: "ack_all", Timestamp: now, PaneID: "%1"},
+			rejectSub: `"pins"`,
+		},
+		{
+			name:      "cleared omits pins",
+			ev:        StreamEvent{Type: "cleared", Timestamp: now},
+			rejectSub: `"pins"`,
+		},
+		{
+			name:      "config omits pins",
+			ev:        StreamEvent{Type: "config", Timestamp: now},
+			rejectSub: `"pins"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.ev)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			got := string(raw)
+			if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("json = %s, want substring %s", got, tc.wantSub)
+			}
+			if tc.rejectSub != "" && strings.Contains(got, tc.rejectSub) {
+				t.Fatalf("json = %s, must not contain %s", got, tc.rejectSub)
+			}
+		})
 	}
 }

@@ -85,6 +85,27 @@ type StreamEvent struct {
 	Pins        []PinnedSession `json:"pins,omitempty"`
 }
 
+// MarshalJSON always includes "pins" (as [] rather than omitting or emitting null)
+// on "init" and "pins" events so clients clear cached pins when none remain.
+// Non-pin events omit "pins" when empty.
+func (e StreamEvent) MarshalJSON() ([]byte, error) {
+	type streamEventAlias StreamEvent
+	if e.Type == "init" || e.Type == "pins" || len(e.Pins) > 0 {
+		pins := e.Pins
+		if pins == nil {
+			pins = []PinnedSession{}
+		}
+		return json.Marshal(struct {
+			streamEventAlias
+			Pins []PinnedSession `json:"pins"`
+		}{
+			streamEventAlias: streamEventAlias(e),
+			Pins:             pins,
+		})
+	}
+	return json.Marshal(streamEventAlias(e))
+}
+
 // Manager is an independent notification store, rule filter, and pub/sub broadcaster.
 type Manager struct {
 	maxHistory int
