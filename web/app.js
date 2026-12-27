@@ -2810,7 +2810,7 @@
       const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
       if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden") || !isNodeActive(hubNode)) return;
       const refreshedPeers = Array.isArray(data.peers) ? data.peers.slice() : [];
-      if (defaultPeer && defaultPeer !== hubNode.hostname && !newSessionPeerTouched && !refreshedPeers.some((p) => p && p.name === defaultPeer)) {
+      if (defaultPeer && defaultPeer !== hubNode.hostname && !newSessionNodeTouched && !refreshedPeers.some((p) => p && p.name === defaultPeer)) {
         refreshedPeers.push({
           name: defaultPeer,
           connected: defaultPeerInfo ? !!defaultPeerInfo.connected : true,
