@@ -433,9 +433,14 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 	a.mu.Unlock()
 	log.Printf("[hub] connected to peer %q (%s)", rt.cfg.Name, rt.cfg.BaseURL)
 
+	connDone := make(chan struct{})
+	defer close(connDone)
 	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-connDone:
+		}
 	}()
 
 	for {

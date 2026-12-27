@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -450,4 +451,48 @@ func TestHubEventMarshalJSON(t *testing.T) {
 	if _, exists := nonSnapObj["panes"]; exists {
 		t.Fatalf("non-snapshot should omit panes, got: %s", string(nonSnap))
 	}
+}
+
+func TestConnectPeerOnceNoGoroutineLeak(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "node-b"})
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now()})
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	agg := NewAggregator("node-a", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	rt := &peerRuntime{cfg: PeerConfig{Name: "node-b", BaseURL: srv.URL}}
+
+	// Warm up transport/server goroutines once before snapshotting baseline.
+	_ = agg.connectPeerOnce(ctx, rt)
+	time.Sleep(50 * time.Millisecond)
+	before := runtime.NumGoroutine()
+
+	const iterations = 15
+	for i := 0; i < iterations; i++ {
+		_ = agg.connectPeerOnce(ctx, rt)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= before+2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak across %d reconnects: before=%d after=%d", iterations, before, runtime.NumGoroutine())
 }

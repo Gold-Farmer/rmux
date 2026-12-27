@@ -81,14 +81,19 @@ go build -o rtd ./cmd/rtd
    # 方式 B：使用自有证书（如 Let's Encrypt / Tailscale cert）
    ./rtd --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem --token "your-secret"
    ```
-2. **跨机 Hub ↔ Peer 证书指纹钉扎（防 MITM）**：
-   - 启动中心 Hub 时会打印 `TLS SHA-256 Pin: <fp>`；
-   - 被管机器使用 `--tls-pin <fp>` 或 `--tls-ca <ca.pem>` 连接中心（绝不盲目信任任意自签证书）：
+2. **跨机 Hub ↔ Peer 双向证书信任（防 MITM）**：
+   - **单台子机（1:1 双向指纹钉扎）**：`--tls-auto` 会在每台机器上各自生成独立自签证书并打印 `TLS SHA-256 Pin: <fp>`；**中心 Hub 与子机双方**都需通过 `--tls-pin` 钉扎对方指纹，否则注册虽能成功，但 Hub 回连子机时会被 TLS 校验拒绝：
      ```bash
+     # 中心 Hub（钉扎子机指纹）：
+     ./rtd --tls-auto --token "shared-secret" \
+       --tls-pin "<子机的SHA-256指纹>"
+
+     # 子机 Worker（钉扎中心 Hub 指纹）：
      ./rtd --tls-auto --token "shared-secret" \
        --hub "https://<中心IP>:7681" \
        --tls-pin "<中心机的SHA-256指纹>"
      ```
+   - **多台子机（推荐共享私有 CA）**：`--tls-pin` 仅支持单个指纹；接入多台子机时，请用同一私有 CA 签发各节点证书（覆盖对应 IP/DNS SAN），并在 Hub 与所有子机上配置 `--tls-cert`、`--tls-key` 与 `--tls-ca /path/to/ca.pem`（或使用受系统信任的证书，如 Let's Encrypt / Tailscale cert）。
 3. **无 URL Token 泄露 + 防 CSWSH**：
    - Web 客户端登录时调用 `POST /api/auth/login` 签发 `HttpOnly; SameSite=Strict; Secure` Cookie，WebSocket 连接不再把 `?token=` 放进 URL；
    - 默认仅允许同源 WebSocket（`CheckOrigin`），并附带 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`；
