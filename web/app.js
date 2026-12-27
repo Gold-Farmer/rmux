@@ -893,13 +893,38 @@
     ];
   }
 
+  let prevFocusBeforePermModal = null;
+  let prevTermFocusedBeforePermModal = false;
+  let suppressPermFocusRestore = false;
+
+  function isPermissionModalOpen() {
+    return !!(els.permissionModal && !els.permissionModal.classList.contains("hidden"));
+  }
+
   function renderPermissionModal() {
     if (!els.permissionModal) return;
     if (state.permissionQueue.length === 0) {
+      const wasOpen = isPermissionModalOpen();
       if (els.btnPermJump) els.btnPermJump.disabled = false;
       els.permissionModal.classList.add("hidden");
+      if (wasOpen) {
+        const restoreEl = prevFocusBeforePermModal;
+        const restoreTerm = prevTermFocusedBeforePermModal;
+        const skipRestore = suppressPermFocusRestore;
+        prevFocusBeforePermModal = null;
+        prevTermFocusedBeforePermModal = false;
+        suppressPermFocusRestore = false;
+        if (!skipRestore) {
+          if (restoreTerm && state.term && typeof state.term.focus === "function" && state.viewMode === "terminal") {
+            state.term.focus();
+          } else if (restoreEl && restoreEl !== els.permissionModal && restoreEl.isConnected !== false && typeof restoreEl.focus === "function") {
+            try { restoreEl.focus(); } catch (_) {}
+          }
+        }
+      }
       return;
     }
+    const wasHidden = !isPermissionModalOpen();
     const current = state.permissionQueue[0];
     const { node, alert, perm } = current;
     const isInFlight = !!current.inFlight;
@@ -985,7 +1010,32 @@
       els.permActions.appendChild(btn);
     }
 
+    if (wasHidden) {
+      const active = document.activeElement;
+      prevFocusBeforePermModal = active && typeof active.focus === "function" ? active : null;
+      prevTermFocusedBeforePermModal = !!(
+        active &&
+        els.termContainer &&
+        typeof els.termContainer.contains === "function" &&
+        els.termContainer.contains(active)
+      );
+      if (active && typeof active.blur === "function") {
+        try { active.blur(); } catch (_) {}
+      }
+      if (state.term && typeof state.term.blur === "function") {
+        try { state.term.blur(); } catch (_) {}
+      }
+    }
+
     els.permissionModal.classList.remove("hidden");
+
+    if (wasHidden && typeof els.permissionModal.focus === "function") {
+      try {
+        els.permissionModal.focus({ preventScroll: true });
+      } catch (_) {
+        try { els.permissionModal.focus(); } catch (_) {}
+      }
+    }
   }
 
   window.__rtdAlertHelpers = {
@@ -1367,6 +1417,7 @@
     term.open(els.termContainer);
 
     term.onData((data) => {
+      if (isPermissionModalOpen()) return;
       if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
         state.termWS.send(data);
       }
@@ -1434,7 +1485,7 @@
         state.term.reset();
         syncTerminalGeometry(findSelectedPane() || pane);
       }
-      if (state.term) state.term.focus();
+      if (state.term && !isPermissionModalOpen()) state.term.focus();
     };
     ws.onmessage = (ev) => {
       if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
@@ -2113,7 +2164,12 @@
       const current = state.permissionQueue[0];
       if (current.inFlight) return;
       state.dismissedPermissionIDs.add(current.key);
-      prunePermissionQueue((item) => item.key === current.key);
+      suppressPermFocusRestore = state.permissionQueue.length === 1;
+      try {
+        prunePermissionQueue((item) => item.key === current.key);
+      } finally {
+        suppressPermFocusRestore = false;
+      }
       await jumpToAlert(current.node, current.alert);
     };
   }
