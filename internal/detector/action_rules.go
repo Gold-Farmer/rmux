@@ -108,57 +108,9 @@ func (r *ActionRule) lastMatch(text string) autoReplyMatch {
 
 // RuleStore manages dynamic filter & direct-action rules in memory (optionally backed by a JSON file).
 type RuleStore struct {
-	mu        sync.RWMutex
-	persistMu sync.Mutex
-	filePath  string
-	rules     []*ActionRule
-	onChange  func([]ActionRule) error
-}
-
-func (s *RuleStore) SetOnChange(fn func([]ActionRule) error) {
-	s.mu.Lock()
-	s.onChange = fn
-	s.mu.Unlock()
-}
-
-// ReplaceAll replaces all in-memory rules from a persisted or replicated cluster snapshot
-// without triggering onChange. Returns true if the effective rule list changed.
-func (s *RuleStore) ReplaceAll(rules []ActionRule) bool {
-	compiled := make([]*ActionRule, 0, len(rules))
-	for _, r := range rules {
-		rc := r
-		if err := rc.compile(); err != nil {
-			continue
-		}
-		compiled = append(compiled, &rc)
-	}
-	s.mu.Lock()
-	changed := !rulesEqual(s.rules, compiled)
-	s.rules = compiled
-	s.mu.Unlock()
-	return changed
-}
-
-func rulesEqual(a, b []*ActionRule) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ID != b[i].ID ||
-			a[i].Name != b[i].Name ||
-			a[i].Enabled != b[i].Enabled ||
-			a[i].SessionRegex != b[i].SessionRegex ||
-			a[i].CommandRegex != b[i].CommandRegex ||
-			a[i].Pattern != b[i].Pattern ||
-			a[i].Action != b[i].Action ||
-			a[i].Reason != b[i].Reason ||
-			a[i].ReplyText != b[i].ReplyText ||
-			a[i].ReplyKey != b[i].ReplyKey ||
-			a[i].ReplyEnter != b[i].ReplyEnter {
-			return false
-		}
-	}
-	return true
+	mu       sync.RWMutex
+	filePath string
+	rules    []*ActionRule
 }
 
 func NewRuleStore(filePath string) (*RuleStore, error) {
@@ -203,9 +155,8 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 	if err := rCopy.compile(); err != nil {
 		return err
 	}
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	prevRules := append([]*ActionRule(nil), s.rules...)
 	replaced := false
 	for i, existing := range s.rules {
@@ -218,35 +169,16 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 	if !replaced {
 		s.rules = append(s.rules, &rCopy)
 	}
-	err := s.persistLocked()
-	cb := s.onChange
-	var snap []ActionRule
-	if err == nil && cb != nil {
-		snap = make([]ActionRule, 0, len(s.rules))
-		for _, r := range s.rules {
-			snap = append(snap, *r)
-		}
-	}
-	if err != nil {
+	if err := s.persistLocked(); err != nil {
 		s.rules = prevRules
+		return err
 	}
-	s.mu.Unlock()
-	if err == nil && cb != nil {
-		if cbErr := cb(snap); cbErr != nil {
-			s.mu.Lock()
-			s.rules = prevRules
-			_ = s.persistLocked()
-			s.mu.Unlock()
-			return cbErr
-		}
-	}
-	return err
+	return nil
 }
 
 func (s *RuleStore) Delete(id string) error {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	prevRules := append([]*ActionRule(nil), s.rules...)
 	next := make([]*ActionRule, 0, len(s.rules))
 	for _, r := range s.rules {
@@ -255,29 +187,11 @@ func (s *RuleStore) Delete(id string) error {
 		}
 	}
 	s.rules = next
-	err := s.persistLocked()
-	cb := s.onChange
-	var snap []ActionRule
-	if err == nil && cb != nil {
-		snap = make([]ActionRule, 0, len(s.rules))
-		for _, r := range s.rules {
-			snap = append(snap, *r)
-		}
-	}
-	if err != nil {
+	if err := s.persistLocked(); err != nil {
 		s.rules = prevRules
+		return err
 	}
-	s.mu.Unlock()
-	if err == nil && cb != nil {
-		if cbErr := cb(snap); cbErr != nil {
-			s.mu.Lock()
-			s.rules = prevRules
-			_ = s.persistLocked()
-			s.mu.Unlock()
-			return cbErr
-		}
-	}
-	return err
+	return nil
 }
 
 func (s *RuleStore) Match(sessionName, currentCmd, text string) *ActionRule {

@@ -1,10 +1,6 @@
 package config
 
-import (
-	"os"
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
 func TestValidateTLSAndTLSEnabled(t *testing.T) {
 	tests := []struct {
@@ -67,20 +63,5 @@ func TestValidateTLSAndTLSEnabled(t *testing.T) {
 				t.Fatalf("TLSEnabled() = %v, want %v", got, tc.wantEnabled)
 			}
 		})
-	}
-}
-
-func TestDefaultPinsFile(t *testing.T) {
-	dir, err := os.UserConfigDir()
-	got := DefaultPinsFile()
-	if err != nil || dir == "" {
-		if got != "" {
-			t.Fatalf("DefaultPinsFile() = %q, want empty when UserConfigDir fails", got)
-		}
-		return
-	}
-	want := filepath.Join(dir, "rtd", "pins.json")
-	if got != want {
-		t.Fatalf("DefaultPinsFile() = %q, want %q", got, want)
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/server"
-	"github.com/Gold-Farmer/rmux/internal/store"
 	"github.com/Gold-Farmer/rmux/internal/tlsutil"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
@@ -59,24 +58,9 @@ func main() {
 		log.Fatalf("[rtd] load rules error: %v", err)
 	}
 
-	notifier, err := notify.NewManagerWithPins(200, cfg.NotifyConfig, cfg.PinsFile)
+	notifier, err := notify.NewManager(200, cfg.NotifyConfig)
 	if err != nil {
-		log.Fatalf("[rtd] load notify/pins config error: %v", err)
-	}
-
-	clusterDB, err := store.Open(cfg.DBFile)
-	if err != nil {
-		log.Fatalf("[rtd] open sqlite state db %s error: %v", cfg.DBFile, err)
-	}
-	defer clusterDB.Close()
-
-	if cfg.PinsFile == "" {
-		legacyPins := config.DefaultPinsFile()
-		if migrated, err := migrateLegacyPins(clusterDB, legacyPins, host); err != nil {
-			log.Printf("[rtd] warning: migrate legacy pins from %s failed: %v", legacyPins, err)
-		} else if migrated {
-			log.Printf("[rtd] migrated legacy pins from %s into %s", legacyPins, clusterDB.Path())
-		}
+		log.Fatalf("[rtd] load notify config error: %v", err)
 	}
 
 	var llm *detector.LLMClassifier
@@ -105,15 +89,6 @@ func main() {
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
-	agg.SetOnRulesApplied(func() {
-		watcher.ReinspectAll(ctx)
-	})
-	if cfg.AdvertiseURL != "" {
-		if err := agg.SetSelfPeer(hub.PeerConfig{Name: host, BaseURL: cfg.AdvertiseURL, Token: cfg.Token}); err != nil {
-			log.Printf("[rtd] warning: invalid --advertise URL %q: %v", cfg.AdvertiseURL, err)
-		}
-	}
-	getClusterSnap, applyClusterSnap := hub.WireClusterStore(clusterDB, host, agg, ruleStore, notifier)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}
@@ -142,7 +117,6 @@ func main() {
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore, notifier)
-	srv.SetClusterStateHandlers(getClusterSnap, applyClusterSnap)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -198,30 +172,6 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
-}
-
-func migrateLegacyPins(st *store.Store, legacyPinsPath, originNode string) (bool, error) {
-	if st == nil || legacyPinsPath == "" {
-		return false, nil
-	}
-	snap, err := st.LoadSnapshot()
-	if err != nil {
-		return false, err
-	}
-	if snap.Version > 0 {
-		return false, nil
-	}
-	pins, err := notify.LoadPinsFile(legacyPinsPath)
-	if err != nil {
-		return false, err
-	}
-	if len(pins) == 0 {
-		return false, nil
-	}
-	if _, err := st.SaveSection(store.SectionPins, pins, originNode); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func bridgeHubEvent(notifier *notify.Manager, host string, ev hub.HubEvent) {
