@@ -1,6 +1,18 @@
 import Foundation
 import UserNotifications
 
+enum QueryEncoder {
+    private static let valueAllowed: CharacterSet = {
+        var cs = CharacterSet.urlQueryAllowed
+        cs.remove(charactersIn: "&=+?#/")
+        return cs
+    }()
+
+    static func encodeValue(_ value: String) -> String? {
+        value.addingPercentEncoding(withAllowedCharacters: valueAllowed)
+    }
+}
+
 @MainActor
 public final class RemoteTmuxStore: ObservableObject {
     @Published public var baseURL: String {
@@ -125,27 +137,22 @@ public final class RemoteTmuxStore: ObservableObject {
     }
 
     public func terminalWebURL() -> URL? {
-        var comps = URLComponents(string: normalizedBaseURL)
-        comps?.queryItems = [URLQueryItem(name: "token", value: token)]
-        return comps?.url
+        guard let encodedToken = QueryEncoder.encodeValue(token),
+              var comps = URLComponents(string: normalizedBaseURL) else { return nil }
+        comps.percentEncodedQuery = "token=\(encodedToken)"
+        return comps.url
     }
 
     private var normalizedBaseURL: String {
         baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    private static let queryValueAllowed: CharacterSet = {
-        var cs = CharacterSet.urlQueryAllowed
-        cs.remove(charactersIn: "&=+?#/")
-        return cs
-    }()
-
     private func openEventsSocket(generation: UInt64) {
         wsTask?.cancel(with: .goingAway, reason: nil)
         let wsBase = normalizedBaseURL
             .replacingOccurrences(of: "https://", with: "wss://")
             .replacingOccurrences(of: "http://", with: "ws://")
-        guard let encodedToken = token.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed),
+        guard let encodedToken = QueryEncoder.encodeValue(token),
               let url = URL(string: "\(wsBase)/ws/events?token=\(encodedToken)") else { return }
 
         let task = session.webSocketTask(with: url)

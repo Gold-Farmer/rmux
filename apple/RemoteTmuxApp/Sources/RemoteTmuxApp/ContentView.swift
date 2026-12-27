@@ -143,13 +143,18 @@ struct SettingsSheet: View {
 enum TerminalWebViewBridge {
     static func urlWithPane(_ url: URL, paneID: String?) -> URL {
         guard let paneID, !paneID.isEmpty,
+              let encodedPane = QueryEncoder.encodeValue(paneID),
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url
         }
-        var items = comps.queryItems ?? []
-        items.removeAll { $0.name == "pane" }
-        items.append(URLQueryItem(name: "pane", value: paneID))
-        comps.queryItems = items
+        var pairs = (comps.percentEncodedQuery ?? "")
+            .split(separator: "&", omittingEmptySubsequences: true)
+            .filter { pair in
+                pair != "pane" && !pair.hasPrefix("pane=")
+            }
+            .map(String.init)
+        pairs.append("pane=\(encodedPane)")
+        comps.percentEncodedQuery = pairs.joined(separator: "&")
         return comps.url ?? url
     }
 
