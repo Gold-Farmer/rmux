@@ -1396,3 +1396,224 @@ func TestPersistenceErrorsPropagateAndRollback(t *testing.T) {
 		t.Fatalf("failed RemovePeer unexpectedly canceled existing peer context: %v", peerCtx.Err())
 	}
 }
+
+func TestReplicatedRuleChangeTriggersReinspectCallback(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	rules, err := detector.NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	agg := NewAggregator("node-a", nil, "", nil)
+
+	var calls atomic.Int32
+	done := make(chan int32, 4)
+	agg.SetOnRulesApplied(func() {
+		done <- calls.Add(1)
+	})
+	_, applySnap := WireClusterStore(st, "node-a", agg, rules, nil)
+
+	now := time.Now().UTC()
+	rules1, _ := json.Marshal([]detector.ActionRule{{ID: "r1", Name: "r1", Enabled: true, Pattern: "AAA", Action: "ignore"}})
+	if applied, err := applySnap(store.ClusterSnapshot{Version: 1, UpdatedAt: now, OriginNode: "hub", Rules: rules1}); err != nil || !applied {
+		t.Fatalf("applySnap v1 = (%v, %v)", applied, err)
+	}
+	select {
+	case n := <-done:
+		if n != 1 {
+			t.Fatalf("expected call 1, got %d", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for onRulesApplied on v1")
+	}
+
+	// Same rules with only pins changing must NOT trigger reinspection.
+	pins2, _ := json.Marshal([]notify.PinnedSession{{Node: "hub", Socket: "default", Session: "s1"}})
+	if applied, err := applySnap(store.ClusterSnapshot{Version: 2, UpdatedAt: now.Add(time.Second), OriginNode: "hub", Rules: rules1, Pins: pins2}); err != nil || !applied {
+		t.Fatalf("applySnap v2 = (%v, %v)", applied, err)
+	}
+	select {
+	case n := <-done:
+		t.Fatalf("unexpected onRulesApplied (%d) when rules were unchanged", n)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Modified rule pattern MUST trigger reinspection again.
+	rules3, _ := json.Marshal([]detector.ActionRule{{ID: "r1", Name: "r1", Enabled: true, Pattern: "BBB", Action: "ignore"}})
+	if applied, err := applySnap(store.ClusterSnapshot{Version: 3, UpdatedAt: now.Add(2 * time.Second), OriginNode: "hub", Rules: rules3, Pins: pins2}); err != nil || !applied {
+		t.Fatalf("applySnap v3 = (%v, %v)", applied, err)
+	}
+	select {
+	case n := <-done:
+		if n != 2 {
+			t.Fatalf("expected call 2, got %d", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for onRulesApplied on v3")
+	}
+}
+
+func TestHealthyOneWayPeerMutationPulledByPeriodicSync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		workerWSDials  int
+		workerPostHits int
+		workerSnap     store.ClusterSnapshot
+		replica2Snap   store.ClusterSnapshot
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "worker"})
+		case "/api/cluster/state":
+			if r.Method == http.MethodPost {
+				mu.Lock()
+				workerPostHits++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+				return
+			}
+			mu.Lock()
+			s := workerSnap
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(s)
+		case "/ws/events":
+			mu.Lock()
+			workerWSDials++
+			mu.Unlock()
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	replica2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"hostname": "replica2"})
+		case "/api/cluster/state":
+			if r.Method == http.MethodPost {
+				var incoming store.ClusterSnapshot
+				if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				replica2Snap = incoming
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "applied": true})
+				return
+			}
+			mu.Lock()
+			s := replica2Snap
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(s)
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer replica2Srv.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	rules, _ := detector.NewRuleStore("")
+	notifier, _ := notify.NewManager(50, "")
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.syncPollInterval = 25 * time.Millisecond
+	var ruleApplied atomic.Int32
+	agg.SetOnRulesApplied(func() { ruleApplied.Add(1) })
+	WireClusterStore(st, "hub", agg, rules, notifier)
+
+	if err := agg.Start(ctx, []PeerConfig{
+		{Name: "worker", BaseURL: workerSrv.URL},
+		{Name: "replica2", BaseURL: replica2Srv.URL},
+	}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		connected := 0
+		for _, p := range agg.ListPeers() {
+			if p.Connected {
+				connected++
+			}
+		}
+		if connected == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let initial empty handshake settle.
+	time.Sleep(40 * time.Millisecond)
+
+	// Worker receives a local mutation without any outgoing connection back to hub.
+	pins, _ := json.Marshal([]notify.PinnedSession{{Node: "worker", Socket: "default", Session: "worker-pin"}})
+	wRules, _ := json.Marshal([]detector.ActionRule{{ID: "w-rule", Name: "w-rule", Enabled: true, Pattern: "WAIT", Action: "ignore"}})
+	mu.Lock()
+	workerSnap = store.ClusterSnapshot{
+		Version:    1,
+		UpdatedAt:  time.Now().UTC(),
+		OriginNode: "worker",
+		Pins:       pins,
+		Rules:      wRules,
+	}
+	mu.Unlock()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		hubSnap, _ := st.LoadSnapshot()
+		mu.Lock()
+		repVer := replica2Snap.Version
+		dials := workerWSDials
+		posts := workerPostHits
+		mu.Unlock()
+		if hubSnap.Version == 1 && repVer == 1 && ruleApplied.Load() == 1 &&
+			len(notifier.ListPins()) == 1 && notifier.ListPins()[0].Session == "worker-pin" &&
+			len(rules.List()) == 1 && rules.List()[0].ID == "w-rule" {
+			if dials != 1 {
+				t.Fatalf("expected one-way pull without WS reconnect, got %d WS dials", dials)
+			}
+			if posts != 0 {
+				t.Fatalf("hub should not echo worker's snapshot back to worker, got %d POSTs", posts)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	hubSnap, _ := st.LoadSnapshot()
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("timed out waiting for periodic pull + fan-out: hubVer=%d repVer=%d ruleApplied=%d workerDials=%d workerPosts=%d",
+		hubSnap.Version, replica2Snap.Version, ruleApplied.Load(), workerWSDials, workerPostHits)
+}

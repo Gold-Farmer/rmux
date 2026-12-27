@@ -35,6 +35,20 @@ func (a *Aggregator) SetOnPeerDirectoryChange(fn func(peers []PeerConfig, remove
 	a.mu.Unlock()
 }
 
+// SetOnRulesApplied registers an optional callback invoked asynchronously whenever
+// a replicated cluster snapshot changes the effective RuleStore rules.
+func (a *Aggregator) SetOnRulesApplied(fn func()) {
+	a.mu.Lock()
+	a.onRulesApplied = fn
+	a.mu.Unlock()
+}
+
+func (a *Aggregator) getOnRulesApplied() func() {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.onRulesApplied
+}
+
 // SetSelfPeer records this node's own reachable connection metadata so replicated
 // peer directories include the originating node when known.
 func (a *Aggregator) SetSelfPeer(cfg PeerConfig) error {
@@ -220,6 +234,10 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 // ReplicateClusterState asynchronously pushes snap to all currently connected peers.
 // Failed pushes mark the peer dirty so its live sync loop retries without requiring a reconnect.
 func (a *Aggregator) ReplicateClusterState(snap store.ClusterSnapshot) {
+	a.replicateToPeersExcept(snap, "")
+}
+
+func (a *Aggregator) replicateToPeersExcept(snap store.ClusterSnapshot, skipPeer string) {
 	if snap.Version == 0 {
 		return
 	}
@@ -234,7 +252,7 @@ func (a *Aggregator) ReplicateClusterState(snap store.ClusterSnapshot) {
 	}
 	targets := make([]target, 0, len(a.peers))
 	for _, rt := range a.peers {
-		if rt.connected {
+		if rt.connected && (skipPeer == "" || rt.cfg.Name != skipPeer) {
 			targets = append(targets, target{cfg: rt.cfg, rt: rt})
 		}
 	}
@@ -265,6 +283,10 @@ func (a *Aggregator) runPeerClusterSyncLoop(ctx context.Context, rt *peerRuntime
 	baseRetry := a.syncRetryInterval
 	if baseRetry <= 0 {
 		baseRetry = 2 * time.Second
+	}
+	pollInterval := a.syncPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 15 * time.Second
 	}
 	const maxRetry = 30 * time.Second
 	backoff := baseRetry
@@ -300,11 +322,20 @@ func (a *Aggregator) runPeerClusterSyncLoop(ctx context.Context, rt *peerRuntime
 		a.mu.RUnlock()
 
 		if !dirty {
+			pollTimer := time.NewTimer(pollInterval)
 			select {
 			case <-ctx.Done():
+				pollTimer.Stop()
 				return
 			case <-rt.syncCh:
+				pollTimer.Stop()
+				continue
+			case <-pollTimer.C:
 			}
+			if ctx.Err() != nil {
+				return
+			}
+			attemptSync()
 			continue
 		}
 
@@ -352,6 +383,9 @@ func (a *Aggregator) syncClusterStateWithPeer(ctx context.Context, cfg PeerConfi
 		}
 		if applied {
 			log.Printf("[cluster] recovered cluster state v%d (origin=%s) from peer %q", peerSnap.Version, peerSnap.OriginNode, cfg.Name)
+			if nextSnap, err := getSnap(); err == nil {
+				a.replicateToPeersExcept(nextSnap, cfg.Name)
+			}
 		}
 		return nil
 	}
@@ -527,11 +561,12 @@ func WireClusterStore(
 	getSnap func() (store.ClusterSnapshot, error),
 	applySnap func(store.ClusterSnapshot) (bool, error),
 ) {
-	applyInMemory := func(snap store.ClusterSnapshot) {
+	applyInMemory := func(snap store.ClusterSnapshot) bool {
+		var rulesChanged bool
 		if len(snap.Rules) > 0 && rules != nil {
 			var loaded []detector.ActionRule
 			if err := json.Unmarshal(snap.Rules, &loaded); err == nil {
-				rules.ReplaceAll(loaded)
+				rulesChanged = rules.ReplaceAll(loaded)
 			}
 		}
 		if notifier != nil {
@@ -557,6 +592,7 @@ func WireClusterStore(
 				agg.ApplyPeerDirectory(loaded, removed, hasRemoved)
 			}
 		}
+		return rulesChanged
 	}
 
 	// Restore existing local SQLite snapshot on startup.
@@ -600,9 +636,14 @@ func WireClusterStore(
 		}
 		// Keep in-memory state aligned with the committed snapshot if a remote
 		// apply ran right before we acquired applyMu.
-		applyInMemory(snap)
+		rulesChanged := applyInMemory(snap)
 		applyMu.Unlock()
 
+		if rulesChanged && agg != nil {
+			if fn := agg.getOnRulesApplied(); fn != nil {
+				go fn()
+			}
+		}
 		if agg != nil {
 			agg.ReplicateClusterState(snap)
 		}
@@ -633,16 +674,22 @@ func WireClusterStore(
 	}
 	applySnap = func(incoming store.ClusterSnapshot) (bool, error) {
 		applyMu.Lock()
-		defer applyMu.Unlock()
-
 		if len(incoming.Alerts) > 0 {
 			incoming.Alerts = canonicalizeAlertsRaw(incoming.Alerts, incoming.OriginNode)
 		}
 		applied, next, err := st.ApplyRemoteSnapshot(incoming)
 		if err != nil || !applied {
+			applyMu.Unlock()
 			return applied, err
 		}
-		applyInMemory(next)
+		rulesChanged := applyInMemory(next)
+		applyMu.Unlock()
+
+		if rulesChanged && agg != nil {
+			if fn := agg.getOnRulesApplied(); fn != nil {
+				go fn()
+			}
+		}
 		return true, nil
 	}
 

@@ -149,6 +149,7 @@ type Aggregator struct {
 	wsDialer             *websocket.Dialer
 	terminalPingInterval time.Duration
 	syncRetryInterval    time.Duration
+	syncPollInterval     time.Duration
 	collector            *sysinfo.Collector
 
 	mu               sync.RWMutex
@@ -162,6 +163,7 @@ type Aggregator struct {
 	ctx              context.Context
 	onPeersChange    func([]PeerConfig) error
 	onPeerDirChange  func([]PeerConfig, []string) error
+	onRulesApplied   func()
 	getClusterSnap   func() (store.ClusterSnapshot, error)
 	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
 }

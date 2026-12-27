@@ -122,8 +122,8 @@ func (s *RuleStore) SetOnChange(fn func([]ActionRule) error) {
 }
 
 // ReplaceAll replaces all in-memory rules from a persisted or replicated cluster snapshot
-// without triggering onChange.
-func (s *RuleStore) ReplaceAll(rules []ActionRule) {
+// without triggering onChange. Returns true if the effective rule list changed.
+func (s *RuleStore) ReplaceAll(rules []ActionRule) bool {
 	compiled := make([]*ActionRule, 0, len(rules))
 	for _, r := range rules {
 		rc := r
@@ -133,8 +133,32 @@ func (s *RuleStore) ReplaceAll(rules []ActionRule) {
 		compiled = append(compiled, &rc)
 	}
 	s.mu.Lock()
+	changed := !rulesEqual(s.rules, compiled)
 	s.rules = compiled
 	s.mu.Unlock()
+	return changed
+}
+
+func rulesEqual(a, b []*ActionRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Name != b[i].Name ||
+			a[i].Enabled != b[i].Enabled ||
+			a[i].SessionRegex != b[i].SessionRegex ||
+			a[i].CommandRegex != b[i].CommandRegex ||
+			a[i].Pattern != b[i].Pattern ||
+			a[i].Action != b[i].Action ||
+			a[i].Reason != b[i].Reason ||
+			a[i].ReplyText != b[i].ReplyText ||
+			a[i].ReplyKey != b[i].ReplyKey ||
+			a[i].ReplyEnter != b[i].ReplyEnter {
+			return false
+		}
+	}
+	return true
 }
 
 func NewRuleStore(filePath string) (*RuleStore, error) {
