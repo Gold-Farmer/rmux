@@ -35,7 +35,8 @@ type cmdResult struct {
 }
 
 type pendingCmd struct {
-	ch chan cmdResult
+	ch     chan cmdResult
+	onDone func(cmdResult)
 }
 
 // ControlConn represents one persistent `tmux -C attach-session -f ignore-size -t <session>` pipe.
@@ -93,7 +94,9 @@ func (c *ControlConn) readLoop(
 	defer func() {
 		c.closeOnce.Do(func() { close(c.closed) })
 		c.failAllPending(errors.New("control connection closed"))
-		_ = c.cmd.Wait()
+		if c.cmd != nil {
+			_ = c.cmd.Wait()
+		}
 		if onTopology != nil {
 			onTopology(ControlTopologyEvent{
 				Kind:        "%exit",
@@ -196,11 +199,16 @@ func (c *ControlConn) resolveNextPending(out string, isErr bool) {
 	c.pending = c.pending[1:]
 	c.pendingMu.Unlock()
 
+	var res cmdResult
 	if isErr {
-		p.ch <- cmdResult{err: errors.New(strings.TrimSpace(out))}
+		res = cmdResult{err: errors.New(strings.TrimSpace(out))}
 	} else {
-		p.ch <- cmdResult{output: out}
+		res = cmdResult{output: out}
 	}
+	if p.onDone != nil {
+		p.onDone(res)
+	}
+	p.ch <- res
 }
 
 func (c *ControlConn) failAllPending(err error) {
@@ -245,6 +253,73 @@ func (c *ControlConn) Exec(ctx context.Context, cmdLine string) (string, error) 
 	}
 }
 
+// ExecPair sends two commands back-to-back in a single write on the Control Mode pipe
+// and invokes onDone synchronously inside readLoop when the second command finishes.
+func (c *ControlConn) ExecPair(ctx context.Context, cmd1, cmd2 string, onDone func(cmdResult, cmdResult)) (cmdResult, cmdResult, error) {
+	ch1 := make(chan cmdResult, 1)
+	ch2 := make(chan cmdResult, 1)
+
+	c.writeMu.Lock()
+	select {
+	case <-c.closed:
+		c.writeMu.Unlock()
+		return cmdResult{}, cmdResult{}, errors.New("control connection closed")
+	default:
+	}
+
+	var firstRes cmdResult
+	c.pendingMu.Lock()
+	c.pending = append(c.pending,
+		pendingCmd{
+			ch: ch1,
+			onDone: func(r cmdResult) {
+				firstRes = r
+			},
+		},
+		pendingCmd{
+			ch: ch2,
+			onDone: func(r cmdResult) {
+				if onDone != nil {
+					onDone(firstRes, r)
+				}
+			},
+		},
+	)
+	c.pendingMu.Unlock()
+
+	_, err := io.WriteString(c.stdin, cmd1+"\n"+cmd2+"\n")
+	c.writeMu.Unlock()
+	if err != nil {
+		return cmdResult{}, cmdResult{}, err
+	}
+
+	wait := func(ch <-chan cmdResult) (cmdResult, error) {
+		select {
+		case res := <-ch:
+			return res, nil
+		case <-ctx.Done():
+			return cmdResult{}, ctx.Err()
+		case <-c.closed:
+			select {
+			case res := <-ch:
+				return res, nil
+			default:
+				return cmdResult{}, errors.New("control connection closed")
+			}
+		}
+	}
+
+	res1, err := wait(ch1)
+	if err != nil {
+		return cmdResult{}, cmdResult{}, err
+	}
+	res2, err := wait(ch2)
+	if err != nil {
+		return res1, cmdResult{}, err
+	}
+	return res1, res2, nil
+}
+
 func (c *ControlConn) Close() {
 	c.writeMu.Lock()
 	_, _ = io.WriteString(c.stdin, "detach-client\n")
@@ -275,6 +350,11 @@ func isOctal(b byte) bool {
 	return b >= '0' && b <= '7'
 }
 
+type paneSub struct {
+	ch    chan []byte
+	ready bool
+}
+
 // ControlHub manages persistent `tmux -C` connections to all active sessions on a tmux server.
 // It provides zero-polling %output streaming and zero-fork command execution.
 type ControlHub struct {
@@ -283,7 +363,7 @@ type ControlHub struct {
 	mu       sync.RWMutex
 	closed   bool
 	conns    map[string]*ControlConn // sessionName -> ControlConn
-	paneSubs map[string]map[chan []byte]struct{}
+	paneSubs map[string]map[*paneSub]struct{}
 
 	onOutput   func(ControlOutputEvent)
 	onTopology func(ControlTopologyEvent)
@@ -293,7 +373,7 @@ func NewControlHub(client *Client) *ControlHub {
 	return &ControlHub{
 		client:   client,
 		conns:    make(map[string]*ControlConn),
-		paneSubs: make(map[string]map[chan []byte]struct{}),
+		paneSubs: make(map[string]map[*paneSub]struct{}),
 	}
 }
 
@@ -367,19 +447,46 @@ func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
 }
 
 func (h *ControlHub) handleOutput(ev ControlOutputEvent) {
-	// 1. Forward raw terminal bytes to any WebSocket viewers subscribed to this pane
+	// 1. Forward raw terminal bytes to any WebSocket viewers subscribed to this pane.
+	// If a subscriber buffer fills, drop and close the subscription so the client
+	// reconnects and rehydrates rather than silently losing incremental terminal bytes.
+	var overflow []*paneSub
 	h.mu.RLock()
 	subs := h.paneSubs[ev.PaneID]
-	for ch := range subs {
+	for sub := range subs {
+		if !sub.ready {
+			continue
+		}
 		cp := make([]byte, len(ev.Data))
 		copy(cp, ev.Data)
 		select {
-		case ch <- cp:
+		case sub.ch <- cp:
 		default:
+			overflow = append(overflow, sub)
 		}
 	}
 	cb := h.onOutput
 	h.mu.RUnlock()
+
+	if len(overflow) > 0 {
+		var toClose []chan []byte
+		h.mu.Lock()
+		if m := h.paneSubs[ev.PaneID]; m != nil {
+			for _, sub := range overflow {
+				if _, ok := m[sub]; ok {
+					delete(m, sub)
+					toClose = append(toClose, sub.ch)
+				}
+			}
+			if len(m) == 0 {
+				delete(h.paneSubs, ev.PaneID)
+			}
+		}
+		h.mu.Unlock()
+		for _, ch := range toClose {
+			close(ch)
+		}
+	}
 
 	// 2. Pass to intervention filter/pipeline
 	if cb != nil {
@@ -398,30 +505,110 @@ func (h *ControlHub) handleTopology(ev ControlTopologyEvent) {
 
 // SubscribePaneOutput subscribes to real-time raw terminal bytes for a single paneID.
 func (h *ControlHub) SubscribePaneOutput(paneID string) (chan []byte, func()) {
-	ch := make(chan []byte, 128)
+	sub := &paneSub{ch: make(chan []byte, 128), ready: true}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		close(ch)
-		return ch, func() {}
+		close(sub.ch)
+		return sub.ch, func() {}
 	}
 	if h.paneSubs[paneID] == nil {
-		h.paneSubs[paneID] = make(map[chan []byte]struct{})
+		h.paneSubs[paneID] = make(map[*paneSub]struct{})
 	}
-	h.paneSubs[paneID][ch] = struct{}{}
+	h.paneSubs[paneID][sub] = struct{}{}
 	h.mu.Unlock()
 
 	cancel := func() {
 		h.mu.Lock()
 		if m := h.paneSubs[paneID]; m != nil {
-			delete(m, ch)
+			delete(m, sub)
 			if len(m) == 0 {
 				delete(h.paneSubs, paneID)
 			}
 		}
 		h.mu.Unlock()
 	}
-	return ch, cancel
+	return sub.ch, cancel
+}
+
+// SubscribeAndHydrate registers a gated subscription and captures the pane's screen and cursor
+// synchronized on the Control Mode stream so output already included in the snapshot is not
+// replayed, while output emitted strictly after the snapshot is queued on the returned channel.
+func (h *ControlHub) SubscribeAndHydrate(ctx context.Context, paneID string, lines int, withANSI bool) (string, *PaneCursor, chan []byte, func(), error) {
+	if lines <= 0 {
+		lines = 150
+	}
+	sub := &paneSub{ch: make(chan []byte, 128), ready: false}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return "", nil, nil, nil, errors.New("control hub closed")
+	}
+	if h.paneSubs[paneID] == nil {
+		h.paneSubs[paneID] = make(map[*paneSub]struct{})
+	}
+	h.paneSubs[paneID][sub] = struct{}{}
+	h.mu.Unlock()
+
+	cancel := func() {
+		h.mu.Lock()
+		if m := h.paneSubs[paneID]; m != nil {
+			delete(m, sub)
+			if len(m) == 0 {
+				delete(h.paneSubs, paneID)
+			}
+		}
+		h.mu.Unlock()
+	}
+	activate := func() {
+		h.mu.Lock()
+		if !h.closed {
+			sub.ready = true
+		}
+		h.mu.Unlock()
+	}
+
+	if conn := h.anyConn(); conn != nil {
+		ansiFlag := ""
+		if withANSI {
+			ansiFlag = " -e"
+		}
+		captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(paneID), lines)
+		cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux("#{cursor_x} #{cursor_y} #{cursor_flag}"))
+		res1, res2, err := conn.ExecPair(ctx, captureCmd, cursorCmd, func(first, _ cmdResult) {
+			if first.err == nil {
+				activate()
+			}
+		})
+		if err == nil && res1.err == nil {
+			var cursor *PaneCursor
+			if res2.err == nil {
+				if cur, perr := ParsePaneCursor(res2.output); perr == nil {
+					cursor = &cur
+				}
+			}
+			return res1.output, cursor, sub.ch, cancel, nil
+		}
+		h.mu.RLock()
+		closed := h.closed
+		h.mu.RUnlock()
+		if closed {
+			cancel()
+			return "", nil, nil, nil, errors.New("control hub closed")
+		}
+	}
+
+	snap, err := h.client.CapturePane(ctx, paneID, lines, withANSI)
+	if err != nil {
+		cancel()
+		return "", nil, nil, nil, err
+	}
+	var cursor *PaneCursor
+	if cur, curErr := h.client.CapturePaneCursor(ctx, paneID); curErr == nil {
+		cursor = &cur
+	}
+	activate()
+	return snap, cursor, sub.ch, cancel, nil
 }
 
 func (h *ControlHub) anyConn() *ControlConn {
@@ -542,14 +729,14 @@ func (h *ControlHub) CloseAll() {
 	conns := h.conns
 	h.conns = make(map[string]*ControlConn)
 	subs := h.paneSubs
-	h.paneSubs = make(map[string]map[chan []byte]struct{})
+	h.paneSubs = make(map[string]map[*paneSub]struct{})
 	h.mu.Unlock()
 	for _, c := range conns {
 		c.Close()
 	}
 	for _, m := range subs {
-		for ch := range m {
-			close(ch)
+		for sub := range m {
+			close(sub.ch)
 		}
 	}
 }

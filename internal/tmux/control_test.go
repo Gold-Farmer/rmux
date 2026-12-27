@@ -1,6 +1,11 @@
 package tmux
 
-import "testing"
+import (
+	"context"
+	"io"
+	"testing"
+	"time"
+)
 
 func TestUnescapeOctal(t *testing.T) {
 	in := `HELLO\015\012\033[32mOK\033[0m\134`
@@ -117,4 +122,102 @@ func TestParsePaneCursor(t *testing.T) {
 	if _, err := ParsePaneCursor("-1 0 1"); err == nil {
 		t.Fatalf("expected error for negative cursor_x")
 	}
+}
+
+func TestControlHubOverflowClosesSubscriber(t *testing.T) {
+	hub := NewControlHub(NewClient("tmux", "default", ""))
+	ch, cancel := hub.SubscribePaneOutput("%0")
+	defer cancel()
+
+	// Fill the 128-entry buffer completely, then send one more chunk to trigger overflow disconnect.
+	for i := 0; i < 129; i++ {
+		hub.handleOutput(ControlOutputEvent{
+			PaneID:     "%0",
+			Data:       []byte("x"),
+			ReceivedAt: time.Now(),
+		})
+	}
+
+	// Drain buffered entries and confirm the channel is closed rather than silently dropping bytes.
+	count := 0
+	for range ch {
+		count++
+	}
+	if count != 128 {
+		t.Fatalf("drained %d chunks before close, want 128", count)
+	}
+
+	// Subsequent output and cancel/CloseAll must not panic.
+	hub.handleOutput(ControlOutputEvent{PaneID: "%0", Data: []byte("after"), ReceivedAt: time.Now()})
+	cancel()
+	hub.CloseAll()
+}
+
+func TestControlHubHydrationBoundary(t *testing.T) {
+	hub := NewControlHub(NewClient("/nonexistent/tmux-test", "default", ""))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+
+	cc := &ControlConn{
+		sessionName: "work",
+		stdin:       outW,
+		closed:      make(chan struct{}),
+	}
+	hub.conns["work"] = cc
+
+	// Drain commands written by ExecPair and emit pre-capture output, capture+cursor replies,
+	// and immediate post-capture output on the same Control Mode stream.
+	go cc.readLoop(inR, hub.handleOutput, hub.handleTopology)
+	go func() {
+		buf := make([]byte, 1024)
+		_, _ = outR.Read(buf)
+		_, _ = io.WriteString(inW,
+			"%output %0 PRE\n"+
+				"%begin 1 1 1\n"+
+				"PRE\n"+
+				"%end 1 1 1\n"+
+				"%begin 1 2 1\n"+
+				"3 0 1\n"+
+				"%end 1 2 1\n"+
+				"%output %0 POST\n")
+	}()
+	defer inW.Close()
+
+	snap, cursor, ch, cancel, err := hub.SubscribeAndHydrate(context.Background(), "%0", 150, true)
+	if err != nil {
+		t.Fatalf("SubscribeAndHydrate: %v", err)
+	}
+	defer cancel()
+
+	if snap != "PRE" {
+		t.Fatalf("snap = %q, want PRE", snap)
+	}
+	if cursor == nil || cursor.X != 3 || cursor.Y != 0 || !cursor.Visible {
+		t.Fatalf("cursor = %+v, want {X:3 Y:0 Visible:true}", cursor)
+	}
+
+	select {
+	case chunk, ok := <-ch:
+		if !ok {
+			t.Fatalf("expected POST chunk, channel closed")
+		}
+		if string(chunk) != "POST" {
+			t.Fatalf("first streamed chunk = %q, want POST (PRE must not be duplicated)", string(chunk))
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for POST chunk")
+	}
+
+	select {
+	case extra, ok := <-ch:
+		if ok {
+			t.Fatalf("unexpected extra chunk %q", string(extra))
+		}
+	default:
+	}
+
+	_ = outW.Close()
+	_ = inW.Close()
+	<-cc.closed
 }

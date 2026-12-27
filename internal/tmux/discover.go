@@ -292,6 +292,14 @@ func (m *ServerManager) SubscribePaneOutput(qualifiedPaneID string) (chan []byte
 	return ch, cancel, nil
 }
 
+func (m *ServerManager) SubscribeAndHydrate(ctx context.Context, qualifiedPaneID string, lines int, withANSI bool) (string, *PaneCursor, chan []byte, func(), error) {
+	hub, rawID, err := m.resolveHub(qualifiedPaneID)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	return hub.SubscribeAndHydrate(ctx, rawID, lines, withANSI)
+}
+
 // NewSession creates a session on the specified socket (or "default" / pinned server if empty).
 func (m *ServerManager) NewSession(ctx context.Context, socketName, name, dir, command string) error {
 	var tc *Client

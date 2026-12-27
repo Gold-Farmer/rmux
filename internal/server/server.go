@@ -338,7 +338,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outCh, cancelSub, err := s.mgr.SubscribePaneOutput(paneID)
+	snap, cursor, outCh, cancelSub, err := s.mgr.SubscribeAndHydrate(r.Context(), paneID, 150, true)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -360,16 +360,9 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. Hydrate current visible screen + recent scrollback with ANSI colors and restore cursor
-	snap, snapErr := s.mgr.CapturePane(r.Context(), paneID, 150, true)
-	var cursor *tmux.PaneCursor
-	if cur, curErr := s.mgr.CapturePaneCursor(r.Context(), paneID); curErr == nil {
-		cursor = &cur
-	}
-	if snapErr == nil {
-		if hydrated := formatHydration(snap, cursor); hydrated != "" {
-			if err := writeBin([]byte(hydrated)); err != nil {
-				return
-			}
+	if hydrated := formatHydration(snap, cursor); hydrated != "" {
+		if err := writeBin([]byte(hydrated)); err != nil {
+			return
 		}
 	}
 

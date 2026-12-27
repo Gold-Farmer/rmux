@@ -15,7 +15,16 @@ public final class RemoteTmuxStore: ObservableObject {
     @Published public var errorMessage: String?
 
     private var wsTask: URLSessionWebSocketTask?
+    private var connectTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private let session = URLSession(configuration: .default)
+
+    private enum FetchResult {
+        case connected
+        case retry
+        case unauthorized
+    }
 
     public init() {
         self.baseURL = UserDefaults.standard.string(forKey: "rtmux_base_url") ?? "http://127.0.0.1:7681"
@@ -33,36 +42,64 @@ public final class RemoteTmuxStore: ObservableObject {
     public func connect() {
         disconnect()
         errorMessage = nil
+        let generation = connectionGeneration
 
-        Task {
-            await fetchPanes()
-            openEventsSocket()
+        connectTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.connectionGeneration == generation else { return }
+            switch await self.fetchPanesInternal(expectedGeneration: generation) {
+            case .connected:
+                guard !Task.isCancelled, self.connectionGeneration == generation else { return }
+                self.openEventsSocket(generation: generation)
+            case .retry:
+                guard !Task.isCancelled, self.connectionGeneration == generation else { return }
+                self.scheduleReconnect(generation: generation)
+            case .unauthorized:
+                return
+            }
         }
     }
 
     public func disconnect() {
+        connectionGeneration &+= 1
+        connectTask?.cancel()
+        connectTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         isConnected = false
     }
 
     public func fetchPanes() async {
-        guard let url = URL(string: "\(normalizedBaseURL)/api/panes") else { return }
+        _ = await fetchPanesInternal(expectedGeneration: nil)
+    }
+
+    private func fetchPanesInternal(expectedGeneration: UInt64?) async -> FetchResult {
+        guard let url = URL(string: "\(normalizedBaseURL)/api/panes") else { return .unauthorized }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         do {
             let (data, resp) = try await session.data(for: req)
+            if let expectedGeneration, (Task.isCancelled || connectionGeneration != expectedGeneration) {
+                return .unauthorized
+            }
             if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
                 errorMessage = "Token 无效，请检查认证配置"
-                return
+                isConnected = false
+                return .unauthorized
             }
             let decoded = try JSONDecoder().decode(PanesResponse.self, from: data)
             self.hostname = decoded.hostname
             self.panes = decoded.panes
             self.isConnected = true
+            return .connected
         } catch {
+            if let expectedGeneration, (Task.isCancelled || connectionGeneration != expectedGeneration) {
+                return .unauthorized
+            }
             self.errorMessage = error.localizedDescription
             self.isConnected = false
+            return .retry
         }
     }
 
@@ -97,7 +134,8 @@ public final class RemoteTmuxStore: ObservableObject {
         baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    private func openEventsSocket() {
+    private func openEventsSocket(generation: UInt64) {
+        wsTask?.cancel(with: .goingAway, reason: nil)
         let wsBase = normalizedBaseURL
             .replacingOccurrences(of: "https://", with: "wss://")
             .replacingOccurrences(of: "http://", with: "ws://")
@@ -108,13 +146,17 @@ public final class RemoteTmuxStore: ObservableObject {
         self.wsTask = task
         task.resume()
         self.isConnected = true
-        listenNext(task: task)
+        listenNext(task: task, generation: generation)
     }
 
-    private func listenNext(task: URLSessionWebSocketTask) {
+    private func listenNext(task: URLSessionWebSocketTask, generation: UInt64) {
         task.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      self.connectionGeneration == generation,
+                      self.wsTask === task else {
+                    return
+                }
                 switch result {
                 case .success(let msg):
                     if case .string(let text) = msg,
@@ -122,10 +164,41 @@ public final class RemoteTmuxStore: ObservableObject {
                        let event = try? JSONDecoder().decode(WatcherEvent.self, from: data) {
                         self.handleEvent(event)
                     }
-                    self.listenNext(task: task)
+                    self.listenNext(task: task, generation: generation)
                 case .failure:
                     self.isConnected = false
+                    self.wsTask?.cancel(with: .goingAway, reason: nil)
+                    self.wsTask = nil
+                    self.scheduleReconnect(generation: generation)
                 }
+            }
+        }
+    }
+
+    private func scheduleReconnect(generation: UInt64) {
+        guard connectionGeneration == generation, !token.isEmpty else { return }
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.connectionGeneration == generation,
+                  !self.token.isEmpty else {
+                return
+            }
+            switch await self.fetchPanesInternal(expectedGeneration: generation) {
+            case .connected:
+                guard !Task.isCancelled, self.connectionGeneration == generation else { return }
+                self.openEventsSocket(generation: generation)
+            case .retry:
+                guard !Task.isCancelled, self.connectionGeneration == generation else { return }
+                self.scheduleReconnect(generation: generation)
+            case .unauthorized:
+                return
             }
         }
     }
