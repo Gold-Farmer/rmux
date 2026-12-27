@@ -131,10 +131,16 @@
     const res = await fetch(`${base}${path}`, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
       showAuthModal();
-      throw new Error("unauthorized");
+      const err = new Error("unauthorized");
+      err.status = 401;
+      throw err;
     }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -208,6 +214,9 @@
       connected: false,
       panes: [],
       ws: null,
+      retryTimer: null,
+      retryAttempts: 0,
+      connectGen: 0,
     }));
     saveNodesConfig();
   }
@@ -318,10 +327,37 @@
     }
   }
 
-  async function connectNode(node) {
-    if (!node.token) return;
+  function clearNodeRetry(node) {
+    if (node.retryTimer) {
+      clearTimeout(node.retryTimer);
+      node.retryTimer = null;
+    }
+  }
+
+  function scheduleNodeRetry(node, gen) {
+    clearNodeRetry(node);
+    if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+    const attempt = node.retryAttempts || 0;
+    const delay = Math.min(3000 * Math.pow(2, attempt), 30000);
+    node.retryAttempts = attempt + 1;
+    node.retryTimer = setTimeout(() => {
+      node.retryTimer = null;
+      if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+      connectNode(node, true);
+    }, delay);
+  }
+
+  async function connectNode(node, isRetry = false) {
+    clearNodeRetry(node);
+    const gen = (node.connectGen || 0) + 1;
+    node.connectGen = gen;
+    if (!isRetry) node.retryAttempts = 0;
+    if (!node.token || !state.nodes.includes(node)) return;
     try {
       const data = await nodeAPI(node, "/api/panes");
+      if (!state.nodes.includes(node) || node.connectGen !== gen) return;
+      clearNodeRetry(node);
+      node.retryAttempts = 0;
       node.hostname = data.hostname || node.hostname;
       node.sockets = data.sockets || [];
       node.llmEnabled = !!data.llm_enabled;
@@ -338,9 +374,15 @@
         if (first) selectPane(first);
       }
     } catch (err) {
+      if (!state.nodes.includes(node) || node.connectGen !== gen) return;
       node.connected = false;
       updateConnectionHeader();
       console.error("connectNode error:", node.baseURL, err);
+      if (err && (err.status === 401 || err.status === 403)) {
+        clearNodeRetry(node);
+        return;
+      }
+      scheduleNodeRetry(node, gen);
     }
   }
 
@@ -817,6 +859,8 @@
       const delBtn = document.createElement("button");
       delBtn.textContent = "移除";
       delBtn.onclick = () => {
+        n.connectGen = (n.connectGen || 0) + 1;
+        clearNodeRetry(n);
         if (n.ws) try { n.ws.close(); } catch (_) {}
         const removedSelected = state.selectedKey && state.selectedKey.startsWith(`${n.id}::`);
         state.nodes = state.nodes.filter((x) => x !== n);
@@ -978,6 +1022,9 @@
         connected: false,
         panes: [],
         ws: null,
+        retryTimer: null,
+        retryAttempts: 0,
+        connectGen: 0,
       };
       state.nodes.push(node);
     }
