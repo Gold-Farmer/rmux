@@ -1131,7 +1131,14 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 		return
 	}
 
-	peerWSURL, err := toWSURL(cfg.BaseURL, "/ws/terminal?target="+url.QueryEscape(remotePaneID), cfg.Token)
+	termPath := "/ws/terminal?target=" + url.QueryEscape(remotePaneID)
+	if lines := strings.TrimSpace(r.URL.Query().Get("lines")); lines != "" {
+		termPath += "&lines=" + url.QueryEscape(lines)
+	}
+	if coalesce := strings.TrimSpace(r.URL.Query().Get("coalesce_ms")); coalesce != "" {
+		termPath += "&coalesce_ms=" + url.QueryEscape(coalesce)
+	}
+	peerWSURL, err := toWSURL(cfg.BaseURL, termPath, cfg.Token)
 	if err != nil {
 		http.Error(w, `{"error":"invalid peer url"}`, http.StatusBadGateway)
 		return

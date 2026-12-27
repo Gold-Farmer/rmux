@@ -652,21 +652,55 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 		UnreadCount: unread,
 		Config:      &cfg,
 	}
-	if err := conn.WriteJSON(initEv); err != nil {
+	var writeMu sync.Mutex
+	writeJSONMsg := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteJSON(v)
+	}
+	writeCtrl := func(msgType int, data []byte, timeout time.Duration) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		return conn.WriteMessage(msgType, data)
+	}
+
+	if err := writeJSONMsg(initEv); err != nil {
 		return
 	}
+
+	const (
+		wsPingInterval = 15 * time.Second
+		wsPongWait     = 40 * time.Second
+	)
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		return nil
+	})
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
 				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+			if msgType == websocket.TextMessage && len(data) > 0 && data[0] == '{' {
+				var ctrl wsControlMsg
+				if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "ping" {
+					if err := writeJSONMsg(wsPongMsg{Type: "pong", TS: ctrl.TS}); err != nil {
+						return
+					}
+				}
 			}
 		}
 	}()
 
-	pingTicker := time.NewTicker(25 * time.Second)
+	pingTicker := time.NewTicker(wsPingInterval)
 	defer pingTicker.Stop()
 
 	for {
@@ -675,17 +709,14 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "stream overflow"))
+				_ = writeCtrl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "stream overflow"), 5*time.Second)
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(ev); err != nil {
+			if err := writeJSONMsg(ev); err != nil {
 				return
 			}
 		case <-pingTicker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := writeCtrl(websocket.PingMessage, nil, 10*time.Second); err != nil {
 				return
 			}
 		}
@@ -713,26 +744,60 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cancel()
 
+	var writeMu sync.Mutex
+	writeJSONMsg := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteJSON(v)
+	}
+	writeCtrl := func(msgType int, data []byte, timeout time.Duration) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		return conn.WriteMessage(msgType, data)
+	}
+
 	initEvent := hub.HubEvent{
 		Type:      "snapshot",
 		Timestamp: time.Now(),
 		Panes:     panes,
 	}
-	if err := conn.WriteJSON(initEvent); err != nil {
+	if err := writeJSONMsg(initEvent); err != nil {
 		return
 	}
+
+	const (
+		wsPingInterval = 15 * time.Second
+		wsPongWait     = 40 * time.Second
+	)
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		return nil
+	})
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
 				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+			if msgType == websocket.TextMessage && len(data) > 0 && data[0] == '{' {
+				var ctrl wsControlMsg
+				if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "ping" {
+					if err := writeJSONMsg(wsPongMsg{Type: "pong", TS: ctrl.TS}); err != nil {
+						return
+					}
+				}
 			}
 		}
 	}()
 
-	pingTicker := time.NewTicker(25 * time.Second)
+	pingTicker := time.NewTicker(wsPingInterval)
 	defer pingTicker.Stop()
 
 	for {
@@ -740,23 +805,27 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 		case <-done:
 			return
 		case ev := <-ch:
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(ev); err != nil {
+			if err := writeJSONMsg(ev); err != nil {
 				return
 			}
 		case <-pingTicker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := writeCtrl(websocket.PingMessage, nil, 10*time.Second); err != nil {
 				return
 			}
 		}
 	}
 }
 
-type termControlMsg struct {
+type wsControlMsg struct {
 	Type string `json:"type"`
-	Cols uint16 `json:"cols"`
-	Rows uint16 `json:"rows"`
+	TS   int64  `json:"ts,omitempty"`
+	Cols uint16 `json:"cols,omitempty"`
+	Rows uint16 `json:"rows,omitempty"`
+}
+
+type wsPongMsg struct {
+	Type string `json:"type"`
+	TS   int64  `json:"ts,omitempty"`
 }
 
 func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
@@ -775,7 +844,31 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, cursor, outCh, cancelSub, err := s.mgr.SubscribeAndHydrate(r.Context(), paneID, 150, true)
+	hydrateLines := 150
+	if raw := strings.TrimSpace(r.URL.Query().Get("lines")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n < 0 {
+				n = 0
+			} else if n > 500 {
+				n = 500
+			}
+			hydrateLines = n
+		}
+	}
+
+	coalesceDelay := 16 * time.Millisecond
+	if raw := strings.TrimSpace(r.URL.Query().Get("coalesce_ms")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n < 0 {
+				n = 0
+			} else if n > 200 {
+				n = 200
+			}
+			coalesceDelay = time.Duration(n) * time.Millisecond
+		}
+	}
+
+	snap, cursor, outCh, cancelSub, err := s.mgr.SubscribeAndHydrate(r.Context(), paneID, hydrateLines, true)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -795,6 +888,12 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteMessage(websocket.BinaryMessage, data)
 	}
+	writeJSONMsg := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteJSON(v)
+	}
 
 	// 1. Hydrate current visible screen + recent scrollback with ANSI colors and restore cursor
 	if hydrated := formatHydration(snap, cursor); hydrated != "" {
@@ -802,6 +901,17 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	const (
+		wsPingInterval     = 15 * time.Second
+		wsPongWait         = 40 * time.Second
+		maxCoalesceBufSize = 64 * 1024
+	)
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		return nil
+	})
 
 	done := make(chan struct{})
 
@@ -812,10 +922,19 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 			if msgType == websocket.TextMessage && len(data) > 0 && data[0] == '{' {
-				var ctrl termControlMsg
-				if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" {
-					continue
+				var ctrl wsControlMsg
+				if json.Unmarshal(data, &ctrl) == nil {
+					switch ctrl.Type {
+					case "resize":
+						continue
+					case "ping":
+						if err := writeJSONMsg(wsPongMsg{Type: "pong", TS: ctrl.TS}); err != nil {
+							return
+						}
+						continue
+					}
 				}
 			}
 			if err := s.mgr.SendRawBytes(r.Context(), paneID, data); err != nil {
@@ -824,8 +943,36 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	pingTicker := time.NewTicker(25 * time.Second)
+	pingTicker := time.NewTicker(wsPingInterval)
 	defer pingTicker.Stop()
+
+	var (
+		pending     []byte
+		flushTimer  *time.Timer
+		flushCh     <-chan time.Time
+	)
+	stopFlushTimer := func() {
+		if flushTimer != nil {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushCh = nil
+		}
+	}
+	defer stopFlushTimer()
+
+	flushPending := func() error {
+		stopFlushTimer()
+		if len(pending) == 0 {
+			return nil
+		}
+		err := writeBin(pending)
+		pending = pending[:0]
+		return err
+	}
 
 	for {
 		select {
@@ -833,13 +980,36 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 			return
 		case chunk, ok := <-outCh:
 			if !ok {
+				_ = flushPending()
 				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "tmux server disconnected"))
 				writeMu.Unlock()
 				return
 			}
-			if err := writeBin(chunk); err != nil {
+			if coalesceDelay == 0 {
+				if err := writeBin(chunk); err != nil {
+					return
+				}
+				continue
+			}
+			pending = append(pending, chunk...)
+			if len(pending) >= maxCoalesceBufSize {
+				if err := flushPending(); err != nil {
+					return
+				}
+				continue
+			}
+			if flushCh == nil {
+				if flushTimer == nil {
+					flushTimer = time.NewTimer(coalesceDelay)
+				} else {
+					flushTimer.Reset(coalesceDelay)
+				}
+				flushCh = flushTimer.C
+			}
+		case <-flushCh:
+			if err := flushPending(); err != nil {
 				return
 			}
 		case <-pingTicker.C:

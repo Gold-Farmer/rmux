@@ -1013,3 +1013,47 @@ func TestNodesAPISessionDetailsPreservesSockets(t *testing.T) {
 	}
 }
 
+func TestWSAppLevelPingPong(t *testing.T) {
+	cfg := &config.Config{Token: "secret-token", NodeName: "hub-main"}
+	rules, _ := detector.NewRuleStore("")
+	notifier, err := notify.NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	agg := hub.NewAggregator("hub-main", nil, "", nil)
+	srv := New(cfg, nil, nil, agg, rules, notifier)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, path := range []string{"/ws/events", "/ws/alerts"} {
+		t.Run(path, func(t *testing.T) {
+			wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + path + "?token=" + cfg.Token
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				t.Fatalf("dial %s: %v", path, err)
+			}
+			defer conn.Close()
+
+			// Read initial snapshot/init frame
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if _, _, err := conn.ReadMessage(); err != nil {
+				t.Fatalf("read initial frame on %s: %v", path, err)
+			}
+
+			// Send application-level ping and expect matching pong
+			const wantTS int64 = 1700000123456
+			if err := conn.WriteJSON(map[string]any{"type": "ping", "ts": wantTS}); err != nil {
+				t.Fatalf("write ping on %s: %v", path, err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var pong wsPongMsg
+			if err := conn.ReadJSON(&pong); err != nil {
+				t.Fatalf("read pong on %s: %v", path, err)
+			}
+			if pong.Type != "pong" || pong.TS != wantTS {
+				t.Fatalf("%s pong = %+v, want {Type:pong TS:%d}", path, pong, wantTS)
+			}
+		})
+	}
+}
+

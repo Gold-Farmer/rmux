@@ -307,6 +307,7 @@
     if (node.alertsWS) {
       const ws = node.alertsWS;
       node.alertsWS = null;
+      if (ws._hb) ws._hb.stop();
       ws.onopen = null;
       ws.onmessage = null;
       ws.onerror = null;
@@ -995,6 +996,65 @@
     }
   }
 
+  function reconnectDelayMs(attempt, baseMs = 500, maxMs = 4000) {
+    const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
+    const jitter = Math.floor(Math.random() * Math.min(250, exp * 0.25));
+    return exp + jitter;
+  }
+
+  function attachWSHeartbeat(ws, { pingMs = 15000, timeoutMs = 5000 } = {}) {
+    let pingTimer = null;
+    let pongTimer = null;
+    let stopped = false;
+
+    function clearPong() {
+      if (pongTimer) {
+        clearTimeout(pongTimer);
+        pongTimer = null;
+      }
+    }
+
+    function stop() {
+      stopped = true;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      clearPong();
+    }
+
+    function probe(overrideTimeoutMs) {
+      if (stopped || ws.readyState !== WebSocket.OPEN) return;
+      if (pongTimer) return; // probe already in flight
+      try {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      } catch (_) {
+        stop();
+        try { ws.close(); } catch (_) {}
+        return;
+      }
+      const wait = typeof overrideTimeoutMs === "number" ? overrideTimeoutMs : timeoutMs;
+      pongTimer = setTimeout(() => {
+        pongTimer = null;
+        if (stopped) return;
+        stop();
+        try { ws.close(); } catch (_) {}
+      }, wait);
+    }
+
+    function start() {
+      if (stopped || pingTimer) return;
+      pingTimer = setInterval(() => probe(), pingMs);
+    }
+
+    function markAlive() {
+      clearPong();
+    }
+
+    ws._hb = { start, stop, probe, markAlive };
+    return ws._hb;
+  }
+
   function clearNodeWSRetry(node) {
     if (node.wsRetryTimer) {
       clearTimeout(node.wsRetryTimer);
@@ -1007,6 +1067,7 @@
     if (node.ws) {
       const prev = node.ws;
       node.ws = null;
+      if (prev._hb) prev._hb.stop();
       prev.onopen = null;
       prev.onmessage = null;
       prev.onerror = null;
@@ -1022,12 +1083,15 @@
       ? "/ws/events"
       : `/ws/events?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
+    const hb = attachWSHeartbeat(ws);
     node.ws = ws;
 
     ws.onopen = () => {
       if (node.ws !== ws || !isNodeActive(node)) return;
       clearNodeWSRetry(node);
+      node.wsRetryAttempts = 0;
       node.connected = true;
+      hb.start();
       updateConnectionHeader();
       if (state.viewMode === "terminal") {
         const active = findSelectedPane();
@@ -1042,25 +1106,31 @@
       }
     };
     ws.onerror = () => {
+      hb.stop();
       if (node.ws !== ws || !state.nodes.includes(node)) return;
       try { ws.close(); } catch (_) {}
     };
     ws.onclose = () => {
+      hb.stop();
       if (node.ws !== ws || !isNodeActive(node)) return;
       node.ws = null;
       node.connected = false;
       updateConnectionHeader();
       clearNodeWSRetry(node);
+      const delay = reconnectDelayMs(node.wsRetryAttempts || 0);
+      node.wsRetryAttempts = (node.wsRetryAttempts || 0) + 1;
       node.wsRetryTimer = setTimeout(() => {
         node.wsRetryTimer = null;
         if (!isNodeActive(node) || !node.token || node.ws) return;
         connectNodeWS(node);
-      }, 3000);
+      }, delay);
     };
     ws.onmessage = (e) => {
+      hb.markAlive();
       if (node.ws !== ws || !isNodeActive(node)) return;
       try {
         const ev = JSON.parse(e.data);
+        if (ev.type === "pong") return;
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
           node.panes = ev.panes;
           reconcilePermissionQueue(node);
@@ -1078,6 +1148,8 @@
 
   function scheduleAlertsReconnect(node) {
     if (!isNodeActive(node) || !node.token || node.alertsReconnectTimer) return;
+    const delay = reconnectDelayMs(node.alertsRetryAttempts || 0);
+    node.alertsRetryAttempts = (node.alertsRetryAttempts || 0) + 1;
     node.alertsReconnectTimer = setTimeout(() => {
       node.alertsReconnectTimer = null;
       if (!isNodeActive(node) || !node.token) return;
@@ -1085,7 +1157,7 @@
         return;
       }
       connectNodeAlertsWS(node);
-    }, 4000);
+    }, delay);
   }
 
   function connectNodeAlertsWS(node) {
@@ -1097,23 +1169,42 @@
     if (node.alertsWS) {
       const prev = node.alertsWS;
       node.alertsWS = null;
+      if (prev._hb) prev._hb.stop();
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
       try { prev.close(); } catch (_) {}
     }
     const wsPath = isSameOrigin(node)
       ? "/ws/alerts"
       : `/ws/alerts?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
+    const hb = attachWSHeartbeat(ws);
     node.alertsWS = ws;
 
+    ws.onopen = () => {
+      if (!isNodeActive(node) || node.alertsWS !== ws) return;
+      node.alertsRetryAttempts = 0;
+      hb.start();
+    };
+    ws.onerror = () => {
+      hb.stop();
+      if (!isNodeActive(node) || node.alertsWS !== ws) return;
+      try { ws.close(); } catch (_) {}
+    };
     ws.onclose = () => {
+      hb.stop();
       if (!isNodeActive(node) || node.alertsWS !== ws) return;
       node.alertsWS = null;
       scheduleAlertsReconnect(node);
     };
     ws.onmessage = (e) => {
+      hb.markAlive();
       if (!isNodeActive(node) || node.alertsWS !== ws) return;
       try {
         const ev = JSON.parse(e.data);
+        if (ev.type === "pong") return;
         if (typeof ev.unread_count === "number") {
           node.unreadAlerts = ev.unread_count;
           updateAlertBadge();
@@ -2254,6 +2345,7 @@
     if (state.termWS) {
       const prev = state.termWS;
       state.termWS = null;
+      if (prev._hb) prev._hb.stop();
       prev.onopen = null;
       prev.onmessage = null;
       prev.onerror = null;
@@ -2264,6 +2356,8 @@
 
   function scheduleTermReconnect(paneKey, gen) {
     clearTermReconnect();
+    const delay = reconnectDelayMs(state.termRetryAttempts || 0);
+    state.termRetryAttempts = (state.termRetryAttempts || 0) + 1;
     state.termReconnectTimer = setTimeout(() => {
       state.termReconnectTimer = null;
       if (gen !== state.termGen) return;
@@ -2271,24 +2365,28 @@
       const current = findSelectedPane();
       if (!current || !state.nodes.includes(current._node) || !current._node.token) return;
       openTerminalWS(current, { resetOnOpen: true });
-    }, 2500);
+    }, delay);
   }
 
   function openTerminalWS(pane, { resetOnOpen = false } = {}) {
     closeTerminalWS();
     const gen = state.termGen;
     const paneKey = pane._key;
+    const linesParam = resetOnOpen ? "&lines=60" : "";
     const termPath = isSameOrigin(pane._node)
-      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}`
-      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}&token=${encodeURIComponent(pane._node.token)}`;
+      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}`
+      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}&token=${encodeURIComponent(pane._node.token)}`;
     const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
+    const hb = attachWSHeartbeat(ws);
     state.termWS = ws;
 
     ws.onopen = () => {
       if (gen !== state.termGen || state.termWS !== ws) return;
       clearTermReconnect();
+      state.termRetryAttempts = 0;
+      hb.start();
       if (resetOnOpen && state.term) {
         state.term.reset();
         syncTerminalGeometry(findSelectedPane() || pane);
@@ -2296,24 +2394,62 @@
       if (state.term && !isPermissionModalOpen()) state.term.focus();
     };
     ws.onmessage = (ev) => {
+      hb.markAlive();
       if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
       if (ev.data instanceof ArrayBuffer) {
         state.term.write(new Uint8Array(ev.data));
       } else {
+        if (typeof ev.data === "string" && ev.data.startsWith("{")) {
+          try {
+            const ctrl = JSON.parse(ev.data);
+            if (ctrl && ctrl.type === "pong") return;
+          } catch (_) {}
+        }
         state.term.write(ev.data);
       }
     };
     ws.onerror = () => {
+      hb.stop();
       if (gen !== state.termGen || state.termWS !== ws) return;
       try { ws.close(); } catch (_) {}
     };
     ws.onclose = () => {
+      hb.stop();
       if (gen !== state.termGen || state.termWS !== ws) return;
       state.termWS = null;
       if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
       if (!state.nodes.includes(pane._node) || !pane._node.token) return;
       scheduleTermReconnect(paneKey, gen);
     };
+  }
+
+  function recoverAllConnections() {
+    for (const node of state.nodes) {
+      if (!isNodeActive(node) || !node.token) continue;
+      if (node.ws && node.ws.readyState === WebSocket.OPEN) {
+        if (node.ws._hb) node.ws._hb.probe(3500);
+      } else if (!node.ws || node.ws.readyState >= WebSocket.CLOSING) {
+        node.wsRetryAttempts = 0;
+        clearNodeWSRetry(node);
+        connectNodeWS(node);
+      }
+      if (node.alertsWS && node.alertsWS.readyState === WebSocket.OPEN) {
+        if (node.alertsWS._hb) node.alertsWS._hb.probe(3500);
+      } else if (!node.alertsWS || node.alertsWS.readyState >= WebSocket.CLOSING) {
+        node.alertsRetryAttempts = 0;
+        connectNodeAlertsWS(node);
+      }
+    }
+    if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
+      if (state.termWS._hb) state.termWS._hb.probe(3500);
+    } else if (state.viewMode === "terminal") {
+      const current = findSelectedPane();
+      if (current && isNodeActive(current._node) && current._node.token &&
+          (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
+        state.termRetryAttempts = 0;
+        openTerminalWS(current, { resetOnOpen: true });
+      }
+    }
   }
 
   function selectPane(pane) {
@@ -3256,6 +3392,13 @@
       if (typeof renderAll === "function") renderAll();
       if (typeof renderAlertsList === "function") renderAlertsList();
       if (typeof updateActiveHeader === "function") updateActiveHeader();
+    }
+  });
+
+  window.addEventListener("online", recoverAllConnections);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      recoverAllConnections();
     }
   });
 
