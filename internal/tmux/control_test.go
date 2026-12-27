@@ -177,6 +177,7 @@ func TestControlHubHydrationBoundary(t *testing.T) {
 				"%begin 1 1 1\n"+
 				"PRE\n"+
 				"%end 1 1 1\n"+
+				"%output %0 MID\n"+
 				"%begin 1 2 1\n"+
 				"3 0 1\n"+
 				"%end 1 2 1\n"+
@@ -197,16 +198,20 @@ func TestControlHubHydrationBoundary(t *testing.T) {
 		t.Fatalf("cursor = %+v, want {X:3 Y:0 Visible:true}", cursor)
 	}
 
-	select {
-	case chunk, ok := <-ch:
-		if !ok {
-			t.Fatalf("expected POST chunk, channel closed")
+	var got []string
+	for _, want := range []string{"MID", "POST"} {
+		select {
+		case chunk, ok := <-ch:
+			if !ok {
+				t.Fatalf("expected %q chunk, channel closed", want)
+			}
+			got = append(got, string(chunk))
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %q chunk (got %v)", want, got)
 		}
-		if string(chunk) != "POST" {
-			t.Fatalf("first streamed chunk = %q, want POST (PRE must not be duplicated)", string(chunk))
-		}
-	case <-time.After(time.Second):
-		t.Fatalf("timed out waiting for POST chunk")
+	}
+	if got[0] != "MID" || got[1] != "POST" {
+		t.Fatalf("streamed chunks = %v, want [MID POST] (PRE excluded, MID preserved)", got)
 	}
 
 	select {

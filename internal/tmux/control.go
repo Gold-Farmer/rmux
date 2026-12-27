@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -254,8 +255,8 @@ func (c *ControlConn) Exec(ctx context.Context, cmdLine string) (string, error) 
 }
 
 // ExecPair sends two commands back-to-back in a single write on the Control Mode pipe
-// and invokes onDone synchronously inside readLoop when the second command finishes.
-func (c *ControlConn) ExecPair(ctx context.Context, cmd1, cmd2 string, onDone func(cmdResult, cmdResult)) (cmdResult, cmdResult, error) {
+// and invokes onFirstDone synchronously inside readLoop when the first command finishes.
+func (c *ControlConn) ExecPair(ctx context.Context, cmd1, cmd2 string, onFirstDone func(cmdResult)) (cmdResult, cmdResult, error) {
 	ch1 := make(chan cmdResult, 1)
 	ch2 := make(chan cmdResult, 1)
 
@@ -267,22 +268,14 @@ func (c *ControlConn) ExecPair(ctx context.Context, cmd1, cmd2 string, onDone fu
 	default:
 	}
 
-	var firstRes cmdResult
 	c.pendingMu.Lock()
 	c.pending = append(c.pending,
 		pendingCmd{
-			ch: ch1,
-			onDone: func(r cmdResult) {
-				firstRes = r
-			},
+			ch:     ch1,
+			onDone: onFirstDone,
 		},
 		pendingCmd{
 			ch: ch2,
-			onDone: func(r cmdResult) {
-				if onDone != nil {
-					onDone(firstRes, r)
-				}
-			},
 		},
 	)
 	c.pendingMu.Unlock()
@@ -575,26 +568,30 @@ func (h *ControlHub) SubscribeAndHydrate(ctx context.Context, paneID string, lin
 		}
 		captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(paneID), lines)
 		cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux("#{cursor_x} #{cursor_y} #{cursor_flag}"))
-		res1, res2, err := conn.ExecPair(ctx, captureCmd, cursorCmd, func(first, _ cmdResult) {
+		var captureDone atomic.Bool
+		var capturedSnap string
+		_, res2, err := conn.ExecPair(ctx, captureCmd, cursorCmd, func(first cmdResult) {
 			if first.err == nil {
+				capturedSnap = first.output
+				captureDone.Store(true)
 				activate()
 			}
 		})
-		if err == nil && res1.err == nil {
-			var cursor *PaneCursor
-			if res2.err == nil {
-				if cur, perr := ParsePaneCursor(res2.output); perr == nil {
-					cursor = &cur
-				}
-			}
-			return res1.output, cursor, sub.ch, cancel, nil
-		}
 		h.mu.RLock()
 		closed := h.closed
 		h.mu.RUnlock()
 		if closed {
 			cancel()
 			return "", nil, nil, nil, errors.New("control hub closed")
+		}
+		if captureDone.Load() {
+			var cursor *PaneCursor
+			if err == nil && res2.err == nil {
+				if cur, perr := ParsePaneCursor(res2.output); perr == nil {
+					cursor = &cur
+				}
+			}
+			return capturedSnap, cursor, sub.ch, cancel, nil
 		}
 	}
 
