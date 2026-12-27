@@ -275,8 +275,8 @@ func TestWSEventsLocalScope(t *testing.T) {
 	}
 
 	full := readInitialSnapshot("/ws/events?token=" + token)
-	if len(full.Panes) != 1 || full.Panes[0].PaneID != "@gpu1:%9" {
-		t.Fatalf("full /ws/events panes = %+v, want [@gpu1:%%9]", full.Panes)
+	if len(full.Panes) != 1 || full.Panes[0].PaneID != "@gpu1/%9" {
+		t.Fatalf("full /ws/events panes = %+v, want [@gpu1/%%9]", full.Panes)
 	}
 
 	local := readInitialSnapshot("/ws/events?scope=local&token=" + token)
@@ -456,8 +456,8 @@ func TestListPanesPreservesPerPeerLLMCapability(t *testing.T) {
 	if err := json.Unmarshal(body.Panes[0], &paneObj); err != nil {
 		t.Fatalf("unmarshal pane: %v", err)
 	}
-	if paneObj["pane_id"] != "@gpu1:%5" || paneObj["llm_enabled"] != true {
-		t.Fatalf("pane = %v, want @gpu1:%%5 with llm_enabled=true", paneObj)
+	if paneObj["pane_id"] != "@gpu1/%5" || paneObj["llm_enabled"] != true {
+		t.Fatalf("pane = %v, want @gpu1/%%5 with llm_enabled=true", paneObj)
 	}
 
 	// Verify /ws/events snapshot also carries explicit llm_enabled on the pane JSON.
@@ -481,8 +481,8 @@ func TestListPanesPreservesPerPeerLLMCapability(t *testing.T) {
 	if err := json.Unmarshal(ev.Panes[0], &wsPane); err != nil {
 		t.Fatalf("unmarshal ws pane: %v", err)
 	}
-	if wsPane["pane_id"] != "@gpu1:%5" || wsPane["llm_enabled"] != true {
-		t.Fatalf("ws pane = %v, want @gpu1:%%5 with llm_enabled=true", wsPane)
+	if wsPane["pane_id"] != "@gpu1/%5" || wsPane["llm_enabled"] != true {
+		t.Fatalf("ws pane = %v, want @gpu1/%%5 with llm_enabled=true", wsPane)
 	}
 }
 
@@ -632,4 +632,70 @@ func TestSessionCookiesIsolatedAcrossInstances(t *testing.T) {
 
 	assertCookieAuth("node-a", tsA.URL)
 	assertCookieAuth("node-b", tsB.URL)
+}
+
+func TestLocalAtSocketNotForwardedAsRemotePeer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const token = "secret-token"
+	forwardedCh := make(chan string, 4)
+	remotePeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/panes/") {
+			if r.URL.Path == "/api/health" {
+				writeJSON(w, http.StatusOK, map[string]any{"hostname": "work"})
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		forwardedCh <- r.URL.Path
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "via": "remote"})
+	}))
+	defer remotePeer.Close()
+	defer cancel()
+
+	_, agg, hubTS := newTestServer(t, "hub", token)
+	if err := agg.Start(ctx, []hub.PeerConfig{{Name: "work", BaseURL: remotePeer.URL, Token: token}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	// Local tmux socket named "@work" (pane "@work:%0") must NOT be forwarded to peer "work".
+	localReq, _ := http.NewRequest(http.MethodGet, hubTS.URL+"/api/panes/"+url.PathEscape("@work:%0")+"/capture", nil)
+	localReq.Header.Set("Authorization", "Bearer "+token)
+	localResp, err := http.DefaultClient.Do(localReq)
+	if err != nil {
+		t.Fatalf("GET local @work:%%0 capture: %v", err)
+	}
+	defer localResp.Body.Close()
+	if localResp.StatusCode != http.StatusBadRequest {
+		b, _ := io.ReadAll(localResp.Body)
+		t.Fatalf("expected local CapturePane error (400), got status=%d body=%s", localResp.StatusCode, string(b))
+	}
+	select {
+	case p := <-forwardedCh:
+		t.Fatalf("local pane @work:%%0 was erroneously forwarded to peer path %q", p)
+	default:
+	}
+
+	// Actual remote pane "@work/@work:%0" (with percent-encoded "/") MUST be forwarded to peer "work".
+	remoteReq, _ := http.NewRequest(http.MethodGet, hubTS.URL+"/api/panes/"+url.PathEscape("@work/@work:%0")+"/capture", nil)
+	remoteReq.Header.Set("Authorization", "Bearer "+token)
+	remoteResp, err := http.DefaultClient.Do(remoteReq)
+	if err != nil {
+		t.Fatalf("GET remote @work/@work:%%0 capture: %v", err)
+	}
+	defer remoteResp.Body.Close()
+	if remoteResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(remoteResp.Body)
+		t.Fatalf("expected forwarded response (200), got status=%d body=%s", remoteResp.StatusCode, string(b))
+	}
+	select {
+	case p := <-forwardedCh:
+		if p != "/api/panes/@work:%0/capture" {
+			t.Fatalf("forwarded path = %q, want %q", p, "/api/panes/@work:%0/capture")
+		}
+	default:
+		t.Fatalf("expected remote pane @work/@work:%%0 to be forwarded to peer")
+	}
 }

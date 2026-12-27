@@ -8,8 +8,18 @@ enum QueryEncoder {
         return cs
     }()
 
+    static let pathSegmentAllowed: CharacterSet = {
+        var cs = CharacterSet.urlPathAllowed
+        cs.remove(charactersIn: "/?#%")
+        return cs
+    }()
+
     static func encodeValue(_ value: String) -> String? {
         value.addingPercentEncoding(withAllowedCharacters: valueAllowed)
+    }
+
+    static func encodePathSegment(_ value: String) -> String? {
+        value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed)
     }
 }
 
@@ -116,7 +126,7 @@ public final class RemoteTmuxStore: ObservableObject {
     }
 
     public func sendAction(paneID: String, action: QuickAction) async {
-        guard let encodedID = paneID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        guard let encodedID = QueryEncoder.encodePathSegment(paneID),
               let url = URL(string: "\(normalizedBaseURL)/api/panes/\(encodedID)/send") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

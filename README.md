@@ -44,7 +44,7 @@ go build -o rtd ./cmd/rtd
   --rules ./rules.json
 ```
 
-> **Hub 多机汇总说明**：中心节点通过 `--hub` 自动注册、`--discover` 局域网 UDP 发现、`--peers` 或网页端 ⚙️（`/api/peers`）汇总所有远端 `rtd`；客户端（Web / iPad / macOS）只需连接中心节点这一台机器，即可统一查看所有机器的 tmux 状态、接收「需干预」提醒并透明转发终端交互（远程 Pane ID 自动带 `@<node>:` 前缀）。
+> **Hub 多机汇总说明**：中心节点通过 `--hub` 自动注册、`--discover` 局域网 UDP 发现、`--peers` 或网页端 ⚙️（`/api/peers`）汇总所有远端 `rtd`；客户端（Web / iPad / macOS）只需连接中心节点这一台机器，即可统一查看所有机器的 tmux 状态、接收「需干预」提醒并透明转发终端交互（远程 Pane ID 自动带 `@<node>/` 前缀）。
 
 ### 自定义过滤 / 直接处理规则示例 (`rules.json`)
 

@@ -36,17 +36,32 @@ func TestParsePeersFlag(t *testing.T) {
 }
 
 func TestSplitNodePaneID(t *testing.T) {
-	peer, raw, ok := SplitNodePaneID("@gpu1:%3")
+	peer, raw, ok := SplitNodePaneID("@gpu1/%3")
 	if !ok || peer != "gpu1" || raw != "%3" {
 		t.Fatalf("got (%q, %q, %v)", peer, raw, ok)
 	}
-	peer2, raw2, ok2 := SplitNodePaneID("@gpu1:work:%0")
+	peer2, raw2, ok2 := SplitNodePaneID("@gpu1/work:%0")
 	if !ok2 || peer2 != "gpu1" || raw2 != "work:%0" {
 		t.Fatalf("got (%q, %q, %v)", peer2, raw2, ok2)
 	}
-	_, raw3, ok3 := SplitNodePaneID("%3")
-	if ok3 || raw3 != "%3" {
-		t.Fatalf("local pane should not be remote: (%q, %v)", raw3, ok3)
+	peer3, raw3, ok3 := SplitNodePaneID("@gpu1/@work:%0")
+	if !ok3 || peer3 != "gpu1" || raw3 != "@work:%0" {
+		t.Fatalf("got (%q, %q, %v)", peer3, raw3, ok3)
+	}
+	_, raw4, ok4 := SplitNodePaneID("%3")
+	if ok4 || raw4 != "%3" {
+		t.Fatalf("local pane should not be remote: (%q, %v)", raw4, ok4)
+	}
+	_, raw5, ok5 := SplitNodePaneID("@work:%0")
+	if ok5 || raw5 != "@work:%0" {
+		t.Fatalf("local @-prefixed socket pane should not be remote: (%q, %v)", raw5, ok5)
+	}
+	_, raw6, ok6 := SplitNodePaneID("@gpu1/")
+	if ok6 || raw6 != "@gpu1/" {
+		t.Fatalf("incomplete remote pane should not be remote: (%q, %v)", raw6, ok6)
+	}
+	if got := sanitizePeerName("a/b:c@d e"); got != "a-b-cd-e" {
+		t.Fatalf("sanitizePeerName = %q, want %q", got, "a-b-cd-e")
 	}
 }
 
@@ -286,8 +301,8 @@ func TestBidirectionalPeeringNoFeedbackLoop(t *testing.T) {
 		}
 	}
 
-	assertTwoPanes("node-a", aggA.Snapshot(), "%0", "@node-b:%1")
-	assertTwoPanes("node-b", aggB.Snapshot(), "%1", "@node-a:%0")
+	assertTwoPanes("node-a", aggA.Snapshot(), "%0", "@node-b/%1")
+	assertTwoPanes("node-b", aggB.Snapshot(), "%1", "@node-a/%0")
 
 	countEvents := func(ch chan HubEvent) map[string]int {
 		counts := map[string]int{}
@@ -337,20 +352,22 @@ func TestPeerSkipsAlreadyRemotePanes(t *testing.T) {
 			}
 			defer conn.Close()
 
-			// Simulate a legacy/misbehaving peer that ignores scope=local and echoes a remote pane.
+			// Simulate a legacy/misbehaving peer that ignores scope=local and echoes a remote pane,
+			// alongside its own local socket named "@work" (pane ID "@work:%0").
 			_ = conn.WriteJSON(HubEvent{
 				Type:      "snapshot",
 				Timestamp: time.Now(),
 				Panes: []AggregatedPane{
-					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "%1", SessionName: "work", Target: "work:0.0"}}, Node: "node-b"},
-					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "dev", Target: "node-a/dev:0.0"}}, Node: "node-a"},
+					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@work:%0", SessionName: "work", Target: "work:0.0"}}, Node: "node-b"},
+					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a/%0", SessionName: "dev", Target: "node-a/dev:0.0"}}, Node: "node-a"},
+					{PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a/@work:%2", SessionName: "dup", Target: "node-a/dup:0.0"}}, Node: "node-a"},
 				},
 			})
 			_ = conn.WriteJSON(HubEvent{
 				Type:      "attention",
 				Timestamp: time.Now(),
 				Pane: &AggregatedPane{
-					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a:%0", SessionName: "dev", Target: "node-a/dev:0.0"}},
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@node-a/%0", SessionName: "dev", Target: "node-a/dev:0.0"}},
 					Node:      "node-a",
 				},
 			})
@@ -358,7 +375,7 @@ func TestPeerSkipsAlreadyRemotePanes(t *testing.T) {
 				Type:      "attention",
 				Timestamp: time.Now(),
 				Pane: &AggregatedPane{
-					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "%1", SessionName: "work", Target: "work:0.0"}},
+					PaneState: detector.PaneState{Pane: tmux.Pane{PaneID: "@work:%0", SessionName: "work", Target: "work:0.0"}},
 					Node:      "node-b",
 				},
 			})
@@ -408,10 +425,10 @@ done:
 		t.Fatalf("peer did not connect to /ws/events")
 	}
 	panes := agg.Snapshot()
-	if len(panes) != 1 || panes[0].PaneID != "@node-b:%1" {
+	if len(panes) != 1 || panes[0].PaneID != "@node-b/@work:%0" {
 		t.Fatalf("unexpected panes: %+v", panes)
 	}
-	if len(attentions) != 1 || attentions[0] != "@node-b:%1" {
+	if len(attentions) != 1 || attentions[0] != "@node-b/@work:%0" {
 		t.Fatalf("unexpected attentions: %v", attentions)
 	}
 }
@@ -681,11 +698,11 @@ func TestAggregatedPanesPreservePeerLLMCapability(t *testing.T) {
 	if byID["%0"].LLMEnabled {
 		t.Fatalf("local pane should have llm_enabled=false, got %+v", byID["%0"])
 	}
-	if !byID["@gpu1:%2"].LLMEnabled {
-		t.Fatalf("remote peer pane should have llm_enabled=true, got %+v", byID["@gpu1:%2"])
+	if !byID["@gpu1/%2"].LLMEnabled {
+		t.Fatalf("remote peer pane should have llm_enabled=true, got %+v", byID["@gpu1/%2"])
 	}
-	if !gotAttention.LLMEnabled || gotAttention.PaneID != "@gpu1:%2" {
-		t.Fatalf("remote attention pane = %+v, want @gpu1:%%2 with llm_enabled=true", gotAttention)
+	if !gotAttention.LLMEnabled || gotAttention.PaneID != "@gpu1/%2" {
+		t.Fatalf("remote attention pane = %+v, want @gpu1/%%2 with llm_enabled=true", gotAttention)
 	}
 }
 

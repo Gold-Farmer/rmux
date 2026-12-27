@@ -282,22 +282,25 @@ func sanitizePeerName(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.ReplaceAll(s, " ", "-")
 	s = strings.ReplaceAll(s, ":", "-")
+	s = strings.ReplaceAll(s, "/", "-")
 	s = strings.ReplaceAll(s, "@", "")
 	return s
 }
 
-// QualifyPeerPaneID prefixes a remote peer's pane ID with "@<peerName>:".
+// QualifyPeerPaneID prefixes a remote peer's pane ID with "@<peerName>/".
+// "/" cannot appear in POSIX tmux socket names, avoiding collisions with local
+// socket-qualified IDs such as "@work:%0".
 func QualifyPeerPaneID(peerName, remotePaneID string) string {
-	return "@" + peerName + ":" + remotePaneID
+	return "@" + peerName + "/" + remotePaneID
 }
 
-// SplitNodePaneID parses "@<peerName>:<remotePaneID>".
+// SplitNodePaneID parses "@<peerName>/<remotePaneID>".
 func SplitNodePaneID(id string) (peerName string, remotePaneID string, isRemote bool) {
 	if !strings.HasPrefix(id, "@") {
 		return "", id, false
 	}
 	rest := id[1:]
-	idx := strings.IndexByte(rest, ':')
+	idx := strings.IndexByte(rest, '/')
 	if idx <= 0 || idx+1 >= len(rest) {
 		return "", id, false
 	}

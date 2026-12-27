@@ -575,7 +575,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Transparently proxy WebSocket terminal to remote peer rtd if target is @<peer>:<pane>
+	// Transparently proxy WebSocket terminal to remote peer rtd if target is @<peer>/<pane>
 	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
 		s.hub.ProxyTerminalWS(w, r, s.upgrader, peerName, remoteID)
 		return
