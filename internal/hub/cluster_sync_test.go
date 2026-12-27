@@ -1758,3 +1758,151 @@ func TestPeerAliasResolvesSelfIdentity(t *testing.T) {
 		t.Fatalf("worker3 opened /ws/events to itself %d times", wsHits.Load())
 	}
 }
+
+func TestReconcileDeduplicatesPeerAliasByResolvedNodeIdentity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Exact Codex scenario: hub configures alias "gpu1" for "worker"; worker exports itself under "worker"
+	// after adding "peer-2". Hub must keep "gpu1" without adding a second "worker" connection.
+	hub1 := NewAggregator("hub", nil, "", nil)
+	hub1.watcher = newFakeLocalWatcher()
+	hub1.ctx = ctx
+	_, cancelGPU := context.WithCancel(ctx)
+	defer cancelGPU()
+	rtGPU := &peerRuntime{
+		cfg:       PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		cancel:    cancelGPU,
+		connected: true,
+		hostname:  "worker",
+	}
+	hub1.peers["gpu1"] = rtGPU
+
+	hub1.ApplyPeerDirectory([]PeerConfig{
+		{Name: "worker", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		{Name: "peer-2", BaseURL: "http://10.0.0.6:7681", Token: "tok2"},
+	}, nil, false)
+
+	got := hub1.ExportPeerConfigs()
+	if len(got) != 2 || got[0].Name != "gpu1" || got[1].Name != "peer-2" {
+		t.Fatalf("expected [gpu1, peer-2] with no duplicate worker entry, got %+v", got)
+	}
+	hub1.mu.RLock()
+	keptSame := hub1.peers["gpu1"] == rtGPU
+	hub1.mu.RUnlock()
+	if !keptSame {
+		t.Fatalf("expected existing gpu1 runtime to remain untouched")
+	}
+
+	// 2. If worker exports a changed URL/token under "worker", hub updates "gpu1" in place without duplicating.
+	hub1.ApplyPeerDirectory([]PeerConfig{
+		{Name: "worker", BaseURL: "http://10.0.0.5:8443", Token: "new-tok"},
+		{Name: "peer-2", BaseURL: "http://10.0.0.6:7681", Token: "tok2"},
+	}, nil, false)
+	got = hub1.ExportPeerConfigs()
+	if len(got) != 2 || got[0].Name != "gpu1" || got[0].BaseURL != "http://10.0.0.5:8443" || got[0].Token != "new-tok" {
+		t.Fatalf("expected gpu1 updated in place without duplicating worker, got %+v", got)
+	}
+
+	// 3. Before hostname resolves, matching normalized BaseURL still deduplicates onto existing alias.
+	hub2 := NewAggregator("hub", nil, "", nil)
+	hub2.watcher = newFakeLocalWatcher()
+	hub2.ctx = ctx
+	hub2.peers["gpu1"] = &peerRuntime{
+		cfg: PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:80", Token: "tok"},
+	}
+	hub2.ApplyPeerDirectory([]PeerConfig{
+		{Name: "worker", BaseURL: "HTTP://10.0.0.5/", Token: "tok"},
+	}, nil, false)
+	if got := hub2.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "gpu1" {
+		t.Fatalf("expected normalized URL dedup onto gpu1, got %+v", got)
+	}
+
+	// 4. Duplicate entries within a single incoming directory collapse to one entry.
+	hub3 := NewAggregator("hub", nil, "", nil)
+	hub3.watcher = newFakeLocalWatcher()
+	hub3.ctx = ctx
+	hub3.ApplyPeerDirectory([]PeerConfig{
+		{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok", NodeName: "worker"},
+		{Name: "worker", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+	}, nil, false)
+	if got := hub3.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "gpu1" {
+		t.Fatalf("expected duplicate incoming entries to collapse to [gpu1], got %+v", got)
+	}
+
+	// 5. Explicit tombstone for "gpu1" allows incoming "worker" entry instead of reusing removed alias.
+	hub4 := NewAggregator("hub", nil, "", nil)
+	hub4.watcher = newFakeLocalWatcher()
+	hub4.ctx = ctx
+	hub4.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		hostname: "worker",
+	}
+	hub4.ApplyPeerDirectory([]PeerConfig{
+		{Name: "worker", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+	}, []string{"gpu1"}, true)
+	if got := hub4.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "worker" {
+		t.Fatalf("expected tombstoned gpu1 replaced by worker, got %+v", got)
+	}
+
+	// 6. Runtime /api/health dedup prevents duplicate connections even with different names and URLs pointing to the same worker.
+	var (
+		healthHits atomic.Int32
+		wsDials    atomic.Int32
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			healthHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostname":    "worker",
+				"instance_id": "inst-worker-1",
+			})
+		case "/ws/events":
+			wsDials.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(HubEvent{Type: "snapshot", Timestamp: time.Now(), Panes: []AggregatedPane{}})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerSrv.Close()
+
+	hub5 := NewAggregator("hub", nil, "", nil)
+	hub5.watcher = newFakeLocalWatcher()
+	hub5.ctx = ctx
+	hub5.peers["gpu1"] = &peerRuntime{
+		cfg:        PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681"},
+		connected:  true,
+		hostname:   "worker",
+		instanceID: "inst-worker-1",
+	}
+	if err := hub5.upsertPeerInternal(PeerConfig{Name: "worker-lan", BaseURL: workerSrv.URL}, false, false); err != nil {
+		t.Fatalf("upsertPeerInternal worker-lan: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if healthHits.Load() >= 1 && len(hub5.ExportPeerConfigs()) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if healthHits.Load() < 1 {
+		t.Fatalf("expected /api/health probe for runtime dedup check")
+	}
+	if got := hub5.ExportPeerConfigs(); len(got) != 1 || got[0].Name != "gpu1" {
+		t.Fatalf("expected runtime dedup to retain only gpu1, got %+v", got)
+	}
+	if wsDials.Load() != 0 {
+		t.Fatalf("duplicate peer opened /ws/events %d times", wsDials.Load())
+	}
+}

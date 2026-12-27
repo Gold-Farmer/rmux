@@ -96,6 +96,7 @@ type peerRuntime struct {
 	syncErrSeq   uint64
 	syncCh       chan struct{}
 	hostname     string
+	instanceID   string
 	llmEnabled   bool
 	lastError    string
 	lastSyncAt   time.Time
@@ -916,8 +917,41 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			return errSelfPeer
 		}
 		a.mu.Lock()
+		for otherName, other := range a.peers {
+			if otherName == rt.cfg.Name || other == rt {
+				continue
+			}
+			sameInstance := info.InstanceID != "" && other.instanceID != "" && other.instanceID == info.InstanceID
+			sameHost := info.Hostname != "" && other.hostname != "" && sanitizePeerName(other.hostname) == sanitizePeerName(info.Hostname)
+			if !sameInstance && !sameHost {
+				continue
+			}
+			if other.connected || (!rt.connected && otherName < rt.cfg.Name) {
+				if cur, ok := a.peers[rt.cfg.Name]; ok && cur == rt {
+					delete(a.peers, rt.cfg.Name)
+				}
+				a.mu.Unlock()
+				log.Printf("[hub] ignoring duplicate peer alias %q (%s -> node %q, already tracked as %q)", rt.cfg.Name, rt.cfg.BaseURL, info.Hostname, otherName)
+				a.broadcast(HubEvent{
+					Type:      "snapshot",
+					Timestamp: time.Now(),
+					Panes:     a.Snapshot(),
+				})
+				return errSelfPeer
+			}
+			if !other.connected {
+				delete(a.peers, otherName)
+				if other.cancel != nil {
+					other.cancel()
+				}
+				log.Printf("[hub] replaced duplicate peer alias %q (%s -> node %q) with %q", otherName, other.cfg.BaseURL, info.Hostname, rt.cfg.Name)
+			}
+		}
 		if info.Hostname != "" {
 			rt.hostname = info.Hostname
+		}
+		if info.InstanceID != "" {
+			rt.instanceID = info.InstanceID
 		}
 		rt.llmEnabled = info.LLMEnabled
 		a.mu.Unlock()

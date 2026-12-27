@@ -245,16 +245,125 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 	if hasRemoved {
 		a.removedPeers = removedSet
 	}
-	var toUpsert []PeerConfig
-	for name, p := range desired {
-		nodeName := p.NodeName
-		p.NodeName = ""
-		if old, exists := a.peers[name]; !exists || !samePeerConfig(old.cfg, p) {
-			toUpsert = append(toUpsert, p)
-		} else if nodeName != "" && old.hostname == "" {
-			old.hostname = nodeName
+
+	// Build lookup maps of live, non-self, non-removed peers by resolved node identity
+	// and normalized URL so an incoming directory entry under a node's canonical name
+	// reconciles onto an existing alias instead of creating a duplicate connection.
+	existingByID := make(map[string]string, len(a.peers))
+	existingByURL := make(map[string]string, len(a.peers))
+	existingNames := make([]string, 0, len(a.peers))
+	for name := range a.peers {
+		existingNames = append(existingNames, name)
+	}
+	sort.Strings(existingNames)
+	for _, name := range existingNames {
+		old := a.peers[name]
+		if a.isSelfPeerConfigLocked(old.cfg) || a.isSelfNodeName(old.hostname) {
+			continue
+		}
+		if hasRemoved {
+			if _, drop := removedSet[name]; drop {
+				continue
+			}
+		}
+		if id := sanitizePeerName(old.hostname); id != "" {
+			if _, exists := existingByID[id]; !exists {
+				existingByID[id] = name
+			}
+		}
+		if normURL := normalizePeerBaseURL(old.cfg.BaseURL); normURL != "" {
+			if _, exists := existingByURL[normURL]; !exists {
+				existingByURL[normURL] = name
+			}
 		}
 	}
+
+	desiredNames := make([]string, 0, len(desired))
+	for name := range desired {
+		desiredNames = append(desiredNames, name)
+	}
+	sort.Strings(desiredNames)
+
+	keptExisting := make(map[string]bool, len(desiredNames))
+	seenID := make(map[string]string, len(desiredNames))
+	seenURL := make(map[string]string, len(desiredNames))
+	var toUpsert []PeerConfig
+
+	resolvedID := func(name string, p PeerConfig) string {
+		if id := sanitizePeerName(p.NodeName); id != "" {
+			return id
+		}
+		return name
+	}
+
+	applyEntry := func(targetName, pID string, p PeerConfig, isExisting bool) {
+		nodeName := p.NodeName
+		p.Name = targetName
+		p.NodeName = ""
+		normURL := normalizePeerBaseURL(p.BaseURL)
+		if isExisting {
+			old := a.peers[targetName]
+			keptExisting[targetName] = true
+			if oldID := sanitizePeerName(old.hostname); oldID != "" {
+				seenID[oldID] = targetName
+			}
+			if !samePeerConfig(old.cfg, p) {
+				toUpsert = append(toUpsert, p)
+			} else if nodeName != "" && old.hostname == "" {
+				old.hostname = nodeName
+			}
+		} else {
+			toUpsert = append(toUpsert, p)
+		}
+		if pID != "" {
+			seenID[pID] = targetName
+		}
+		if normURL != "" {
+			seenURL[normURL] = targetName
+		}
+	}
+
+	// Pass 1: preserve exact key matches against existing non-self, non-removed peers.
+	remaining := make([]string, 0, len(desiredNames))
+	for _, name := range desiredNames {
+		p := desired[name]
+		old, exists := a.peers[name]
+		if !exists || a.isSelfPeerConfigLocked(old.cfg) || a.isSelfNodeName(old.hostname) {
+			remaining = append(remaining, name)
+			continue
+		}
+		if hasRemoved {
+			if _, drop := removedSet[name]; drop {
+				remaining = append(remaining, name)
+				continue
+			}
+		}
+		applyEntry(name, resolvedID(name, p), p, true)
+	}
+
+	// Pass 2: match remaining entries by resolved node identity or normalized URL.
+	for _, name := range remaining {
+		p := desired[name]
+		pID := resolvedID(name, p)
+		normURL := normalizePeerBaseURL(p.BaseURL)
+
+		if target, ok := existingByID[pID]; ok && !keptExisting[target] {
+			applyEntry(target, pID, p, true)
+			continue
+		}
+		if target, ok := existingByURL[normURL]; ok && !keptExisting[target] {
+			applyEntry(target, pID, p, true)
+			continue
+		}
+		if _, dup := seenID[pID]; dup {
+			continue
+		}
+		if _, dup := seenURL[normURL]; dup {
+			continue
+		}
+		applyEntry(name, pID, p, false)
+	}
+
 	var toRemove []string
 	for name, old := range a.peers {
 		if a.isSelfPeerConfigLocked(old.cfg) || a.isSelfNodeName(old.hostname) {
@@ -262,7 +371,7 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 			continue
 		}
 		if strictRemove {
-			if _, keep := desired[name]; !keep {
+			if !keptExisting[name] {
 				toRemove = append(toRemove, name)
 			}
 		} else if hasRemoved {
