@@ -634,12 +634,6 @@
           renderAll();
           // Reconcile queue and enqueue only still-active unacked permission requests in FIFO order
           reconcilePermissionQueue(node);
-          const existingPerms = sortAlerts(
-            node.alerts.filter((a) => !a.acked && detectPermissionRequest(a).isPermission && isPermissionAlertStillActive(node, a))
-          );
-          for (const a of existingPerms) {
-            enqueuePermissionAlert(node, a);
-          }
         } else if (ev.type === "alert" && ev.alert) {
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
             node.alerts.unshift(ev.alert);
@@ -823,9 +817,47 @@
     return true;
   }
 
+  const MAX_DISMISSED_PERMISSIONS = 1000;
+
+  function markPermissionDismissed(key) {
+    if (!key) return;
+    state.dismissedPermissionIDs.delete(key);
+    state.dismissedPermissionIDs.add(key);
+    while (state.dismissedPermissionIDs.size > MAX_DISMISSED_PERMISSIONS) {
+      const oldest = state.dismissedPermissionIDs.values().next().value;
+      state.dismissedPermissionIDs.delete(oldest);
+    }
+  }
+
   function reconcilePermissionQueue(node) {
     if (!isNodeActive(node)) return;
-    prunePermissionQueue((item) => item.node === node && !isPermissionAlertStillActive(node, item.alert));
+    const panes = Array.isArray(node.panes) ? node.panes : [];
+    prunePermissionQueue((item) => {
+      if (item.node !== node) return false;
+      if (isPermissionAlertStillActive(node, item.alert)) {
+        item.seenActive = true;
+        return false;
+      }
+      const panePresent = !!(item.alert && item.alert.pane_id && panes.some((p) => p && p.pane_id === item.alert.pane_id));
+      if (panePresent && item.seenActive) {
+        markPermissionDismissed(item.key);
+      }
+      return true;
+    });
+
+    if (!Array.isArray(node.alerts) || node.alerts.length === 0) return;
+    const eligible = sortAlerts(
+      node.alerts.filter((a) => (
+        a &&
+        !a.acked &&
+        detectPermissionRequest(a).isPermission &&
+        !state.dismissedPermissionIDs.has(permissionItemKey(node, a)) &&
+        isPermissionAlertStillActive(node, a)
+      ))
+    );
+    for (const a of eligible) {
+      enqueuePermissionAlert(node, a);
+    }
   }
 
   function permissionItemKey(node, alert) {
@@ -850,7 +882,13 @@
       }
       return;
     }
-    const entry = { key, node, alert, perm };
+    const entry = {
+      key,
+      node,
+      alert,
+      perm,
+      seenActive: isPermissionAlertStillActive(node, alert),
+    };
     if (force) {
       state.dismissedPermissionIDs.delete(key);
       state.permissionQueue.unshift(entry);
@@ -973,7 +1011,7 @@
           return;
         }
         if (!alert.pane_id || !isPermissionAlertStillActive(node, alert)) {
-          state.dismissedPermissionIDs.add(current.key);
+          markPermissionDismissed(current.key);
           prunePermissionQueue((item) => item.key === current.key);
           showToast("权限请求已失效", "该终端已不再等待此授权，可能已在终端中处理", "info");
           return;
@@ -1004,7 +1042,7 @@
         if (alert.id && !alert.acked && isNodeActive(node)) {
           nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
         }
-        state.dismissedPermissionIDs.add(current.key);
+        markPermissionDismissed(current.key);
         prunePermissionQueue((item) => item.key === current.key);
       };
       els.permActions.appendChild(btn);
@@ -2150,7 +2188,7 @@
         return;
       }
       const current = state.permissionQueue[0];
-      state.dismissedPermissionIDs.add(current.key);
+      markPermissionDismissed(current.key);
       prunePermissionQueue((item) => item.key === current.key);
     };
   }
@@ -2163,7 +2201,7 @@
       }
       const current = state.permissionQueue[0];
       if (current.inFlight) return;
-      state.dismissedPermissionIDs.add(current.key);
+      markPermissionDismissed(current.key);
       suppressPermFocusRestore = state.permissionQueue.length === 1;
       try {
         prunePermissionQueue((item) => item.key === current.key);
