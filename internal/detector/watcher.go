@@ -66,8 +66,72 @@ type paneTracker struct {
 	llmTimer          *time.Timer
 	llmCheckedHash    string
 	llmInFlightHash   string
-	llmAssessment     *Assessment
-	lastAutoReplyHash string
+	llmAssessment          *Assessment
+	activeAutoReplyRuleID  string
+	activeAutoReplyPattern string
+	activeAutoReplyPrompt  string
+}
+
+func (tr *paneTracker) clearAutoReply() {
+	tr.activeAutoReplyRuleID = ""
+	tr.activeAutoReplyPattern = ""
+	tr.activeAutoReplyPrompt = ""
+}
+
+// selectAutoReply deduplicates auto-replies by matched prompt occurrence instead of capture hash.
+// It suppresses re-sending while the same prompt remains matched in bottomText (e.g. after echoed
+// input or subsequent output), and allows re-sending once the prompt disappears or is replaced.
+func (tr *paneTracker) selectAutoReply(matched *ActionRule, bottomText string) *ActionRule {
+	prompt := matched.lastMatchedLines(bottomText)
+	if tr.activeAutoReplyRuleID == matched.ID &&
+		tr.activeAutoReplyPattern == matched.Pattern &&
+		tr.activeAutoReplyPrompt != "" &&
+		strings.Contains(prompt, tr.activeAutoReplyPrompt) {
+		return nil
+	}
+	tr.activeAutoReplyRuleID = matched.ID
+	tr.activeAutoReplyPattern = matched.Pattern
+	tr.activeAutoReplyPrompt = prompt
+	return matched
+}
+
+func (tr *paneTracker) evaluateActionRule(rules *RuleStore, bottomText string) (Assessment, *ActionRule) {
+	if rules != nil {
+		if matched := rules.Match(tr.state.SessionName, tr.state.CurrentCommand, bottomText); matched != nil {
+			switch matched.Action {
+			case "ignore":
+				reason := matched.Reason
+				if reason == "" {
+					reason = "已过滤: " + matched.Name
+				}
+				tr.clearAutoReply()
+				return Assessment{
+					Status: StatusIdle,
+					Reason: reason,
+					Source: "filter",
+				}, nil
+			case "notify":
+				reason := matched.Reason
+				if reason == "" {
+					reason = "命中规则: " + matched.Name
+				}
+				tr.clearAutoReply()
+				return Assessment{
+					Status: StatusNeedsAttention,
+					Reason: reason,
+					Source: "rule",
+				}, nil
+			case "reply":
+				return Assessment{
+					Status: StatusRunning,
+					Reason: "已自动处理: " + matched.Name,
+					Source: "auto",
+				}, tr.selectAutoReply(matched, bottomText)
+			}
+		}
+	}
+	tr.clearAutoReply()
+	return Assessment{}, nil
 }
 
 // Watcher is an event-driven filter, screener, and direct-action pipeline
@@ -359,45 +423,8 @@ func (w *Watcher) inspectPane(ctx context.Context, paneID string, suppressAlert 
 	recentlyChanged := idleDur < w.settleDelay
 	isQuiet := idleDur >= w.quietThreshold
 
-	var assessment Assessment
-
 	// Step 1: Custom Filter / Direct-Handling Rules
-	if w.rules != nil {
-		if matched := w.rules.Match(tr.state.SessionName, tr.state.CurrentCommand, bottomText); matched != nil {
-			switch matched.Action {
-			case "ignore":
-				reason := matched.Reason
-				if reason == "" {
-					reason = "已过滤: " + matched.Name
-				}
-				assessment = Assessment{
-					Status: StatusIdle,
-					Reason: reason,
-					Source: "filter",
-				}
-			case "notify":
-				reason := matched.Reason
-				if reason == "" {
-					reason = "命中规则: " + matched.Name
-				}
-				assessment = Assessment{
-					Status: StatusNeedsAttention,
-					Reason: reason,
-					Source: "rule",
-				}
-			case "reply":
-				if tr.lastAutoReplyHash != hash {
-					tr.lastAutoReplyHash = hash
-					autoReplyRule = matched
-				}
-				assessment = Assessment{
-					Status: StatusRunning,
-					Reason: "已自动处理: " + matched.Name,
-					Source: "auto",
-				}
-			}
-		}
-	}
+	assessment, autoReplyRule := tr.evaluateActionRule(w.rules, bottomText)
 
 	// Step 2: Cached LLM or Built-in Heuristic Rules
 	if assessment.Source == "" {

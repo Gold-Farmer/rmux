@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -68,6 +69,23 @@ func (r *ActionRule) Matches(sessionName, currentCmd, text string) bool {
 		return false
 	}
 	return r.rePattern.MatchString(text)
+}
+
+func (r *ActionRule) lastMatchedLines(text string) string {
+	if r.rePattern == nil {
+		return ""
+	}
+	locs := r.rePattern.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return ""
+	}
+	loc := locs[len(locs)-1]
+	start := strings.LastIndexByte(text[:loc[0]], '\n') + 1
+	end := len(text)
+	if rel := strings.IndexByte(text[loc[1]:], '\n'); rel >= 0 {
+		end = loc[1] + rel
+	}
+	return text[start:end]
 }
 
 // RuleStore manages dynamic filter & direct-action rules in memory (optionally backed by a JSON file).

@@ -64,7 +64,7 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let url = store.terminalWebURL() {
-                    TerminalWebView(url: url)
+                    TerminalWebView(url: url, selectedPaneID: selectedPane?.paneID)
                 } else {
                     ContentUnavailableView("未配置服务端", systemImage: "terminal", description: Text("点击右上角设置服务端地址与 Token"))
                 }
@@ -140,54 +140,111 @@ struct SettingsSheet: View {
     }
 }
 
+enum TerminalWebViewBridge {
+    static func urlWithPane(_ url: URL, paneID: String?) -> URL {
+        guard let paneID, !paneID.isEmpty,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = comps.queryItems ?? []
+        items.removeAll { $0.name == "pane" }
+        items.append(URLQueryItem(name: "pane", value: paneID))
+        comps.queryItems = items
+        return comps.url ?? url
+    }
+
+    static func syncSelectedPane(_ paneID: String?, in webView: WKWebView) {
+        let arg: String
+        if let paneID,
+           let data = try? JSONSerialization.data(withJSONObject: [paneID]),
+           let arr = String(data: data, encoding: .utf8) {
+            arg = "\(arr)[0]"
+        } else {
+            arg = "null"
+        }
+        webView.evaluateJavaScript("window.__rtdSelectPane && window.__rtdSelectPane(\(arg))", completionHandler: nil)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastLoadedBaseURL: URL?
+        var lastSelectedPaneID: String?
+        var isLoaded = false
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isLoaded = true
+            TerminalWebViewBridge.syncSelectedPane(lastSelectedPaneID, in: webView)
+        }
+    }
+}
+
 #if os(macOS)
 struct TerminalWebView: NSViewRepresentable {
     let url: URL
+    let selectedPaneID: String?
 
-    final class Coordinator {
-        var lastLoadedURL: URL?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
+    func makeCoordinator() -> TerminalWebViewBridge.Coordinator {
+        TerminalWebViewBridge.Coordinator()
     }
 
     func makeNSView(context: Context) -> WKWebView {
         let wv = WKWebView()
-        context.coordinator.lastLoadedURL = url
-        wv.load(URLRequest(url: url))
+        wv.navigationDelegate = context.coordinator
+        context.coordinator.lastLoadedBaseURL = url
+        context.coordinator.lastSelectedPaneID = selectedPaneID
+        context.coordinator.isLoaded = false
+        wv.load(URLRequest(url: TerminalWebViewBridge.urlWithPane(url, paneID: selectedPaneID)))
         return wv
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
-        guard context.coordinator.lastLoadedURL != url else { return }
-        context.coordinator.lastLoadedURL = url
-        nsView.load(URLRequest(url: url))
+        if context.coordinator.lastLoadedBaseURL != url {
+            context.coordinator.lastLoadedBaseURL = url
+            context.coordinator.lastSelectedPaneID = selectedPaneID
+            context.coordinator.isLoaded = false
+            nsView.load(URLRequest(url: TerminalWebViewBridge.urlWithPane(url, paneID: selectedPaneID)))
+            return
+        }
+        if context.coordinator.lastSelectedPaneID != selectedPaneID {
+            context.coordinator.lastSelectedPaneID = selectedPaneID
+            if context.coordinator.isLoaded {
+                TerminalWebViewBridge.syncSelectedPane(selectedPaneID, in: nsView)
+            }
+        }
     }
 }
 #else
 struct TerminalWebView: UIViewRepresentable {
     let url: URL
+    let selectedPaneID: String?
 
-    final class Coordinator {
-        var lastLoadedURL: URL?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
+    func makeCoordinator() -> TerminalWebViewBridge.Coordinator {
+        TerminalWebViewBridge.Coordinator()
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let wv = WKWebView()
-        context.coordinator.lastLoadedURL = url
-        wv.load(URLRequest(url: url))
+        wv.navigationDelegate = context.coordinator
+        context.coordinator.lastLoadedBaseURL = url
+        context.coordinator.lastSelectedPaneID = selectedPaneID
+        context.coordinator.isLoaded = false
+        wv.load(URLRequest(url: TerminalWebViewBridge.urlWithPane(url, paneID: selectedPaneID)))
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        guard context.coordinator.lastLoadedURL != url else { return }
-        context.coordinator.lastLoadedURL = url
-        uiView.load(URLRequest(url: url))
+        if context.coordinator.lastLoadedBaseURL != url {
+            context.coordinator.lastLoadedBaseURL = url
+            context.coordinator.lastSelectedPaneID = selectedPaneID
+            context.coordinator.isLoaded = false
+            uiView.load(URLRequest(url: TerminalWebViewBridge.urlWithPane(url, paneID: selectedPaneID)))
+            return
+        }
+        if context.coordinator.lastSelectedPaneID != selectedPaneID {
+            context.coordinator.lastSelectedPaneID = selectedPaneID
+            if context.coordinator.isLoaded {
+                TerminalWebViewBridge.syncSelectedPane(selectedPaneID, in: uiView)
+            }
+        }
     }
 }
 #endif

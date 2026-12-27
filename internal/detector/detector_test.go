@@ -191,3 +191,63 @@ func TestEventMarshalJSON(t *testing.T) {
 	}
 }
 
+func TestAutoReplyDeduplication(t *testing.T) {
+	rs, err := NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	if err := rs.Upsert(ActionRule{
+		ID:         "r-yn",
+		Name:       "Auto confirm",
+		Enabled:    true,
+		Pattern:    `\[Y/n\]`,
+		Action:     "reply",
+		ReplyText:  "y",
+		ReplyEnter: true,
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	tr := &paneTracker{}
+
+	// 1. Initial prompt triggers auto-reply.
+	_, reply := tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]")
+	if reply == nil || reply.ID != "r-yn" {
+		t.Fatalf("initial prompt: got reply %+v, want r-yn", reply)
+	}
+
+	// 2. Echoed reply on next line and subsequent shell prompt while original prompt stays in bottomText must NOT re-send.
+	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]\ny\nDone.\nuser@host:~$")
+	if reply != nil {
+		t.Fatalf("same prompt with subsequent output: expected nil reply, got %+v", reply)
+	}
+
+	// 3. Inline echoed reply on the same line must NOT re-send.
+	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n] y\nuser@host:~$")
+	if reply != nil {
+		t.Fatalf("same prompt with inline echo: expected nil reply, got %+v", reply)
+	}
+
+	// 4. Prompt replaced by a distinct prompt while the first prompt is still visible triggers a new reply.
+	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]\ny\nOverwrite config.yaml? [Y/n]")
+	if reply == nil || reply.ID != "r-yn" {
+		t.Fatalf("replaced prompt: got reply %+v, want r-yn", reply)
+	}
+
+	// 5. Same replacement prompt with extra output must NOT re-send.
+	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]\ny\nOverwrite config.yaml? [Y/n]\ny\nSaved.")
+	if reply != nil {
+		t.Fatalf("second prompt with subsequent output: expected nil reply, got %+v", reply)
+	}
+
+	// 6. Once the prompt disappears, dedup state clears so reappearing prompt sends again.
+	_, reply = tr.evaluateActionRule(rs, "Saved.\nuser@host:~$")
+	if reply != nil {
+		t.Fatalf("non-matching output: expected nil reply, got %+v", reply)
+	}
+	_, reply = tr.evaluateActionRule(rs, "Do you want to proceed? [Y/n]")
+	if reply == nil || reply.ID != "r-yn" {
+		t.Fatalf("reappeared prompt: got reply %+v, want r-yn", reply)
+	}
+}
+

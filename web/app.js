@@ -5,6 +5,7 @@
     search: "",
     viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid"
     selectedKey: null,
+    requestedPaneID: null,
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
     termWS: null,
@@ -161,6 +162,12 @@
   function loadNodesConfig() {
     const params = new URLSearchParams(location.search);
     const urlToken = params.get("token");
+    const urlPane = params.get("pane");
+
+    if (urlPane) {
+      state.requestedPaneID = urlPane;
+      params.delete("pane");
+    }
 
     let saved = [];
     try {
@@ -182,6 +189,9 @@
         saved.unshift({ id: "local", baseURL: location.origin, token: urlToken });
       }
       params.delete("token");
+    }
+
+    if (urlToken || urlPane) {
       const clean = params.toString() ? `?${params.toString()}` : location.pathname;
       history.replaceState({}, "", clean);
     }
@@ -242,6 +252,30 @@
     return allPanes().find((p) => p._key === state.selectedKey) || null;
   }
 
+  function applyRequestedPane() {
+    if (!state.requestedPaneID) return false;
+    const panes = allPanes();
+    const match = panes.find((p) => p._node.baseURL === location.origin && p.pane_id === state.requestedPaneID)
+      || panes.find((p) => p.pane_id === state.requestedPaneID);
+    if (!match) return false;
+    state.requestedPaneID = null;
+    if (state.viewMode !== "terminal") setViewMode("terminal");
+    if (state.selectedKey !== match._key) {
+      selectPane(match);
+    }
+    return true;
+  }
+
+  function requestPaneSelection(paneID) {
+    if (!paneID) {
+      state.requestedPaneID = null;
+      return;
+    }
+    state.requestedPaneID = String(paneID);
+    applyRequestedPane();
+  }
+  window.__rtdSelectPane = requestPaneSelection;
+
   function activeNode() {
     const p = findSelectedPane();
     return (p && p._node) || state.nodes[0] || null;
@@ -292,7 +326,9 @@
       renderAll();
       connectNodeWS(node);
 
-      if (!state.selectedKey && state.viewMode === "terminal") {
+      if (state.requestedPaneID) {
+        applyRequestedPane();
+      } else if (!state.selectedKey && state.viewMode === "terminal") {
         const first = allPanes()[0];
         if (first) selectPane(first);
       }
@@ -327,6 +363,9 @@
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
           node.panes = ev.panes;
           renderAll();
+          if (state.requestedPaneID) {
+            applyRequestedPane();
+          }
           updateActiveHeader();
         } else if (ev.type === "attention" && ev.pane) {
           handleAttentionEvent(node, ev.pane);
