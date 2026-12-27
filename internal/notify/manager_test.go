@@ -1,0 +1,387 @@
+package notify
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestDiffNewLines(t *testing.T) {
+	prev := []string{"line 1", "line 2", "line 3"}
+	curr := []string{"line 2", "line 3", "line 4", "line 5"}
+	got := DiffNewLines(prev, curr)
+	if strings.Join(got, "|") != "line 4|line 5" {
+		t.Fatalf("got %v, want [line 4 line 5]", got)
+	}
+
+	if gotSame := DiffNewLines(prev, prev); len(gotSame) != 0 {
+		t.Fatalf("expected no diff for identical lines, got %v", gotSame)
+	}
+}
+
+func TestManagerPublishFilterAndAck(t *testing.T) {
+	m, err := NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 60
+	cfg.MinNewChars = 4
+	cfg.IgnoreSessionRegex = "^logs-"
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	// 1. Too short -> filtered
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "work", Body: "ok"}); ok {
+		t.Fatalf("expected short new_text to be filtered")
+	}
+
+	// 2. Ignored session -> filtered
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%2", SessionName: "logs-api", Body: "server started"}); ok {
+		t.Fatalf("expected ignored session to be filtered")
+	}
+
+	// 3. Valid new_text -> emitted
+	a1, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "work", Body: "Build finished!"})
+	if !ok {
+		t.Fatalf("expected valid new_text alert to be emitted")
+	}
+
+	// 4. Second new_text within cooldown -> rate limited
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "work", Body: "Another line"}); ok {
+		t.Fatalf("expected cooldown to suppress rapid second new_text")
+	}
+
+	// 5. needs_attention bypasses new_text cooldown -> emitted
+	a2, ok := m.Publish(Alert{Kind: KindNeedsAttention, PaneID: "%1", SessionName: "work", Body: "Proceed? [Y/n]"})
+	if !ok {
+		t.Fatalf("expected needs_attention alert to be emitted")
+	}
+
+	list, unread := m.List(true, 10)
+	if unread != 2 || len(list) != 2 {
+		t.Fatalf("got unread=%d len=%d, want 2", unread, len(list))
+	}
+
+	// 6. Ack one
+	if !m.Ack(a1.ID) {
+		t.Fatalf("expected Ack(%s) to succeed", a1.ID)
+	}
+	_, unread = m.List(true, 10)
+	if unread != 1 {
+		t.Fatalf("got unread=%d after ack, want 1", unread)
+	}
+
+	// 7. Ack all for pane
+	if n := m.AckAll("%1"); n != 1 {
+		t.Fatalf("expected AckAll to ack 1 remaining alert (%s), got %d", a2.ID, n)
+	}
+	_, unread = m.List(true, 10)
+	if unread != 0 {
+		t.Fatalf("expected 0 unread, got %d", unread)
+	}
+}
+
+func TestNewManagerLoadsReadOnlyConfigWithoutRewriting(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "notify.json")
+	raw := `{"notify_on_new_text":true,"cooldown_seconds":-5,"min_new_chars":0,"ignore_session_regex":"^logs-"}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0444); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatalf("Chmod dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0755)
+		_ = os.Chmod(cfgPath, 0644)
+	})
+
+	m, err := NewManager(50, cfgPath)
+	if err != nil {
+		t.Fatalf("NewManager on read-only config failed: %v", err)
+	}
+
+	got := m.GetConfig()
+	if !got.NotifyOnNewText || got.CooldownSeconds != 0 || got.MinNewChars != 1 {
+		t.Fatalf("unexpected normalized config: %+v", got)
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "logs-1", Body: "hello world"}); ok {
+		t.Fatalf("expected loaded ignore_session_regex to filter alert")
+	}
+
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile after load: %v", err)
+	}
+	if string(after) != raw {
+		t.Fatalf("config file was rewritten on load: got %q, want %q", string(after), raw)
+	}
+
+	// Verify invalid regex is still rejected without touching file.
+	badDir := t.TempDir()
+	badPath := filepath.Join(badDir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"ignore_session_regex":"[invalid"}`), 0444); err != nil {
+		t.Fatalf("WriteFile bad config: %v", err)
+	}
+	if _, err := NewManager(50, badPath); err == nil {
+		t.Fatalf("expected NewManager to reject invalid ignore_session_regex")
+	}
+}
+
+func TestAutoHandledAlertRespectsSessionRegexes(t *testing.T) {
+	m, err := NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.IgnoreSessionRegex = "^noisy-"
+	cfg.OnlySessionRegex = "^agent-"
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%1", SessionName: "noisy-1", Body: "auto"}); ok {
+		t.Fatalf("expected auto_handled alert for ignored session to be filtered")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%2", SessionName: "other-1", Body: "auto"}); ok {
+		t.Fatalf("expected auto_handled alert outside only_session_regex to be filtered")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindAutoHandled, PaneID: "%3", SessionName: "agent-1", Body: "auto"}); !ok {
+		t.Fatalf("expected auto_handled alert matching only_session_regex to be emitted")
+	}
+}
+
+func TestSubscribeWithSnapshotAtomic(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	// Publish concurrently with SubscribeWithSnapshot; every ID must appear in either snapshot or live channel, never both.
+	const total = 25
+	for round := 0; round < 10; round++ {
+		m.Clear()
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			for i := 0; i < total; i++ {
+				id := fmt.Sprintf("r%d-a-%03d", round, i)
+				m.Publish(Alert{ID: id, Kind: KindAutoHandled, PaneID: "%1", SessionName: "agent", Body: id})
+			}
+		}()
+
+		snap, unread, gotCfg, ch, unsub := m.SubscribeWithSnapshot(200)
+		if unread != len(snap) {
+			unsub()
+			wg.Wait()
+			t.Fatalf("unread=%d != len(snap)=%d", unread, len(snap))
+		}
+		if gotCfg.MinNewChars != 1 {
+			unsub()
+			wg.Wait()
+			t.Fatalf("unexpected cfg: %+v", gotCfg)
+		}
+		seen := make(map[string]bool, total)
+		for _, a := range snap {
+			if seen[a.ID] {
+				unsub()
+				wg.Wait()
+				t.Fatalf("duplicate alert %s in snapshot", a.ID)
+			}
+			seen[a.ID] = true
+		}
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Type == "alert" && ev.Alert != nil {
+					if seen[ev.Alert.ID] {
+						unsub()
+						wg.Wait()
+						t.Fatalf("duplicate alert %s appeared in both snapshot and live channel", ev.Alert.ID)
+					}
+					seen[ev.Alert.ID] = true
+				}
+			case <-done:
+				for {
+					select {
+					case ev := <-ch:
+						if ev.Type == "alert" && ev.Alert != nil {
+							if seen[ev.Alert.ID] {
+								unsub()
+								wg.Wait()
+								t.Fatalf("duplicate alert %s appeared in both snapshot and live channel", ev.Alert.ID)
+							}
+							seen[ev.Alert.ID] = true
+						}
+					default:
+						goto roundDone
+					}
+				}
+			}
+		}
+	roundDone:
+		unsub()
+		wg.Wait()
+		if len(seen) != total {
+			t.Fatalf("round %d: saw %d alerts across snapshot+stream, want %d", round, len(seen), total)
+		}
+	}
+}
+
+func TestBroadcastOverflowClosesSlowSubscriber(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	// Publish more than the 32-event subscriber buffer without reading from ch.
+	for i := 0; i < 40; i++ {
+		m.Publish(Alert{
+			ID:          fmt.Sprintf("ov-%02d", i),
+			Kind:        KindAutoHandled,
+			PaneID:      "%1",
+			SessionName: "agent",
+			Body:        "burst",
+		})
+	}
+
+	// Drain buffered events and confirm channel was closed on overflow.
+	drained := 0
+	closed := false
+	for i := 0; i < 40; i++ {
+		if _, ok := <-ch; !ok {
+			closed = true
+			break
+		}
+		drained++
+	}
+	if !closed {
+		t.Fatalf("expected slow subscriber channel to close on overflow (drained=%d)", drained)
+	}
+	if drained != 32 {
+		t.Fatalf("drained %d events before close, want buffer capacity 32", drained)
+	}
+
+	// Calling unsub after overflow eviction must be safe (no panic / double close).
+	unsub()
+	// Subsequent publishes must also remain safe.
+	m.Publish(Alert{ID: "after-ov", Kind: KindAutoHandled, PaneID: "%1", SessionName: "agent", Body: "ok"})
+}
+
+func TestSubscribeWithSnapshotReturnsFullRetainedHistory(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	const total = 120
+	for i := 0; i < total; i++ {
+		m.Publish(Alert{
+			ID:          fmt.Sprintf("hist-%03d", i),
+			Kind:        KindAutoHandled,
+			PaneID:      "%1",
+			SessionName: "agent",
+			Body:        "entry",
+		})
+	}
+
+	snap, unread, _, _, unsub := m.SubscribeWithSnapshot(0)
+	defer unsub()
+	if unread != total {
+		t.Fatalf("unread = %d, want %d", unread, total)
+	}
+	if len(snap) != total {
+		t.Fatalf("SubscribeWithSnapshot(0) returned %d alerts, want %d", len(snap), total)
+	}
+	if snap[0].ID != "hist-119" || snap[total-1].ID != "hist-000" {
+		t.Fatalf("unexpected history bounds: first=%s last=%s", snap[0].ID, snap[total-1].ID)
+	}
+
+	// Verify default List(false, 0) preserves its 50-item default while explicit high limit caps at maxHistory.
+	defList, defUnread := m.List(false, 0)
+	if defUnread != total || len(defList) != 50 {
+		t.Fatalf("List(false, 0) = (len=%d, unread=%d), want (50, %d)", len(defList), defUnread, total)
+	}
+	highList, _ := m.List(false, 999)
+	if len(highList) != total {
+		t.Fatalf("List(false, 999) len = %d, want %d", len(highList), total)
+	}
+}
+
+func TestUpdateConfigPreservesActivePolicyOnPersistError(t *testing.T) {
+	m, err := NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	initial := DefaultConfig()
+	initial.NotifyOnAttention = true
+	initial.IgnoreSessionRegex = "^noisy-"
+	initial.CooldownSeconds = 10
+	initial.MinNewChars = 3
+	if err := m.UpdateConfig(initial); err != nil {
+		t.Fatalf("initial UpdateConfig: %v", err)
+	}
+
+	_, _, _, ch, unsub := m.SubscribeWithSnapshot(50)
+	defer unsub()
+
+	// Point configFile beneath a regular file so os.WriteFile fails reliably regardless of UID.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("file"), 0644); err != nil {
+		t.Fatalf("WriteFile not-a-dir: %v", err)
+	}
+	m.configFile = filepath.Join(notADir, "notify.json")
+
+	next := initial
+	next.NotifyOnAttention = false
+	next.IgnoreSessionRegex = ""
+	next.CooldownSeconds = 99
+	if err := m.UpdateConfig(next); err == nil {
+		t.Fatalf("expected UpdateConfig to fail when persisting to invalid path")
+	}
+
+	// No config event may be broadcast on failed persistence.
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected event broadcast after failed UpdateConfig: %+v", ev)
+	default:
+	}
+
+	// In-memory policy and compiled regexes must remain at initial values.
+	if got := m.GetConfig(); got != initial {
+		t.Fatalf("GetConfig() after failed save = %+v, want %+v", got, initial)
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNewText, PaneID: "%1", SessionName: "noisy-1", Body: "hello world"}); ok {
+		t.Fatalf("expected old ignore_session_regex to remain active after failed UpdateConfig")
+	}
+	if _, ok := m.Publish(Alert{Kind: KindNeedsAttention, PaneID: "%1", SessionName: "work", Body: "Confirm?"}); !ok {
+		t.Fatalf("expected NotifyOnAttention=true to remain active after failed UpdateConfig")
+	}
+}

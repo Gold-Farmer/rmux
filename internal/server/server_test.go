@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -17,6 +19,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
+	"github.com/Gold-Farmer/rmux/internal/notify"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/gorilla/websocket"
 )
@@ -77,7 +80,11 @@ func newTestServer(t *testing.T, nodeName, token string) (*Server, *hub.Aggregat
 	}
 	watcher := detector.NewWatcher(mgr, nil, rules, "", time.Second, time.Second, time.Second, time.Second)
 	agg := hub.NewAggregator(nodeName, watcher, "", nil)
-	srv := New(cfg, mgr, watcher, agg, rules)
+	notifier, err := notify.NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	srv := New(cfg, mgr, watcher, agg, rules, notifier)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return srv, agg, ts
@@ -697,5 +704,106 @@ func TestLocalAtSocketNotForwardedAsRemotePeer(t *testing.T) {
 		}
 	default:
 		t.Fatalf("expected remote pane @work/@work:%%0 to be forwarded to peer")
+	}
+}
+
+func TestCORSPreflightAllowsPUTForAlertConfig(t *testing.T) {
+	srv, _, ts := newTestServer(t, "hub", "secret-token")
+	srv.cfg.CORSOrigin = "https://console.example"
+
+	req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/alerts/config", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Origin", "https://console.example")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPut)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do preflight: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+	methods := resp.Header.Get("Access-Control-Allow-Methods")
+	if !strings.Contains(methods, http.MethodPut) {
+		t.Fatalf("Access-Control-Allow-Methods = %q, want to include PUT", methods)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://console.example" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "https://console.example")
+	}
+}
+
+func TestAlertsInitReturnsAllRetainedAlerts(t *testing.T) {
+	const token = "secret-token"
+	srv, _, ts := newTestServer(t, "hub", token)
+	cfg := notify.DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := srv.notifier.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	const total = 80
+	for i := 0; i < total; i++ {
+		if _, ok := srv.notifier.Publish(notify.Alert{
+			ID:          fmt.Sprintf("al-%03d", i),
+			Kind:        notify.KindAutoHandled,
+			PaneID:      "%1",
+			SessionName: "agent",
+			Body:        "retained alert",
+		}); !ok {
+			t.Fatalf("expected alert %d to publish", i)
+		}
+	}
+
+	// Verify /ws/alerts init carries all retained alerts matching unread_count.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/alerts?token=" + token
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/alerts: %v", err)
+	}
+	defer conn.Close()
+	var wsInit notify.StreamEvent
+	if err := conn.ReadJSON(&wsInit); err != nil {
+		t.Fatalf("read ws init: %v", err)
+	}
+	if wsInit.Type != "init" || wsInit.UnreadCount != total || len(wsInit.Alerts) != total {
+		t.Fatalf("ws init = (type=%q unread=%d len=%d), want (init %d %d)", wsInit.Type, wsInit.UnreadCount, len(wsInit.Alerts), total, total)
+	}
+
+	// Verify /api/alerts/stream SSE init carries all retained alerts matching unread_count.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/alerts/stream?token="+token, nil)
+	if err != nil {
+		t.Fatalf("NewRequest SSE: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/alerts/stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	var dataLine string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE init: %v", err)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			break
+		}
+	}
+	var sseInit notify.StreamEvent
+	if err := json.Unmarshal([]byte(dataLine), &sseInit); err != nil {
+		t.Fatalf("unmarshal SSE init: %v", err)
+	}
+	if sseInit.Type != "init" || sseInit.UnreadCount != total || len(sseInit.Alerts) != total {
+		t.Fatalf("sse init = (type=%q unread=%d len=%d), want (init %d %d)", sseInit.Type, sseInit.UnreadCount, len(sseInit.Alerts), total, total)
 	}
 }

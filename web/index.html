@@ -27,7 +27,7 @@
         <div class="header-actions">
           <button id="btn-cmdk" class="icon-btn" title="快捷跳转 (Ctrl/Cmd + K)">⌘</button>
           <button id="btn-rules" class="icon-btn" title="过滤与自动处理规则">🛡️</button>
-          <button id="btn-notify" class="icon-btn" title="开启需干预桌面提醒">🔔</button>
+          <button id="btn-notify" class="icon-btn badge-btn" title="提醒中心与提醒规则">🔔<span id="alert-badge" class="alert-badge hidden">0</span></button>
           <button id="btn-new-session" class="icon-btn" title="新建 tmux 会话">＋</button>
           <button id="btn-settings" class="icon-btn" title="多主机节点与 Token 设置">⚙️</button>
         </div>
@@ -210,6 +210,30 @@
     <div class="modal-card modal-cmdk">
       <input id="cmdk-input" type="text" placeholder="输入主机、会话名或命令快速跳转 (↑↓ 选择，Enter 打开，Esc 关闭)..." autocomplete="off" />
       <div id="cmdk-results" class="cmdk-results"></div>
+    </div>
+  </div>
+
+  <!-- Alerts Center Modal (independent /api/alerts + /ws/alerts) -->
+  <div id="alerts-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">提醒中心 (<code>/api/alerts</code>)</h3>
+        <div style="display:flex;gap:6px">
+          <button id="btn-browser-notify" class="small-btn">桌面推送: 关</button>
+          <button id="btn-ack-all" class="small-btn">全部已读</button>
+          <button id="btn-clear-alerts" class="small-btn danger">清空</button>
+        </div>
+      </div>
+      <div class="alert-config-bar">
+        <label class="inline-check"><input id="cfg-new-text" type="checkbox" checked /> 有新文本即提醒</label>
+        <label class="inline-check"><input id="cfg-attention" type="checkbox" checked /> 需干预提醒</label>
+        <label class="inline-check">冷却(秒) <input id="cfg-cooldown" type="number" min="0" max="3600" value="5" style="width:64px" /></label>
+        <button id="btn-save-alert-cfg" class="small-btn">保存规则</button>
+      </div>
+      <div id="alerts-list" class="alerts-list"></div>
+      <div class="modal-actions">
+        <button type="button" id="btn-close-alerts" class="btn-secondary">关闭</button>
+      </div>
     </div>
   </div>
 

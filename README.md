@@ -114,5 +114,10 @@ go build -o rtd ./cmd/rtd
 | `GET /api/panes/{id}/capture?lines=100` | 通过 Control Mode 捕获 pane 纯文本 |
 | `GET / POST / DELETE /api/rules` | 动态查询、添加/更新、删除过滤与自动处理规则 |
 | `GET / POST / DELETE /api/peers` | Hub 模式：动态查询、添加、移除需要汇总的远端 `rtd` 机器 |
-| `GET /ws/events` | 实时推送状态快照（`snapshot`）、需干预告警（`attention`）与自动处理日志（`auto_handled`） |
+| `GET /api/alerts?unread=1&limit=50` | **独立提醒 API**：查询提醒列表与未读数（支持 `new_text` / `needs_attention` / `error` / `auto_handled`） |
+| `POST /api/alerts/{id}/ack` / `ack-all` | 标记单条或全部（或指定 `pane_id`）提醒已读 |
+| `GET / PUT /api/alerts/config` | 实时读写提醒策略（`notify_on_new_text`、`cooldown_seconds`、`min_new_chars`、会话正则） |
+| `GET /api/alerts/stream` | **SSE 实时提醒流**（`text/event-stream`，适合脚本/移动端/浏览器直接订阅） |
+| `GET /ws/alerts` | **独立 WebSocket 提醒通道**（与终端流解耦，推送 `init` / `alert` / `ack` / `config`） |
+| `GET /ws/events` | 实时推送终端状态快照（`snapshot`） |
 | `GET /ws/terminal?target=%<pane_id>` | 纯 Control Mode `%output` 转发与 `send-keys -H` 字节转发 |

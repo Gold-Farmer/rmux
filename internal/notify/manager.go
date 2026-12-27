@@ -1,0 +1,445 @@
+package notify
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Gold-Farmer/rmux/internal/detector"
+)
+
+// AlertKind classifies why a notification was emitted.
+const (
+	KindNewText        = "new_text"
+	KindNeedsAttention = "needs_attention"
+	KindError          = "error"
+	KindAutoHandled    = "auto_handled"
+)
+
+// Alert is a single self-contained notification item consumed by Web, iPad, macOS, or external clients.
+type Alert struct {
+	ID               string                 `json:"id"`
+	Kind             string                 `json:"kind"` // new_text, needs_attention, error, auto_handled
+	Node             string                 `json:"node"`
+	PaneID           string                 `json:"pane_id"`
+	Target           string                 `json:"target"`
+	SessionName      string                 `json:"session_name"`
+	Command          string                 `json:"current_command"`
+	Title            string                 `json:"title"`
+	Body             string                 `json:"body"`
+	Reason           string                 `json:"reason,omitempty"`
+	SuggestedActions []detector.QuickAction `json:"suggested_actions,omitempty"`
+	CreatedAt        time.Time              `json:"created_at"`
+	Acked            bool                   `json:"acked"`
+	AckedAt          *time.Time             `json:"acked_at,omitempty"`
+}
+
+// Config controls which alerts are emitted and rate-limiting for new_text alerts.
+type Config struct {
+	NotifyOnNewText    bool   `json:"notify_on_new_text"`
+	NotifyOnAttention  bool   `json:"notify_on_attention"`
+	NotifyOnError      bool   `json:"notify_on_error"`
+	NotifyOnAutoHandle bool   `json:"notify_on_auto_handle"`
+	CooldownSeconds    int    `json:"cooldown_seconds"`
+	MinNewChars        int    `json:"min_new_chars"`
+	IgnoreSessionRegex string `json:"ignore_session_regex,omitempty"`
+	OnlySessionRegex   string `json:"only_session_regex,omitempty"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		NotifyOnNewText:    true,
+		NotifyOnAttention:  true,
+		NotifyOnError:      true,
+		NotifyOnAutoHandle: true,
+		CooldownSeconds:    5,
+		MinNewChars:        3,
+	}
+}
+
+// StreamEvent is pushed over /ws/alerts and /api/alerts/stream (SSE).
+type StreamEvent struct {
+	Type        string    `json:"type"` // "init", "alert", "ack", "ack_all", "cleared", "config"
+	Timestamp   time.Time `json:"timestamp"`
+	Alert       *Alert    `json:"alert,omitempty"`
+	AlertID     string    `json:"alert_id,omitempty"`
+	PaneID      string    `json:"pane_id,omitempty"`
+	Alerts      []Alert   `json:"alerts,omitempty"`
+	UnreadCount int       `json:"unread_count"`
+	Config      *Config   `json:"config,omitempty"`
+}
+
+// Manager is an independent notification store, rule filter, and pub/sub broadcaster.
+type Manager struct {
+	maxHistory int
+	configFile string
+
+	mu          sync.RWMutex
+	cfg         Config
+	ignoreRe    *regexp.Regexp
+	onlyRe      *regexp.Regexp
+	alerts      []Alert
+	lastNewText map[string]time.Time // paneID -> last new_text alert timestamp
+	subs        map[chan StreamEvent]struct{}
+}
+
+func NewManager(maxHistory int, configFile string) (*Manager, error) {
+	if maxHistory <= 0 {
+		maxHistory = 200
+	}
+	m := &Manager{
+		maxHistory:  maxHistory,
+		configFile:  configFile,
+		cfg:         DefaultConfig(),
+		lastNewText: make(map[string]time.Time),
+		subs:        make(map[chan StreamEvent]struct{}),
+	}
+	if configFile != "" {
+		if data, err := os.ReadFile(configFile); err == nil && len(data) > 0 {
+			var loaded Config
+			if err := json.Unmarshal(data, &loaded); err != nil {
+				return nil, fmt.Errorf("parse notify config %s: %w", configFile, err)
+			}
+			if err := m.applyConfig(loaded, false); err != nil {
+				return nil, err
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+func (m *Manager) GetConfig() Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg
+}
+
+func (m *Manager) UpdateConfig(cfg Config) error {
+	return m.applyConfig(cfg, true)
+}
+
+func (m *Manager) applyConfig(cfg Config, persist bool) error {
+	if cfg.CooldownSeconds < 0 {
+		cfg.CooldownSeconds = 0
+	}
+	if cfg.MinNewChars < 1 {
+		cfg.MinNewChars = 1
+	}
+
+	var ignoreRe, onlyRe *regexp.Regexp
+	var err error
+	if strings.TrimSpace(cfg.IgnoreSessionRegex) != "" {
+		if ignoreRe, err = regexp.Compile(cfg.IgnoreSessionRegex); err != nil {
+			return fmt.Errorf("invalid ignore_session_regex: %w", err)
+		}
+	}
+	if strings.TrimSpace(cfg.OnlySessionRegex) != "" {
+		if onlyRe, err = regexp.Compile(cfg.OnlySessionRegex); err != nil {
+			return fmt.Errorf("invalid only_session_regex: %w", err)
+		}
+	}
+
+	m.mu.Lock()
+	if persist && m.configFile != "" {
+		data, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("marshal notify config: %w", err)
+		}
+		if err := os.WriteFile(m.configFile, data, 0644); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
+	m.cfg = cfg
+	m.ignoreRe = ignoreRe
+	m.onlyRe = onlyRe
+	unread := m.unreadCountLocked()
+	if persist {
+		cfgCopy := cfg
+		m.broadcastLocked(StreamEvent{
+			Type:        "config",
+			Timestamp:   time.Now(),
+			UnreadCount: unread,
+			Config:      &cfgCopy,
+		})
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// Publish evaluates the alert against the current notification policy, stores it, and broadcasts it.
+// Returns (alert, true) if emitted, or (zero, false) if filtered/rate-limited.
+func (m *Manager) Publish(a Alert) (Alert, bool) {
+	now := time.Now()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.ID == "" {
+		a.ID = newAlertID()
+	}
+
+	m.mu.Lock()
+	// Filter by kind toggle
+	switch a.Kind {
+	case KindNewText:
+		if !m.cfg.NotifyOnNewText {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+		if len(strings.TrimSpace(a.Body)) < m.cfg.MinNewChars {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+		if m.cfg.CooldownSeconds > 0 {
+			if last, ok := m.lastNewText[a.PaneID]; ok && now.Sub(last) < time.Duration(m.cfg.CooldownSeconds)*time.Second {
+				m.mu.Unlock()
+				return Alert{}, false
+			}
+		}
+	case KindNeedsAttention:
+		if !m.cfg.NotifyOnAttention {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+	case KindError:
+		if !m.cfg.NotifyOnError {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+	case KindAutoHandled:
+		if !m.cfg.NotifyOnAutoHandle {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+	}
+
+	// Filter by session regexes
+	if a.SessionName != "" {
+		if m.ignoreRe != nil && m.ignoreRe.MatchString(a.SessionName) {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+		if m.onlyRe != nil && !m.onlyRe.MatchString(a.SessionName) {
+			m.mu.Unlock()
+			return Alert{}, false
+		}
+	}
+
+	if a.Kind == KindNewText {
+		m.lastNewText[a.PaneID] = now
+	}
+
+	// Prepend newest alert first
+	m.alerts = append([]Alert{a}, m.alerts...)
+	if len(m.alerts) > m.maxHistory {
+		m.alerts = m.alerts[:m.maxHistory]
+	}
+	unread := m.unreadCountLocked()
+	cp := a
+	m.broadcastLocked(StreamEvent{
+		Type:        "alert",
+		Timestamp:   now,
+		Alert:       &cp,
+		UnreadCount: unread,
+	})
+	m.mu.Unlock()
+	return a, true
+}
+
+func (m *Manager) List(unreadOnly bool, limit int) ([]Alert, int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	return m.listLocked(unreadOnly, limit)
+}
+
+func (m *Manager) listLocked(unreadOnly bool, limit int) ([]Alert, int) {
+	unread := m.unreadCountLocked()
+	if limit <= 0 || limit > m.maxHistory {
+		limit = m.maxHistory
+	}
+	out := make([]Alert, 0, min(limit, len(m.alerts)))
+	for _, a := range m.alerts {
+		if unreadOnly && a.Acked {
+			continue
+		}
+		out = append(out, a)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, unread
+}
+
+func (m *Manager) Ack(id string) bool {
+	now := time.Now()
+	m.mu.Lock()
+	found := false
+	for i := range m.alerts {
+		if m.alerts[i].ID == id {
+			m.alerts[i].Acked = true
+			m.alerts[i].AckedAt = &now
+			found = true
+			break
+		}
+	}
+	unread := m.unreadCountLocked()
+	if found {
+		m.broadcastLocked(StreamEvent{
+			Type:        "ack",
+			Timestamp:   now,
+			AlertID:     id,
+			UnreadCount: unread,
+		})
+	}
+	m.mu.Unlock()
+	return found
+}
+
+// AckAll marks all alerts (or only alerts for paneID if non-empty) as acknowledged.
+func (m *Manager) AckAll(paneID string) int {
+	now := time.Now()
+	m.mu.Lock()
+	count := 0
+	for i := range m.alerts {
+		if m.alerts[i].Acked {
+			continue
+		}
+		if paneID != "" && m.alerts[i].PaneID != paneID {
+			continue
+		}
+		m.alerts[i].Acked = true
+		m.alerts[i].AckedAt = &now
+		count++
+	}
+	unread := m.unreadCountLocked()
+	if count > 0 {
+		m.broadcastLocked(StreamEvent{
+			Type:        "ack_all",
+			Timestamp:   now,
+			PaneID:      paneID,
+			UnreadCount: unread,
+		})
+	}
+	m.mu.Unlock()
+	return count
+}
+
+func (m *Manager) Clear() {
+	m.mu.Lock()
+	m.alerts = nil
+	m.broadcastLocked(StreamEvent{
+		Type:        "cleared",
+		Timestamp:   time.Now(),
+		UnreadCount: 0,
+	})
+	m.mu.Unlock()
+}
+
+func (m *Manager) Subscribe() (chan StreamEvent, func()) {
+	ch := make(chan StreamEvent, 32)
+	m.mu.Lock()
+	m.subs[ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		delete(m.subs, ch)
+		m.mu.Unlock()
+	}
+}
+
+// SubscribeWithSnapshot atomically captures the current alert history, unread count, and config
+// while registering the live subscriber channel so no concurrent event is duplicated or skipped
+// across the init-to-stream boundary.
+func (m *Manager) SubscribeWithSnapshot(limit int) ([]Alert, int, Config, chan StreamEvent, func()) {
+	ch := make(chan StreamEvent, 32)
+	m.mu.Lock()
+	alerts, unread := m.listLocked(false, limit)
+	cfg := m.cfg
+	m.subs[ch] = struct{}{}
+	m.mu.Unlock()
+	return alerts, unread, cfg, ch, func() {
+		m.mu.Lock()
+		delete(m.subs, ch)
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) unreadCountLocked() int {
+	n := 0
+	for _, a := range m.alerts {
+		if !a.Acked {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Manager) broadcastLocked(ev StreamEvent) {
+	for ch := range m.subs {
+		select {
+		case ch <- ev:
+		default:
+			// Drop slow subscriber and close its channel so SSE/WS handlers disconnect
+			// and clients reconnect for a fresh authoritative init snapshot.
+			delete(m.subs, ch)
+			close(ch)
+		}
+	}
+}
+
+// DiffNewLines extracts newly added lines from curr compared to prev (tail-overlap matching).
+func DiffNewLines(prev, curr []string) []string {
+	if len(curr) == 0 {
+		return nil
+	}
+	if len(prev) == 0 {
+		return curr
+	}
+	// Find largest suffix of prev that matches a prefix of curr (rolling terminal scrollback)
+	maxOverlap := min(len(prev), len(curr))
+	for k := maxOverlap; k > 0; k-- {
+		match := true
+		for i := 0; i < k; i++ {
+			if prev[len(prev)-k+i] != curr[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			if k == len(curr) {
+				return nil
+			}
+			return curr[k:]
+		}
+	}
+	// Fallback: return lines in curr that did not exist in prev
+	prevSet := make(map[string]struct{}, len(prev))
+	for _, l := range prev {
+		prevSet[l] = struct{}{}
+	}
+	var added []string
+	for _, l := range curr {
+		if _, exists := prevSet[l]; !exists {
+			added = append(added, l)
+		}
+	}
+	return added
+}
+
+func newAlertID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "al_" + hex.EncodeToString(b)
+}
