@@ -77,16 +77,18 @@ func (e HubEvent) MarshalJSON() ([]byte, error) {
 }
 
 type peerRuntime struct {
-	cfg        PeerConfig
-	cancel     context.CancelFunc
-	connected  bool
-	hostname   string
-	llmEnabled bool
-	lastError  string
-	lastSyncAt time.Time
-	panes      []AggregatedPane
-	metrics    *sysinfo.Metrics
-	metricsAt  time.Time
+	cfg          PeerConfig
+	cancel       context.CancelFunc
+	connected    bool
+	hostname     string
+	llmEnabled   bool
+	lastError    string
+	lastSyncAt   time.Time
+	panes        []AggregatedPane
+	metrics      *sysinfo.Metrics
+	metricsAt    time.Time
+	metricsStale bool
+	metricsError string
 }
 
 // NodeSession identifies a tmux session on a specific socket.
@@ -112,6 +114,8 @@ type NodeInfo struct {
 	LastError      string           `json:"last_error,omitempty"`
 	LastSyncAt     time.Time        `json:"last_sync_at,omitempty"`
 	Metrics        *sysinfo.Metrics `json:"metrics,omitempty"`
+	MetricsStale   bool             `json:"metrics_stale,omitempty"`
+	MetricsError   string           `json:"metrics_error,omitempty"`
 }
 
 type localWatcher interface {
@@ -590,14 +594,18 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 				fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
 				m, err := a.fetchPeerMetrics(fctx, pf.baseURL, pf.token)
-				if err != nil {
-					return
-				}
 				a.mu.Lock()
 				if rt, ok := a.peers[pf.name]; ok {
-					cp := m
-					rt.metrics = &cp
-					rt.metricsAt = time.Now()
+					if err != nil {
+						rt.metricsStale = true
+						rt.metricsError = err.Error()
+					} else {
+						cp := m
+						rt.metrics = &cp
+						rt.metricsAt = time.Now()
+						rt.metricsStale = false
+						rt.metricsError = ""
+					}
 				}
 				a.mu.Unlock()
 			}(pf)
@@ -629,6 +637,8 @@ func (a *Aggregator) ListNodes(ctx context.Context) []NodeInfo {
 			LastError:      rt.lastError,
 			LastSyncAt:     rt.lastSyncAt,
 			Metrics:        mCopy,
+			MetricsStale:   rt.metricsStale,
+			MetricsError:   rt.metricsError,
 		})
 	}
 	a.mu.RUnlock()

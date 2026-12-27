@@ -19,6 +19,17 @@ func runCmdQuick(timeout time.Duration, name string, args ...string) (string, er
 	return string(out), err
 }
 
+func darwinFSTypeFromStatfs(buf [16]int8) string {
+	b := make([]byte, 0, len(buf))
+	for _, c := range buf {
+		if c == 0 {
+			break
+		}
+		b = append(b, byte(c))
+	}
+	return strings.ToLower(string(b))
+}
+
 func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 	// Load average (1m)
 	if out, err := runCmdQuick(500*time.Millisecond, "sysctl", "-n", "vm.loadavg"); err == nil {
@@ -53,6 +64,12 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 	// Disks via `df -kP` (covers "/", "/System/Volumes/Data", and "/Volumes/*"), fallback to statfs("/")
 	if out, err := runCmdQuick(500*time.Millisecond, "df", "-kP"); err == nil {
 		if disks := parseDarwinDF(out); len(disks) > 0 {
+			for i := range disks {
+				var st syscall.Statfs_t
+				if err := syscall.Statfs(disks[i].MountPoint, &st); err == nil {
+					disks[i].FSType = darwinFSTypeFromStatfs(st.Fstypename)
+				}
+			}
 			m.Disks = disks
 			aggPath, aggTotal, aggUsed, aggPct := aggregateDarwinDisks(disks)
 			m.DiskPath = aggPath

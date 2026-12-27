@@ -961,3 +961,77 @@ func TestProxyTerminalWSSendsClientPing(t *testing.T) {
 	}
 	<-readerDone
 }
+
+func TestListNodesMarksPeerMetricsStaleOnFailure(t *testing.T) {
+	var failMetrics bool
+	var mu sync.Mutex
+	var cpuVal float64 = 42.5
+
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		fail := failMetrics
+		cpu := cpuVal
+		mu.Unlock()
+		if fail {
+			http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cpu_percent": cpu,
+			"cpu_cores":   8,
+		})
+	}))
+	defer peerSrv.Close()
+
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.peers["gpu1"] = &peerRuntime{
+		cfg:       PeerConfig{Name: "gpu1", BaseURL: peerSrv.URL},
+		connected: true,
+	}
+
+	// 1. Initial successful sample is fresh.
+	nodes := agg.ListNodes(context.Background())
+	if len(nodes) != 2 {
+		t.Fatalf("len(nodes) = %d, want 2", len(nodes))
+	}
+	peer := nodes[1]
+	if !peer.Connected || peer.Metrics == nil || peer.Metrics.CPUPercent != 42.5 || peer.MetricsStale || peer.MetricsError != "" {
+		t.Fatalf("unexpected fresh peer node: %+v", peer)
+	}
+
+	// 2. Subsequent metrics failure marks cached sample stale while keeping peer connected.
+	mu.Lock()
+	failMetrics = true
+	mu.Unlock()
+	agg.mu.Lock()
+	agg.peers["gpu1"].metricsAt = time.Now().Add(-5 * time.Second)
+	agg.mu.Unlock()
+
+	nodes = agg.ListNodes(context.Background())
+	peer = nodes[1]
+	if !peer.Connected {
+		t.Fatalf("peer should remain connected when only /api/metrics fails: %+v", peer)
+	}
+	if peer.Metrics == nil || peer.Metrics.CPUPercent != 42.5 {
+		t.Fatalf("expected cached metrics to be retained for stale display, got %+v", peer.Metrics)
+	}
+	if !peer.MetricsStale || !strings.Contains(peer.MetricsError, "503") {
+		t.Fatalf("expected metrics_stale=true with 503 error, got stale=%v err=%q", peer.MetricsStale, peer.MetricsError)
+	}
+
+	// 3. Recovery clears stale state and updates metrics.
+	mu.Lock()
+	failMetrics = false
+	cpuVal = 71.0
+	mu.Unlock()
+
+	nodes = agg.ListNodes(context.Background())
+	peer = nodes[1]
+	if peer.Metrics == nil || peer.Metrics.CPUPercent != 71.0 || peer.MetricsStale || peer.MetricsError != "" {
+		t.Fatalf("unexpected recovered peer node: %+v", peer)
+	}
+}

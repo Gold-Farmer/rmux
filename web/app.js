@@ -620,9 +620,11 @@
     for (const { hubNode, info, stale } of flat) {
       const isStale = !!(stale || info.stale);
       const isConnected = !!info.connected && !isStale;
+      const isMetricsStale = !isStale && !!(info.metrics_stale || info.metrics_error);
+      const metricsErr = info.metrics_error ? String(info.metrics_error) : "";
       const card = document.createElement("div");
       const isFocused = state.focusedNodeName && info.name === state.focusedNodeName;
-      card.className = "node-metric-card" + (isFocused ? " highlighted" : "") + (isStale ? " stale" : "");
+      card.className = "node-metric-card" + (isFocused ? " highlighted" : "") + ((isStale || isMetricsStale) ? " stale" : "");
       if (isFocused) focusedCard = card;
 
       const m = info.metrics || null;
@@ -664,7 +666,9 @@
 
       const staleNoteHTML = isStale
         ? `<div class="node-stale-note">缓存数据 · Hub 不可达${info.last_error ? `（${escapeHTML(info.last_error)}）` : ""}</div>`
-        : "";
+        : (isMetricsStale
+          ? `<div class="node-stale-note">缓存指标 · 采集失败${metricsErr ? `（${escapeHTML(metricsErr)}）` : ""}</div>`
+          : "");
       const metricsHTML = m ? `
         <div class="metric-bars">
           ${staleNoteHTML}
@@ -688,7 +692,7 @@
             <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>
           </div>
         </div>
-      ` : `<div class="empty-state" style="padding:10px">${isConnected ? "暂未采集到指标" : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
+      ` : `<div class="empty-state" style="padding:10px">${isConnected ? (isMetricsStale ? `指标采集失败${metricsErr ? `: ${escapeHTML(metricsErr)}` : ""}` : "暂未采集到指标") : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
 
       card.innerHTML = `
         <div class="node-metric-head">
@@ -704,7 +708,7 @@
           <span class="node-stat-pill"><strong>${info.pane_count || 0}</strong> 个窗格</span>
           ${info.attention_count > 0 ? `<span class="node-stat-pill att">${info.attention_count} 需干预</span>` : ""}
           ${info.llm_enabled ? `<span class="node-stat-pill">✨ AI</span>` : ""}
-          ${isStale ? `<span class="node-stat-pill att">数据已过期</span>` : ""}
+          ${isStale ? `<span class="node-stat-pill att">数据已过期</span>` : (isMetricsStale ? `<span class="node-stat-pill att">指标已过期</span>` : "")}
         </div>
         ${metricsHTML}
         <div class="node-sessions-box"></div>

@@ -294,20 +294,22 @@ func aggregateDarwinDisks(disks []DiskMetric) (path string, totalBytes, usedByte
 	var standaloneTotal, standaloneUsed uint64
 
 	for _, d := range disks {
-		if base, ok := darwinAPFSContainer(d.Device); ok && d.TotalBytes > 0 {
-			key := containerKey{base: base, total: d.TotalBytes}
-			agg, exists := containers[key]
-			if !exists {
-				agg = &containerAgg{total: d.TotalBytes}
-				containers[key] = agg
-				order = append(order, key)
+		if strings.EqualFold(d.FSType, "apfs") {
+			if base, ok := darwinAPFSContainer(d.Device); ok && d.TotalBytes > 0 {
+				key := containerKey{base: base, total: d.TotalBytes}
+				agg, exists := containers[key]
+				if !exists {
+					agg = &containerAgg{total: d.TotalBytes}
+					containers[key] = agg
+					order = append(order, key)
+				}
+				if d.UsedBytes > agg.total-agg.used {
+					agg.used = agg.total
+				} else {
+					agg.used += d.UsedBytes
+				}
+				continue
 			}
-			if d.UsedBytes > agg.total-agg.used {
-				agg.used = agg.total
-			} else {
-				agg.used += d.UsedBytes
-			}
-			continue
 		}
 		standaloneTotal += d.TotalBytes
 		standaloneUsed += d.UsedBytes

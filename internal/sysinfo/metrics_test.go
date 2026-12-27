@@ -86,6 +86,9 @@ map auto_home          0         0         0   100%    /System/Volumes/Data/home
 	}
 
 	// Shared APFS container capacity (disk3s1s1 + disk3s5) must be counted once in aggregate totals.
+	disks[0].FSType = "apfs"
+	disks[1].FSType = "apfs"
+	disks[2].FSType = "exfat"
 	aggPath, aggTotal, aggUsed, aggPct := aggregateDarwinDisks(disks)
 	wantAggTotal := uint64(971350180+3900000000) * 1024
 	wantAggUsed := uint64(15000000+600000000+100000000) * 1024
@@ -103,13 +106,25 @@ map auto_home          0         0         0   100%    /System/Volumes/Data/home
 			apfsTotal, apfsUsed, apfsPct, wantAPFSTotal, wantAPFSUsed)
 	}
 
-	// Sibling partitions on the same disk with different sizes stay additive, while
-	// APFS used sum is capped at the container total.
+	// Equal-sized independent HFS+/exFAT (or unknown FSType) partitions on the same disk
+	// must NOT be deduplicated as an APFS container.
+	for _, fsPair := range [][2]string{{"hfs", "hfs"}, {"exfat", "exfat"}, {"", ""}} {
+		_, partTotal, partUsed, partPct := aggregateDarwinDisks([]DiskMetric{
+			{Device: "/dev/disk4s1", MountPoint: "/Volumes/VolA", FSType: fsPair[0], TotalBytes: 1000, UsedBytes: 400},
+			{Device: "/dev/disk4s2", MountPoint: "/Volumes/VolB", FSType: fsPair[1], TotalBytes: 1000, UsedBytes: 300},
+		})
+		if partTotal != 2000 || partUsed != 700 || partPct != 35.0 {
+			t.Fatalf("aggregateDarwinDisks(%v) = (%d, %d, %v), want (2000, 700, 35.0)",
+				fsPair, partTotal, partUsed, partPct)
+		}
+	}
+
+	// APFS used sum is capped at the container total while sibling non-APFS partitions stay additive.
 	_, mixedTotal, mixedUsed, mixedPct := aggregateDarwinDisks([]DiskMetric{
-		{Device: "/dev/disk3s1s1", MountPoint: "/", TotalBytes: 1000, UsedBytes: 400},
-		{Device: "/dev/disk3s5", MountPoint: "/System/Volumes/Data", TotalBytes: 1000, UsedBytes: 800},
-		{Device: "/dev/disk4s1", MountPoint: "/Volumes/Part1", TotalBytes: 500, UsedBytes: 100},
-		{Device: "/dev/disk4s2", MountPoint: "/Volumes/Part2", TotalBytes: 700, UsedBytes: 200},
+		{Device: "/dev/disk3s1s1", MountPoint: "/", FSType: "apfs", TotalBytes: 1000, UsedBytes: 400},
+		{Device: "/dev/disk3s5", MountPoint: "/System/Volumes/Data", FSType: "apfs", TotalBytes: 1000, UsedBytes: 800},
+		{Device: "/dev/disk4s1", MountPoint: "/Volumes/Part1", FSType: "hfs", TotalBytes: 500, UsedBytes: 100},
+		{Device: "/dev/disk4s2", MountPoint: "/Volumes/Part2", FSType: "exfat", TotalBytes: 700, UsedBytes: 200},
 	})
 	if mixedTotal != 2200 || mixedUsed != 1300 || mixedPct != 59.1 {
 		t.Fatalf("aggregateDarwinDisks(mixed) = (%d, %d, %v), want (2200, 1300, 59.1)",
