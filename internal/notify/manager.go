@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -63,39 +64,76 @@ func DefaultConfig() Config {
 	}
 }
 
+// PinnedSession represents a Hub-synced pinned tmux session shared across all clients.
+type PinnedSession struct {
+	Node     string    `json:"node,omitempty"`
+	Socket   string    `json:"socket,omitempty"`
+	Session  string    `json:"session"`
+	PinnedAt time.Time `json:"pinned_at,omitempty"`
+}
+
 // StreamEvent is pushed over /ws/alerts and /api/alerts/stream (SSE).
 type StreamEvent struct {
-	Type        string    `json:"type"` // "init", "alert", "ack", "ack_all", "cleared", "config"
-	Timestamp   time.Time `json:"timestamp"`
-	Alert       *Alert    `json:"alert,omitempty"`
-	AlertID     string    `json:"alert_id,omitempty"`
-	PaneID      string    `json:"pane_id,omitempty"`
-	Alerts      []Alert   `json:"alerts,omitempty"`
-	UnreadCount int       `json:"unread_count"`
-	Config      *Config   `json:"config,omitempty"`
+	Type        string          `json:"type"` // "init", "alert", "ack", "ack_all", "cleared", "config", "pins"
+	Timestamp   time.Time       `json:"timestamp"`
+	Alert       *Alert          `json:"alert,omitempty"`
+	AlertID     string          `json:"alert_id,omitempty"`
+	PaneID      string          `json:"pane_id,omitempty"`
+	Alerts      []Alert         `json:"alerts,omitempty"`
+	UnreadCount int             `json:"unread_count"`
+	Config      *Config         `json:"config,omitempty"`
+	Pins        []PinnedSession `json:"pins,omitempty"`
+}
+
+// MarshalJSON always includes "pins" (as [] rather than omitting or emitting null)
+// on "init" and "pins" events so clients clear cached pins when none remain.
+// Non-pin events omit "pins" when empty.
+func (e StreamEvent) MarshalJSON() ([]byte, error) {
+	type streamEventAlias StreamEvent
+	if e.Type == "init" || e.Type == "pins" || len(e.Pins) > 0 {
+		pins := e.Pins
+		if pins == nil {
+			pins = []PinnedSession{}
+		}
+		return json.Marshal(struct {
+			streamEventAlias
+			Pins []PinnedSession `json:"pins"`
+		}{
+			streamEventAlias: streamEventAlias(e),
+			Pins:             pins,
+		})
+	}
+	return json.Marshal(streamEventAlias(e))
 }
 
 // Manager is an independent notification store, rule filter, and pub/sub broadcaster.
 type Manager struct {
 	maxHistory int
 	configFile string
+	pinsFile   string
 
 	mu          sync.RWMutex
 	cfg         Config
 	ignoreRe    *regexp.Regexp
 	onlyRe      *regexp.Regexp
 	alerts      []Alert
+	pins        []PinnedSession
 	lastNewText map[string]time.Time // paneID -> last new_text alert timestamp
 	subs        map[chan StreamEvent]struct{}
 }
 
 func NewManager(maxHistory int, configFile string) (*Manager, error) {
+	return NewManagerWithPins(maxHistory, configFile, "")
+}
+
+func NewManagerWithPins(maxHistory int, configFile, pinsFile string) (*Manager, error) {
 	if maxHistory <= 0 {
 		maxHistory = 200
 	}
 	m := &Manager{
 		maxHistory:  maxHistory,
 		configFile:  configFile,
+		pinsFile:    pinsFile,
 		cfg:         DefaultConfig(),
 		lastNewText: make(map[string]time.Time),
 		subs:        make(map[chan StreamEvent]struct{}),
@@ -113,7 +151,150 @@ func NewManager(maxHistory int, configFile string) (*Manager, error) {
 			return nil, err
 		}
 	}
+	if pinsFile != "" {
+		if data, err := os.ReadFile(pinsFile); err == nil && len(data) > 0 {
+			var loaded []PinnedSession
+			if err := json.Unmarshal(data, &loaded); err != nil {
+				return nil, fmt.Errorf("parse pins file %s: %w", pinsFile, err)
+			}
+			seen := make(map[string]struct{}, len(loaded))
+			for _, p := range loaded {
+				np, ok := normalizePin(p)
+				if !ok {
+					continue
+				}
+				k := pinKey(np.Node, np.Socket, np.Session)
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				m.pins = append(m.pins, np)
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	return m, nil
+}
+
+func normalizePin(p PinnedSession) (PinnedSession, bool) {
+	p.Node = strings.TrimSpace(p.Node)
+	if p.Socket == "" {
+		p.Socket = "default"
+	}
+	if strings.TrimSpace(p.Session) == "" {
+		return PinnedSession{}, false
+	}
+	return p, true
+}
+
+func pinKey(node, socket, session string) string {
+	s := socket
+	if s == "" {
+		s = "default"
+	}
+	return strings.TrimSpace(node) + "\x00" + s + "\x00" + session
+}
+
+func (m *Manager) persistPinsLocked(pins []PinnedSession) error {
+	if m.pinsFile == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(m.pinsFile), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(pins, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal pins: %w", err)
+	}
+	tmp := m.pinsFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.pinsFile)
+}
+
+func (m *Manager) ListPins() []PinnedSession {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]PinnedSession, len(m.pins))
+	copy(out, m.pins)
+	return out
+}
+
+func (m *Manager) PinSession(p PinnedSession) ([]PinnedSession, error) {
+	np, ok := normalizePin(p)
+	if !ok {
+		return nil, fmt.Errorf("session name is required")
+	}
+	if np.PinnedAt.IsZero() {
+		np.PinnedAt = time.Now()
+	}
+	key := pinKey(np.Node, np.Socket, np.Session)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.pins {
+		if pinKey(existing.Node, existing.Socket, existing.Session) == key {
+			out := make([]PinnedSession, len(m.pins))
+			copy(out, m.pins)
+			return out, nil
+		}
+	}
+	next := make([]PinnedSession, len(m.pins)+1)
+	copy(next, m.pins)
+	next[len(m.pins)] = np
+	if err := m.persistPinsLocked(next); err != nil {
+		return nil, err
+	}
+	m.pins = next
+	out := make([]PinnedSession, len(m.pins))
+	copy(out, m.pins)
+	m.broadcastLocked(StreamEvent{
+		Type:        "pins",
+		Timestamp:   time.Now(),
+		UnreadCount: m.unreadCountLocked(),
+		Pins:        out,
+	})
+	return out, nil
+}
+
+func (m *Manager) UnpinSession(node, socket, session string) ([]PinnedSession, error) {
+	if strings.TrimSpace(session) == "" {
+		return nil, fmt.Errorf("session name is required")
+	}
+	key := pinKey(node, socket, session)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i, existing := range m.pins {
+		if pinKey(existing.Node, existing.Socket, existing.Session) == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		out := make([]PinnedSession, len(m.pins))
+		copy(out, m.pins)
+		return out, nil
+	}
+	next := make([]PinnedSession, 0, len(m.pins)-1)
+	next = append(next, m.pins[:idx]...)
+	next = append(next, m.pins[idx+1:]...)
+	if err := m.persistPinsLocked(next); err != nil {
+		return nil, err
+	}
+	m.pins = next
+	out := make([]PinnedSession, len(m.pins))
+	copy(out, m.pins)
+	m.broadcastLocked(StreamEvent{
+		Type:        "pins",
+		Timestamp:   time.Now(),
+		UnreadCount: m.unreadCountLocked(),
+		Pins:        out,
+	})
+	return out, nil
 }
 
 func (m *Manager) GetConfig() Config {
@@ -362,14 +543,16 @@ func (m *Manager) Subscribe() (chan StreamEvent, func()) {
 // SubscribeWithSnapshot atomically captures the current alert history, unread count, and config
 // while registering the live subscriber channel so no concurrent event is duplicated or skipped
 // across the init-to-stream boundary.
-func (m *Manager) SubscribeWithSnapshot(limit int) ([]Alert, int, Config, chan StreamEvent, func()) {
+func (m *Manager) SubscribeWithSnapshot(limit int) ([]Alert, int, Config, []PinnedSession, chan StreamEvent, func()) {
 	ch := make(chan StreamEvent, 32)
 	m.mu.Lock()
 	alerts, unread := m.listLocked(false, limit)
 	cfg := m.cfg
+	pins := make([]PinnedSession, len(m.pins))
+	copy(pins, m.pins)
 	m.subs[ch] = struct{}{}
 	m.mu.Unlock()
-	return alerts, unread, cfg, ch, func() {
+	return alerts, unread, cfg, pins, ch, func() {
 		m.mu.Lock()
 		delete(m.subs, ch)
 		m.mu.Unlock()

@@ -58,9 +58,9 @@ func main() {
 		log.Fatalf("[rtd] load rules error: %v", err)
 	}
 
-	notifier, err := notify.NewManager(200, cfg.NotifyConfig)
+	notifier, err := notify.NewManagerWithPins(200, cfg.NotifyConfig, cfg.PinsFile)
 	if err != nil {
-		log.Fatalf("[rtd] load notify config error: %v", err)
+		log.Fatalf("[rtd] load notify/pins config error: %v", err)
 	}
 
 	var llm *detector.LLMClassifier
