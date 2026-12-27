@@ -225,7 +225,11 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 				}
 			case "new_text":
 				if ev.Pane != nil {
-					ap := AggregatedPane{PaneState: *ev.Pane, Node: a.localName}
+					ap := AggregatedPane{
+						PaneState:  *ev.Pane,
+						Node:       a.localName,
+						LLMEnabled: a.isLocalLLMEnabled(),
+					}
 					hubEv := HubEvent{
 						Type:      "new_text",
 						Timestamp: ev.Timestamp,
@@ -238,7 +242,11 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 			case "auto_handled":
 				var ap *AggregatedPane
 				if ev.Pane != nil {
-					p := AggregatedPane{PaneState: *ev.Pane, Node: a.localName}
+					p := AggregatedPane{
+						PaneState:  *ev.Pane,
+						Node:       a.localName,
+						LLMEnabled: a.isLocalLLMEnabled(),
+					}
 					ap = &p
 				}
 				hubEv := HubEvent{
@@ -549,7 +557,10 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			}
 		case "new_text":
 			if ev.Pane != nil && !isRemoteAggregatedPane(*ev.Pane) {
-				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState)
+				a.mu.RLock()
+				peerLLM := rt.llmEnabled
+				a.mu.RUnlock()
+				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				a.broadcast(HubEvent{
 					Type:      "new_text",
 					Timestamp: now,
@@ -563,7 +574,10 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 				if isRemoteAggregatedPane(*ev.Pane) {
 					continue
 				}
-				p := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState)
+				a.mu.RLock()
+				peerLLM := rt.llmEnabled
+				a.mu.RUnlock()
+				p := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				ap = &p
 			}
 			a.broadcast(HubEvent{
