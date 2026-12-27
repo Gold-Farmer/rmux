@@ -333,7 +333,6 @@
     if (id.startsWith("@") && slash > 1 && slash + 1 < id.length) {
       id = id.slice(slash + 1);
     }
-    if (id.startsWith("%")) return "default";
     const colon = id.lastIndexOf(":");
     if (colon > 0) return id.slice(0, colon);
     return "default";
