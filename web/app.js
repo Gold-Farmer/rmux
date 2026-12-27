@@ -214,7 +214,10 @@
         err.status = 401;
         throw err;
       }
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch((jsonErr) => {
+        if (timedOut || (signal && signal.aborted)) throw jsonErr;
+        return {};
+      });
       if (!res.ok) {
         const err = new Error(data.error || `HTTP ${res.status}`);
         err.status = res.status;
@@ -317,6 +320,7 @@
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
+    delete hubNodesLastError[node.id];
     if (state.newSessionHubNode === node) {
       closeNewSessionModal();
     }
