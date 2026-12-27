@@ -33,15 +33,17 @@ type PeerStatus struct {
 	BaseURL    string    `json:"base_url"`
 	Hostname   string    `json:"hostname,omitempty"`
 	Connected  bool      `json:"connected"`
+	LLMEnabled bool      `json:"llm_enabled"`
 	PaneCount  int       `json:"pane_count"`
 	LastError  string    `json:"last_error,omitempty"`
 	LastSyncAt time.Time `json:"last_sync_at,omitempty"`
 }
 
-// AggregatedPane extends detector.PaneState with the owning node name.
+// AggregatedPane extends detector.PaneState with the owning node name and LLM capability.
 type AggregatedPane struct {
 	detector.PaneState
-	Node string `json:"node"`
+	Node       string `json:"node"`
+	LLMEnabled bool   `json:"llm_enabled"`
 }
 
 // HubEvent is the unified event pushed by the Hub's /ws/events.
@@ -78,6 +80,7 @@ type peerRuntime struct {
 	cancel     context.CancelFunc
 	connected  bool
 	hostname   string
+	llmEnabled bool
 	lastError  string
 	lastSyncAt time.Time
 	panes      []AggregatedPane
@@ -97,11 +100,25 @@ type Aggregator struct {
 	httpClient *http.Client
 	wsDialer   *websocket.Dialer
 
-	mu        sync.RWMutex
-	peers     map[string]*peerRuntime
-	subs      map[chan HubEvent]struct{}
-	localSubs map[chan HubEvent]struct{}
-	ctx       context.Context
+	mu              sync.RWMutex
+	localLLMEnabled bool
+	peers           map[string]*peerRuntime
+	subs            map[chan HubEvent]struct{}
+	localSubs       map[chan HubEvent]struct{}
+	ctx             context.Context
+}
+
+// SetLocalLLMEnabled records whether this node has an LLM classifier enabled.
+func (a *Aggregator) SetLocalLLMEnabled(enabled bool) {
+	a.mu.Lock()
+	a.localLLMEnabled = enabled
+	a.mu.Unlock()
+}
+
+func (a *Aggregator) isLocalLLMEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.localLLMEnabled
 }
 
 func NewAggregator(localName string, watcher *detector.Watcher, peersFile string, clientTLS *tls.Config) *Aggregator {
@@ -184,7 +201,11 @@ func (a *Aggregator) forwardLocalEvents(ctx context.Context) {
 				})
 			case "attention":
 				if ev.Pane != nil {
-					ap := AggregatedPane{PaneState: *ev.Pane, Node: a.localName}
+					ap := AggregatedPane{
+						PaneState:  *ev.Pane,
+						Node:       a.localName,
+						LLMEnabled: a.isLocalLLMEnabled(),
+					}
 					hubEv := HubEvent{
 						Type:      "attention",
 						Timestamp: ev.Timestamp,
@@ -368,6 +389,7 @@ func (a *Aggregator) ListPeers() []PeerStatus {
 			BaseURL:    rt.cfg.BaseURL,
 			Hostname:   rt.hostname,
 			Connected:  rt.connected,
+			LLMEnabled: rt.llmEnabled,
 			PaneCount:  len(rt.panes),
 			LastError:  rt.lastError,
 			LastSyncAt: rt.lastSyncAt,
@@ -412,10 +434,13 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 }
 
 func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error {
-	// Fetch health/hostname first
-	if h, err := a.fetchPeerHostname(ctx, rt.cfg); err == nil && h != "" {
+	// Fetch health/hostname and LLM capability first
+	if info, err := a.fetchPeerHealth(ctx, rt.cfg); err == nil {
 		a.mu.Lock()
-		rt.hostname = h
+		if info.Hostname != "" {
+			rt.hostname = info.Hostname
+		}
+		rt.llmEnabled = info.LLMEnabled
 		a.mu.Unlock()
 	}
 
@@ -460,12 +485,15 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		now := time.Now()
 		switch ev.Type {
 		case "snapshot":
+			a.mu.RLock()
+			peerLLM := rt.llmEnabled
+			a.mu.RUnlock()
 			mapped := make([]AggregatedPane, 0, len(ev.Panes))
 			for _, p := range ev.Panes {
 				if isRemoteAggregatedPane(p) {
 					continue
 				}
-				mapped = append(mapped, a.qualifyPeerPane(rt.cfg.Name, p.PaneState))
+				mapped = append(mapped, a.qualifyPeerPane(rt.cfg.Name, p.PaneState, peerLLM || p.LLMEnabled))
 			}
 			a.mu.Lock()
 			rt.panes = mapped
@@ -479,7 +507,10 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			})
 		case "attention":
 			if ev.Pane != nil && !isRemoteAggregatedPane(*ev.Pane) {
-				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState)
+				a.mu.RLock()
+				peerLLM := rt.llmEnabled
+				a.mu.RUnlock()
+				ap := a.qualifyPeerPane(rt.cfg.Name, ev.Pane.PaneState, peerLLM || ev.Pane.LLMEnabled)
 				a.broadcast(HubEvent{
 					Type:      "attention",
 					Timestamp: now,
@@ -501,43 +532,49 @@ func isRemoteAggregatedPane(p AggregatedPane) bool {
 	return isRemote
 }
 
-func (a *Aggregator) qualifyPeerPane(peerName string, p detector.PaneState) AggregatedPane {
+func (a *Aggregator) qualifyPeerPane(peerName string, p detector.PaneState, llmEnabled bool) AggregatedPane {
 	cp := p
 	cp.PaneID = QualifyPeerPaneID(peerName, p.PaneID)
 	cp.Target = peerName + "/" + p.Target
 	return AggregatedPane{
-		PaneState: cp,
-		Node:      peerName,
+		PaneState:  cp,
+		Node:       peerName,
+		LLMEnabled: llmEnabled,
 	}
 }
 
-func (a *Aggregator) fetchPeerHostname(ctx context.Context, cfg PeerConfig) (string, error) {
+type peerHealth struct {
+	Hostname   string `json:"hostname"`
+	LLMEnabled bool   `json:"llm_enabled"`
+}
+
+func (a *Aggregator) fetchPeerHealth(ctx context.Context, cfg PeerConfig) (peerHealth, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.BaseURL+"/api/health", nil)
 	if err != nil {
-		return "", err
+		return peerHealth{}, err
 	}
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return peerHealth{}, err
 	}
 	defer resp.Body.Close()
-	var h struct {
-		Hostname string `json:"hostname"`
-	}
+	var h peerHealth
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<14)).Decode(&h); err != nil {
-		return "", err
+		return peerHealth{}, err
 	}
-	return h.Hostname, nil
+	return h, nil
 }
 
 // LocalSnapshot returns only local watcher panes, sorted by urgency.
 func (a *Aggregator) LocalSnapshot() []AggregatedPane {
 	local := a.watcher.Snapshot()
+	llmEnabled := a.isLocalLLMEnabled()
 	out := make([]AggregatedPane, 0, len(local))
 	for _, p := range local {
 		out = append(out, AggregatedPane{
-			PaneState: p,
-			Node:      a.localName,
+			PaneState:  p,
+			Node:       a.localName,
+			LLMEnabled: llmEnabled,
 		})
 	}
 	sortPanes(out)

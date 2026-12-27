@@ -675,7 +675,8 @@
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
     els.btnKillSession.classList.remove("hidden");
-    if (p._node.llmEnabled) {
+    const paneLLMEnabled = p.llm_enabled !== undefined ? !!p.llm_enabled : !!(p._node && p._node.llmEnabled);
+    if (paneLLMEnabled) {
       els.btnAnalyze.classList.remove("hidden");
     } else {
       els.btnAnalyze.classList.add("hidden");

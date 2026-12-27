@@ -368,3 +368,117 @@ func TestAuthCookieHandlesSpecialCharacters(t *testing.T) {
 		t.Fatalf("bad cookie status = %d, want 401", badResp.StatusCode)
 	}
 }
+
+func TestListPanesPreservesPerPeerLLMCapability(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const token = "secret-token"
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			writeJSON(w, http.StatusOK, map[string]any{"hostname": "worker-llm", "llm_enabled": true})
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(hub.HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes: []hub.AggregatedPane{
+					{
+						PaneState: detector.PaneState{
+							Pane: tmux.Pane{PaneID: "%5", SessionName: "work", Target: "work:0.0"},
+						},
+						Node:       "worker-llm",
+						LLMEnabled: true,
+					},
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer workerTS.Close()
+
+	_, agg, hubTS := newTestServer(t, "hub", token)
+	agg.SetLocalLLMEnabled(false)
+	if err := agg.Start(ctx, []hub.PeerConfig{{Name: "gpu1", BaseURL: workerTS.URL, Token: token}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(agg.Snapshot()) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(agg.Snapshot()) != 1 {
+		t.Fatalf("timed out waiting for peer pane")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, hubTS.URL+"/api/panes", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/panes: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		LLMEnabled bool              `json:"llm_enabled"`
+		Peers      []hub.PeerStatus  `json:"peers"`
+		Panes      []json.RawMessage `json:"panes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/panes: %v", err)
+	}
+	if body.LLMEnabled {
+		t.Fatalf("hub llm_enabled = true, want false")
+	}
+	if len(body.Peers) != 1 || !body.Peers[0].LLMEnabled {
+		t.Fatalf("peers = %+v, want llm_enabled=true", body.Peers)
+	}
+	if len(body.Panes) != 1 {
+		t.Fatalf("panes len = %d, want 1", len(body.Panes))
+	}
+	var paneObj map[string]any
+	if err := json.Unmarshal(body.Panes[0], &paneObj); err != nil {
+		t.Fatalf("unmarshal pane: %v", err)
+	}
+	if paneObj["pane_id"] != "@gpu1:%5" || paneObj["llm_enabled"] != true {
+		t.Fatalf("pane = %v, want @gpu1:%%5 with llm_enabled=true", paneObj)
+	}
+
+	// Verify /ws/events snapshot also carries explicit llm_enabled on the pane JSON.
+	wsURL := "ws" + strings.TrimPrefix(hubTS.URL, "http") + "/ws/events?token=" + token
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/events: %v", err)
+	}
+	defer conn.Close()
+	var ev struct {
+		Type  string            `json:"type"`
+		Panes []json.RawMessage `json:"panes"`
+	}
+	if err := conn.ReadJSON(&ev); err != nil {
+		t.Fatalf("read /ws/events snapshot: %v", err)
+	}
+	if ev.Type != "snapshot" || len(ev.Panes) != 1 {
+		t.Fatalf("unexpected ws snapshot: %+v", ev)
+	}
+	var wsPane map[string]any
+	if err := json.Unmarshal(ev.Panes[0], &wsPane); err != nil {
+		t.Fatalf("unmarshal ws pane: %v", err)
+	}
+	if wsPane["pane_id"] != "@gpu1:%5" || wsPane["llm_enabled"] != true {
+		t.Fatalf("ws pane = %v, want @gpu1:%%5 with llm_enabled=true", wsPane)
+	}
+}

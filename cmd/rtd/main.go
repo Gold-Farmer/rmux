@@ -79,6 +79,7 @@ func main() {
 		log.Fatalf("[rtd] invalid --peers: %v", err)
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
+	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}

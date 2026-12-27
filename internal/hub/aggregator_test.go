@@ -600,3 +600,91 @@ func TestUpsertPeerUnchangedPersistsWhenRequested(t *testing.T) {
 		t.Fatalf("unchanged UpsertPeer(persist=true) canceled existing peer context: %v", origCtx.Err())
 	}
 }
+
+func TestAggregatedPanesPreservePeerLLMCapability(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"hostname": "worker-llm", "llm_enabled": true})
+		case "/ws/events":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(map[string]any{
+				"type":      "snapshot",
+				"timestamp": time.Now(),
+				"panes": []map[string]any{
+					{"pane_id": "%2", "session_name": "agent", "target": "agent:0.0"},
+				},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"type":      "attention",
+				"timestamp": time.Now(),
+				"pane":      map[string]any{"pane_id": "%2", "session_name": "agent", "target": "agent:0.0"},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer peerSrv.Close()
+
+	wLocal := newFakeLocalWatcher(detector.PaneState{
+		Pane:   tmux.Pane{PaneID: "%0", SessionName: "local", Target: "local:0.0"},
+		Status: detector.StatusIdle,
+	})
+	agg := NewAggregator("hub", nil, "", nil)
+	agg.watcher = wLocal
+	agg.SetLocalLLMEnabled(false)
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+	sub, cancelSub := agg.Subscribe()
+	defer cancelSub()
+
+	if err := agg.UpsertPeer(PeerConfig{Name: "gpu1", BaseURL: peerSrv.URL}, false); err != nil {
+		t.Fatalf("UpsertPeer: %v", err)
+	}
+
+	deadline := time.After(3 * time.Second)
+	var gotAttention *AggregatedPane
+	for gotAttention == nil || len(agg.Snapshot()) < 2 {
+		select {
+		case ev := <-sub:
+			if ev.Type == "attention" && ev.Pane != nil {
+				cp := *ev.Pane
+				gotAttention = &cp
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for peer snapshot and attention")
+		}
+	}
+
+	peers := agg.ListPeers()
+	if len(peers) != 1 || !peers[0].LLMEnabled {
+		t.Fatalf("ListPeers = %+v, want llm_enabled=true", peers)
+	}
+
+	snap := agg.Snapshot()
+	byID := map[string]AggregatedPane{}
+	for _, p := range snap {
+		byID[p.PaneID] = p
+	}
+	if byID["%0"].LLMEnabled {
+		t.Fatalf("local pane should have llm_enabled=false, got %+v", byID["%0"])
+	}
+	if !byID["@gpu1:%2"].LLMEnabled {
+		t.Fatalf("remote peer pane should have llm_enabled=true, got %+v", byID["@gpu1:%2"])
+	}
+	if !gotAttention.LLMEnabled || gotAttention.PaneID != "@gpu1:%2" {
+		t.Fatalf("remote attention pane = %+v, want @gpu1:%%2 with llm_enabled=true", gotAttention)
+	}
+}
