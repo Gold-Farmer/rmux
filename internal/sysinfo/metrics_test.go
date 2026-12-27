@@ -32,3 +32,37 @@ func TestCollectorSample(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinMetricParsers(t *testing.T) {
+	if load1, ok := parseDarwinLoadAvg("{ 2.34 1.98 1.55 }\n"); !ok || load1 != 2.3 {
+		t.Fatalf("parseDarwinLoadAvg = (%v, %v), want (2.3, true)", load1, ok)
+	}
+
+	topOut := "Processes: 412 total, 2 running, 410 sleeping\nCPU usage: 18.25% user, 6.75% sys, 75.00% idle \n"
+	if cpu, ok := parseDarwinTopCPU(topOut); !ok || cpu != 25.0 {
+		t.Fatalf("parseDarwinTopCPU = (%v, %v), want (25.0, true)", cpu, ok)
+	}
+
+	vmOut := `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                             100000.
+Pages inactive:                           50000.
+Pages wired down:                         50000.
+Pages occupied by compressor:             25000.
+`
+	wantUsed := uint64(100000+50000+25000) * 16384
+	if used, ok := parseDarwinVMStat(vmOut); !ok || used != wantUsed {
+		t.Fatalf("parseDarwinVMStat = (%d, %v), want (%d, true)", used, ok, wantUsed)
+	}
+
+	netOut := `Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                        100000     0   99999999   100000     0   99999999     0
+en0        1500  <Link#6>      aa:bb:cc:dd:ee:ff  50000     0   12345678    40000     0    8765432     0
+en0        1500  192.168.1/24  192.168.1.10       50000     -   12345678    40000     -    8765432     -
+utun3      1280  <Link#18>                         2000     0    1000000     1500     0     500000     0
+`
+	rx, tx, ok := parseDarwinNetstat(netOut)
+	if !ok || rx != 13345678 || tx != 9265432 {
+		t.Fatalf("parseDarwinNetstat = (%d, %d, %v), want (13345678, 9265432, true)", rx, tx, ok)
+	}
+}
