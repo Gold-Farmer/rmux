@@ -3,8 +3,12 @@
     nodes: [],
     filter: "all",
     search: "",
-    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid"
+    viewMode: localStorage.getItem("rtd_view") || "terminal", // "terminal" | "grid" | "nodes"
     selectedKey: null,
+    newSessionHubNode: null,
+    focusedNodeName: null,
+    nodesMetricsTimer: null,
+    hubNodesCache: {},
     requestedPaneID: null,
     fontSize: parseInt(localStorage.getItem("rtmux_font") || "14", 10),
     notifyEnabled: localStorage.getItem("rtmux_notify") === "1",
@@ -35,9 +39,15 @@
     cntIdle: document.getElementById("cnt-idle"),
     btnViewTerm: document.getElementById("btn-view-term"),
     btnViewGrid: document.getElementById("btn-view-grid"),
+    btnViewNodes: document.getElementById("btn-view-nodes"),
     gridView: document.getElementById("grid-view"),
     gridContainer: document.getElementById("grid-container"),
+    nodesView: document.getElementById("nodes-view"),
+    nodesViewSummary: document.getElementById("nodes-view-summary"),
+    nodesGridContainer: document.getElementById("nodes-grid-container"),
+    btnRefreshNodes: document.getElementById("btn-refresh-nodes"),
     termView: document.getElementById("term-view"),
+    btnActiveNode: document.getElementById("btn-active-node"),
     activeTarget: document.getElementById("active-target"),
     activeStatusBadge: document.getElementById("active-status-badge"),
     activeReason: document.getElementById("active-reason"),
@@ -73,6 +83,7 @@
     btnNewSession: document.getElementById("btn-new-session"),
     btnSettings: document.getElementById("btn-settings"),
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+    btnPinSession: document.getElementById("btn-pin-session"),
     btnAnalyze: document.getElementById("btn-analyze"),
     btnFontDec: document.getElementById("btn-font-dec"),
     btnFontInc: document.getElementById("btn-font-inc"),
@@ -156,7 +167,7 @@
   }
 
   async function nodeAPI(node, path, opts = {}) {
-    const { skipAuthModal = false, ...fetchOpts } = opts;
+    const { skipAuthModal = false, timeoutMs = 0, signal: externalSignal, ...fetchOpts } = opts;
     const base = normalizeBaseURL(node.baseURL);
     const headers = Object.assign({}, fetchOpts.headers || {});
     if (node.token) {
@@ -166,22 +177,66 @@
       headers["Content-Type"] = "application/json";
       fetchOpts.body = JSON.stringify(fetchOpts.body);
     }
-    const res = await fetch(`${base}${path}`, Object.assign({ credentials: "same-origin" }, fetchOpts, { headers }));
-    if (res.status === 401) {
-      node.connected = false;
-      updateConnectionHeader();
-      if (!skipAuthModal) showAuthModal();
-      const err = new Error("unauthorized");
-      err.status = 401;
-      throw err;
+
+    let controller = null;
+    let timeoutTimer = null;
+    let timedOut = false;
+    let onExternalAbort = null;
+    let signal = externalSignal;
+    if ((timeoutMs > 0 || externalSignal) && typeof AbortController === "function") {
+      controller = new AbortController();
+      signal = controller.signal;
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort(externalSignal.reason);
+        } else {
+          onExternalAbort = () => controller.abort(externalSignal.reason);
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+      if (timeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+      }
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || `HTTP ${res.status}`);
-      err.status = res.status;
+
+    try {
+      const reqOpts = Object.assign({ credentials: "same-origin" }, fetchOpts, { headers });
+      if (signal) reqOpts.signal = signal;
+      const res = await fetch(`${base}${path}`, reqOpts);
+      if (res.status === 401) {
+        node.connected = false;
+        updateConnectionHeader();
+        if (!skipAuthModal) showAuthModal();
+        const err = new Error("unauthorized");
+        err.status = 401;
+        throw err;
+      }
+      const data = await res.json().catch((jsonErr) => {
+        if (timedOut || (signal && signal.aborted)) throw jsonErr;
+        return {};
+      });
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(`request timed out after ${timeoutMs}ms`);
+        timeoutErr.name = "TimeoutError";
+        throw timeoutErr;
+      }
       throw err;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
     }
-    return data;
   }
 
   function showToast(title, body, kind = "info", onClick = null) {
@@ -226,7 +281,10 @@
       alertsWS: null,
       alertsReconnectTimer: null,
       alertsInitialized: false,
+      knownAlertIDs: new Set(),
       alerts: [],
+      pins: [],
+      pinsStreamEpoch: 0,
       unreadAlerts: 0,
       alertConfig: null,
       removed: false,
@@ -257,10 +315,17 @@
       try { ws.close(); } catch (_) {}
     }
     node.alertsInitialized = false;
+    node.knownAlertIDs = new Set();
     node.alerts = [];
+    node.pins = [];
+    node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
     node.unreadAlerts = 0;
     node.alertConfig = null;
     prunePermissionQueue((item) => item.node === node);
+    delete hubNodesLastError[node.id];
+    if (state.newSessionHubNode === node) {
+      closeNewSessionModal();
+    }
   }
 
   function loadNodesConfig() {
@@ -308,6 +373,85 @@
     saveNodesConfig();
   }
 
+  function isPanePinned(node, pane) {
+    if (!node || !pane || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    const targetNode = pane.node || node.hostname || "";
+    const targetSocket = pane.socket_name || "default";
+    const targetSession = pane.session_name || "";
+    return node.pins.some((p) =>
+      p.session === targetSession &&
+      (!p.node || p.node === targetNode) &&
+      ((p.socket || "default") === targetSocket)
+    );
+  }
+
+  function socketFromPaneID(paneID) {
+    if (!paneID) return "";
+    let id = String(paneID);
+    if (!id.trim()) return "";
+    const slash = id.indexOf("/");
+    if (id.startsWith("@") && slash > 1 && slash + 1 < id.length) {
+      id = id.slice(slash + 1);
+    }
+    const colon = id.lastIndexOf(":");
+    if (colon > 0) return id.slice(0, colon);
+    return "default";
+  }
+
+  function isAlertPinned(node, alert) {
+    if (!node || !alert || !Array.isArray(node.pins) || node.pins.length === 0) return false;
+    const sess = alert.session_name || "";
+    if (!sess) return false;
+    const alertNode = alert.node || node.hostname || "";
+    const matchedPane = alert.pane_id && Array.isArray(node.panes)
+      ? node.panes.find((p) => p.pane_id === alert.pane_id)
+      : null;
+    const alertSocket = (matchedPane && matchedPane.socket_name) || socketFromPaneID(alert.pane_id) || "default";
+    return node.pins.some((p) =>
+      p.session === sess &&
+      (!p.node || !alertNode || p.node === alertNode) &&
+      ((p.socket || "default") === alertSocket)
+    );
+  }
+
+  async function togglePinPane(pane) {
+    if (!pane || !pane._node) return;
+    const node = pane._node;
+    const pinned = isPanePinned(node, pane);
+    const startEpoch = node.pinsStreamEpoch || 0;
+    const payload = {
+      node: pane.node || node.hostname || "",
+      socket: pane.socket_name || "default",
+      session: pane.session_name,
+    };
+    try {
+      const data = await nodeAPI(node, "/api/pins", {
+        method: pinned ? "DELETE" : "POST",
+        body: payload,
+      });
+      if (!isNodeActive(node)) return;
+      if ((node.pinsStreamEpoch || 0) === startEpoch && Array.isArray(data.pins)) {
+        node.pins = data.pins.slice();
+        resortPermissionQueue();
+        renderAll();
+        renderAlertsList();
+        updateActiveHeader();
+      }
+    } catch (err) {
+      showToast("Pin 操作失败", err.message || "请求失败", "attention");
+    }
+  }
+
+  function paneSortBucket(p) {
+    const pinned = !!p._pinned;
+    const urgent = p.status === "needs_attention" || p.status === "error";
+    if (pinned && urgent) return 0;
+    if (urgent) return 1;
+    if (pinned) return 2;
+    if (p.status === "running") return 3;
+    return 4;
+  }
+
   function allPanes() {
     const list = [];
     for (const n of state.nodes) {
@@ -316,14 +460,15 @@
           _node: n,
           _key: `${n.id}::${p.pane_id}`,
           _host: p.node || n.hostname || n.baseURL,
+          _pinned: isPanePinned(n, p),
         }));
       }
     }
     list.sort((a, b) => {
-      const pa = statusPriority(a.status);
-      const pb = statusPriority(b.status);
-      if (pa !== pb) return pa - pb;
-      if (pa <= 1) {
+      const ba = paneSortBucket(a);
+      const bb = paneSortBucket(b);
+      if (ba !== bb) return ba - bb;
+      if (ba <= 1) {
         const ta = paneFirstUnreadTime(a._node, a.pane_id);
         const tb = paneFirstUnreadTime(b._node, b.pane_id);
         if (ta !== tb) return ta - tb;
@@ -386,22 +531,329 @@
     return (p && p._node) || state.nodes[0] || null;
   }
 
+  function stopNodesRefreshTimer() {
+    if (state.nodesMetricsTimer) {
+      clearInterval(state.nodesMetricsTimer);
+      state.nodesMetricsTimer = null;
+    }
+  }
+
   function setViewMode(mode) {
     state.viewMode = mode;
     localStorage.setItem("rtd_view", mode);
+    stopNodesRefreshTimer();
+    els.btnViewTerm.classList.toggle("active", mode === "terminal");
+    els.btnViewGrid.classList.toggle("active", mode === "grid");
+    if (els.btnViewNodes) els.btnViewNodes.classList.toggle("active", mode === "nodes");
+    els.termView.classList.toggle("hidden", mode !== "terminal");
+    els.gridView.classList.toggle("hidden", mode !== "grid");
+    if (els.nodesView) els.nodesView.classList.toggle("hidden", mode !== "nodes");
+
     if (mode === "grid") {
       closeTerminalWS();
-      els.btnViewGrid.classList.add("active");
-      els.btnViewTerm.classList.remove("active");
-      els.gridView.classList.remove("hidden");
-      els.termView.classList.add("hidden");
       renderGridView();
+    } else if (mode === "nodes") {
+      closeTerminalWS();
+      refreshNodesView();
+      state.nodesMetricsTimer = setInterval(() => {
+        if (state.viewMode === "nodes") refreshNodesView();
+      }, 5000);
     } else {
-      els.btnViewTerm.classList.add("active");
-      els.btnViewGrid.classList.remove("active");
-      els.termView.classList.remove("hidden");
-      els.gridView.classList.add("hidden");
       if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 30);
+    }
+  }
+
+  function openNodeView(nodeName) {
+    state.focusedNodeName = nodeName || null;
+    setViewMode("nodes");
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  }
+
+  function formatRate(bps) {
+    return `${formatBytes(bps)}/s`;
+  }
+
+  function metricBarClass(pct) {
+    if (pct >= 90) return "danger";
+    if (pct >= 75) return "warn";
+    return "";
+  }
+
+  let nodesRefreshGen = 0;
+  const hubNodesLastError = Object.create(null);
+
+  async function refreshNodesView() {
+    if (!els.nodesGridContainer) return;
+    const gen = ++nodesRefreshGen;
+    const hubs = state.nodes.filter((n) => n.token);
+    if (hubs.length === 0) {
+      els.nodesViewSummary.textContent = "尚未配置 Hub 节点";
+      els.nodesGridContainer.innerHTML = `<div class="empty-state">请先连接 Hub 节点。</div>`;
+      return;
+    }
+
+    const results = hubs.map((hubNode) => {
+      const cached = Array.isArray(state.hubNodesCache[hubNode.id])
+        ? state.hubNodesCache[hubNode.id]
+        : [];
+      const prevErr = hubNodesLastError[hubNode.id] || "";
+      if (prevErr) {
+        return {
+          hubNode,
+          nodes: cached.map((info) => Object.assign({}, info, {
+            connected: false,
+            stale: true,
+            last_error: prevErr,
+          })),
+          stale: true,
+          error: prevErr,
+        };
+      }
+      return { hubNode, nodes: cached, stale: false, error: "" };
+    });
+
+    await Promise.all(
+      hubs.map(async (hubNode, idx) => {
+        try {
+          const data = await nodeAPI(hubNode, "/api/nodes", { skipAuthModal: true, timeoutMs: 4000 });
+          if (gen !== nodesRefreshGen) return;
+          const list = Array.isArray(data.nodes) ? data.nodes : [];
+          state.hubNodesCache[hubNode.id] = list;
+          delete hubNodesLastError[hubNode.id];
+          results[idx] = { hubNode, nodes: list, stale: false, error: "" };
+        } catch (err) {
+          if (gen !== nodesRefreshGen) return;
+          const cached = Array.isArray(state.hubNodesCache[hubNode.id])
+            ? state.hubNodesCache[hubNode.id]
+            : [];
+          const msg = err && err.message ? String(err.message) : "Hub 不可达";
+          hubNodesLastError[hubNode.id] = msg;
+          const staleNodes = cached.map((info) => Object.assign({}, info, {
+            connected: false,
+            stale: true,
+            last_error: msg,
+          }));
+          results[idx] = { hubNode, nodes: staleNodes, stale: true, error: msg };
+        }
+        renderNodesView(results);
+      })
+    );
+  }
+
+  function renderNodesView(hubResults) {
+    if (!els.nodesGridContainer) return;
+    const flat = [];
+    const failedHubs = [];
+    for (const r of hubResults) {
+      const isStale = !!(r.stale || r.error);
+      const hubError = r.error ? String(r.error) : "";
+      if (isStale) {
+        failedHubs.push({ hubNode: r.hubNode, error: hubError });
+      }
+      for (const rawInfo of Array.isArray(r.nodes) ? r.nodes : []) {
+        const info = isStale
+          ? Object.assign({}, rawInfo, {
+              connected: false,
+              stale: true,
+              last_error: hubError || rawInfo.last_error || "Hub 不可达",
+            })
+          : rawInfo;
+        flat.push({ hubNode: r.hubNode, info, stale: isStale });
+      }
+    }
+    const onlineCount = flat.filter((x) => x.info.connected && !x.stale).length;
+    const totalSessions = flat.reduce((s, x) => s + (x.info.session_count || 0), 0);
+    const totalPanes = flat.reduce((s, x) => s + (x.info.pane_count || 0), 0);
+    const staleSummary = failedHubs.length > 0 ? ` · ${failedHubs.length} 个 Hub 数据已过期` : "";
+    els.nodesViewSummary.textContent = `${onlineCount}/${flat.length} 个节点在线 · 共 ${totalSessions} 个会话 · ${totalPanes} 个窗格${staleSummary}`;
+
+    if (flat.length === 0) {
+      if (failedHubs.length > 0) {
+        const errText = failedHubs
+          .map((f) => `${f.hubNode ? (f.hubNode.hostname || f.hubNode.baseURL || "Hub") : "Hub"}: ${f.error || "不可达"}`)
+          .join("；");
+        els.nodesGridContainer.innerHTML = `<div class="empty-state">无法获取节点信息（${escapeHTML(errText)}）。</div>`;
+      } else {
+        els.nodesGridContainer.innerHTML = `<div class="empty-state">暂无节点信息。</div>`;
+      }
+      return;
+    }
+
+    els.nodesGridContainer.innerHTML = "";
+    let focusedCard = null;
+    for (const { hubNode, info, stale } of flat) {
+      const isStale = !!(stale || info.stale);
+      const isConnected = !!info.connected && !isStale;
+      const isMetricsStale = !isStale && !!(info.metrics_stale || info.metrics_error);
+      const metricsErr = info.metrics_error ? String(info.metrics_error) : "";
+      const card = document.createElement("div");
+      const isFocused = state.focusedNodeName && info.name === state.focusedNodeName;
+      card.className = "node-metric-card" + (isFocused ? " highlighted" : "") + ((isStale || isMetricsStale) ? " stale" : "");
+      if (isFocused) focusedCard = card;
+
+      const m = info.metrics || null;
+      const cpuPct = m ? (m.cpu_percent || 0) : 0;
+      const memPct = m ? (m.mem_percent || 0) : 0;
+      const diskPct = m ? (m.disk_percent || 0) : 0;
+      const osTag = m && m.os ? `${m.os}/${m.arch || ""}` : "";
+
+      let disksHTML = "";
+      if (m) {
+        const diskList = Array.isArray(m.disks) && m.disks.length > 0
+          ? m.disks
+          : (m.disk_total_bytes ? [{
+              mount_point: m.disk_path || "/",
+              total_bytes: m.disk_total_bytes,
+              used_bytes: m.disk_used_bytes,
+              percent: diskPct,
+            }] : []);
+        if (diskList.length > 0) {
+          disksHTML = diskList.map((d) => {
+            const pct = Number(d.percent) || 0;
+            return `
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>磁盘 <code>${escapeHTML(d.mount_point || "/")}</code></span>
+              <strong>${formatBytes(d.used_bytes)} / ${formatBytes(d.total_bytes)} (${pct.toFixed(1)}%)</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(pct)}" style="width:${Math.min(100, pct)}%"></div></div>
+          </div>`;
+          }).join("");
+        } else {
+          disksHTML = `
+          <div class="metric-row">
+            <div class="metric-row-top"><span>磁盘</span><strong>N/A</strong></div>
+            <div class="metric-bar-track"><div class="metric-bar-fill" style="width:0%"></div></div>
+          </div>`;
+        }
+      }
+
+      const staleNoteHTML = isStale
+        ? `<div class="node-stale-note">缓存数据 · Hub 不可达${info.last_error ? `（${escapeHTML(info.last_error)}）` : ""}</div>`
+        : (isMetricsStale
+          ? `<div class="node-stale-note">缓存指标 · 采集失败${metricsErr ? `（${escapeHTML(metricsErr)}）` : ""}</div>`
+          : "");
+      const metricsHTML = m ? `
+        <div class="metric-bars">
+          ${staleNoteHTML}
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>CPU (${m.cpu_cores || "-"} 核${m.load_avg_1m ? ` · load ${m.load_avg_1m}` : ""})</span>
+              <strong>${cpuPct.toFixed(1)}%</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(cpuPct)}" style="width:${Math.min(100, cpuPct)}%"></div></div>
+          </div>
+          <div class="metric-row">
+            <div class="metric-row-top">
+              <span>内存</span>
+              <strong>${m.mem_total_bytes ? `${formatBytes(m.mem_used_bytes)} / ${formatBytes(m.mem_total_bytes)} (${memPct.toFixed(1)}%)` : "N/A"}</strong>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${metricBarClass(memPct)}" style="width:${Math.min(100, memPct)}%"></div></div>
+          </div>
+          ${disksHTML}
+          <div class="node-net-row">
+            <span>网络吞吐</span>
+            <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>
+          </div>
+        </div>
+      ` : `<div class="empty-state" style="padding:10px">${isConnected ? (isMetricsStale ? `指标采集失败${metricsErr ? `: ${escapeHTML(metricsErr)}` : ""}` : "暂未采集到指标") : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
+
+      card.innerHTML = `
+        <div class="node-metric-head">
+          <div class="node-metric-title">
+            <span class="conn-dot ${isConnected ? "online" : "offline"}"></span>
+            <span>${escapeHTML(info.name)}</span>
+            <span class="node-role-tag ${info.role === "peer" ? "peer" : ""}">${info.role === "hub" ? "Hub" : "Peer"}</span>
+          </div>
+          <span style="font-size:11px;color:var(--text-muted)">${escapeHTML(osTag || info.base_url || "")}</span>
+        </div>
+        <div class="node-stats-pills">
+          <span class="node-stat-pill"><strong>${info.session_count || 0}</strong> 个会话</span>
+          <span class="node-stat-pill"><strong>${info.pane_count || 0}</strong> 个窗格</span>
+          ${info.attention_count > 0 ? `<span class="node-stat-pill att">${info.attention_count} 需干预</span>` : ""}
+          ${info.llm_enabled ? `<span class="node-stat-pill">✨ AI</span>` : ""}
+          ${isStale ? `<span class="node-stat-pill att">数据已过期</span>` : (isMetricsStale ? `<span class="node-stat-pill att">指标已过期</span>` : "")}
+        </div>
+        ${metricsHTML}
+        <div class="node-sessions-box"></div>
+        <div class="node-card-actions"></div>
+      `;
+
+      const sessBox = card.querySelector(".node-sessions-box");
+      const hasSessionDetails = Array.isArray(info.session_details);
+      const sessionEntries = hasSessionDetails
+        ? info.session_details
+        : (Array.isArray(info.sessions) ? info.sessions.map((name) => ({ name })) : []);
+      if (sessionEntries.length === 0) {
+        sessBox.innerHTML = `<span style="font-size:11px;color:var(--text-muted)">当前无运行中的 tmux 会话</span>`;
+      } else {
+        for (const sess of sessionEntries) {
+          const sessName = sess && typeof sess === "object" ? String(sess.name || "") : String(sess || "");
+          if (!sessName) continue;
+          const sessSocket = hasSessionDetails && sess && typeof sess === "object"
+            ? String(sess.socket || "")
+            : "";
+          const displayLabel = sessSocket && sessSocket !== "default"
+            ? `${sessSocket}/${sessName}`
+            : sessName;
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "node-session-chip";
+          chip.textContent = displayLabel;
+          chip.title = `跳转到 ${info.name} 的会话 ${displayLabel}`;
+          chip.onclick = () => {
+            const match = allPanes().find((p) => {
+              if (p._node !== hubNode || p._host !== info.name || p.session_name !== sessName) return false;
+              if (!hasSessionDetails) return true;
+              return (p.socket_name || "default") === (sessSocket || "default");
+            });
+            if (match) {
+              setViewMode("terminal");
+              selectPane(match);
+            }
+          };
+          sessBox.appendChild(chip);
+        }
+      }
+
+      const actions = card.querySelector(".node-card-actions");
+      const btnNew = document.createElement("button");
+      btnNew.type = "button";
+      btnNew.className = "small-btn";
+      btnNew.textContent = "＋ 在此节点新建会话";
+      btnNew.onclick = () => {
+        openNewSessionModalForNode(hubNode, info.role === "peer" ? info.name : "");
+      };
+      actions.appendChild(btnNew);
+
+      const btnFilter = document.createElement("button");
+      btnFilter.type = "button";
+      btnFilter.className = "small-btn";
+      btnFilter.textContent = "筛选该节点会话";
+      btnFilter.onclick = () => {
+        state.search = info.name;
+        els.searchInput.value = info.name;
+        renderAll();
+      };
+      actions.appendChild(btnFilter);
+
+      els.nodesGridContainer.appendChild(card);
+    }
+
+    if (focusedCard) {
+      focusedCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   }
 
@@ -626,15 +1078,44 @@
           node.alertConfig = ev.config;
           if (activeNode() === node) syncAlertConfigUI();
         }
+        if (ev.type === "init" || ev.type === "pins") {
+          node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
+          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
+        } else if (Array.isArray(ev.pins)) {
+          node.pins = ev.pins.slice();
+        }
         if (ev.type === "init") {
+          const wasInitialized = !!node.alertsInitialized;
+          if (!(node.knownAlertIDs instanceof Set)) {
+            node.knownAlertIDs = new Set();
+          }
           node.alertsInitialized = true;
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
+          const newlyAdded = wasInitialized
+            ? node.alerts.filter((a) => a && !a.acked && a.id && !node.knownAlertIDs.has(a.id))
+            : [];
+          for (const a of node.alerts) {
+            if (a && a.id) rememberAlertID(node, a.id);
+          }
           updateAlertBadge();
           renderAlertsList();
           renderAll();
-          // Reconcile queue against refreshed history and current pane state in FIFO order
+          updateActiveHeader();
+          // Reconcile queue against refreshed history and current pane state in Pinned-first + FIFO order
           reconcilePermissionQueue(node, { fromInit: true });
+          resortPermissionQueue();
+          if (wasInitialized) {
+            for (let i = newlyAdded.length - 1; i >= 0; i--) {
+              onLiveAlert(node, newlyAdded[i]);
+            }
+          }
+        } else if (ev.type === "pins") {
+          resortPermissionQueue();
+          renderAlertsList();
+          renderAll();
+          updateActiveHeader();
         } else if (ev.type === "alert" && ev.alert) {
+          if (ev.alert.id) rememberAlertID(node, ev.alert.id);
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
             node.alerts.unshift(ev.alert);
             if (node.alerts.length > 200) node.alerts.pop();
@@ -758,13 +1239,18 @@
       const ackA = !!a.acked;
       const ackB = !!b.acked;
       if (ackA !== ackB) return ackA ? 1 : -1;
-      const ta = alertTimestamp(a);
-      const tb = alertTimestamp(b);
       if (!ackA) {
-        // Unread alerts: oldest unattended first (FIFO arrival order)
+        // Within unread alerts: Pinned sessions FIRST, then oldest unattended first (FIFO)
+        const pinA = !!a._pinned;
+        const pinB = !!b._pinned;
+        if (pinA !== pinB) return pinA ? -1 : 1;
+        const ta = alertTimestamp(a);
+        const tb = alertTimestamp(b);
         if (ta !== tb) return ta - tb;
       } else {
         // Read alerts: newest first
+        const ta = alertTimestamp(a);
+        const tb = alertTimestamp(b);
         if (ta !== tb) return tb - ta;
       }
       return String(a.id || "").localeCompare(String(b.id || ""));
@@ -792,6 +1278,7 @@
           _node: n,
           _host: a.node || n.hostname || n.baseURL,
           _perm: detectPermissionRequest(a),
+          _pinned: isAlertPinned(n, a),
         }));
       }
     }
@@ -990,13 +1477,15 @@
 
     if (alerts.length === 0) return;
     const eligible = sortAlerts(
-      alerts.filter((a) => (
-        a &&
-        !a.acked &&
-        detectPermissionRequest(a).isPermission &&
-        !state.dismissedPermissionIDs.has(permissionItemKey(node, a)) &&
-        isPermissionAlertStillActive(node, a)
-      ))
+      alerts
+        .filter((a) => (
+          a &&
+          !a.acked &&
+          detectPermissionRequest(a).isPermission &&
+          !state.dismissedPermissionIDs.has(permissionItemKey(node, a)) &&
+          isPermissionAlertStillActive(node, a)
+        ))
+        .map((a) => Object.assign({}, a, { _pinned: isAlertPinned(node, a) }))
     );
     for (const a of eligible) {
       enqueuePermissionAlert(node, a);
@@ -1065,8 +1554,19 @@
       state.permissionQueue.unshift(entry);
     } else {
       state.permissionQueue.push(entry);
-      state.permissionQueue.sort((a, b) => (a.firstTimestamp || alertTimestamp(a.alert)) - (b.firstTimestamp || alertTimestamp(b.alert)));
+      resortPermissionQueue();
+      return;
     }
+    renderPermissionModal();
+  }
+
+  function resortPermissionQueue() {
+    state.permissionQueue.sort((a, b) => {
+      const pinA = isAlertPinned(a.node, a.alert);
+      const pinB = isAlertPinned(b.node, b.alert);
+      if (pinA !== pinB) return pinA ? -1 : 1;
+      return (a.firstTimestamp || alertTimestamp(a.alert)) - (b.firstTimestamp || alertTimestamp(b.alert));
+    });
     renderPermissionModal();
   }
 
@@ -1252,6 +1752,8 @@
     detectAgentName,
     detectPermissionRequest,
     needsHumanAttention,
+    socketFromPaneID,
+    isAlertPinned,
     sortAlerts,
     isPermissionAlertStillActive,
   };
@@ -1283,15 +1785,32 @@
     }
   }
 
+  function rememberAlertID(node, id) {
+    if (!id) return;
+    if (!(node.knownAlertIDs instanceof Set)) {
+      node.knownAlertIDs = new Set();
+    }
+    if (node.knownAlertIDs.has(id)) {
+      node.knownAlertIDs.delete(id);
+    }
+    node.knownAlertIDs.add(id);
+    while (node.knownAlertIDs.size > 2000) {
+      const oldest = node.knownAlertIDs.values().next().value;
+      node.knownAlertIDs.delete(oldest);
+    }
+  }
+
   function onLiveAlert(node, alert) {
     if (!isNodeActive(node)) return;
     const perm = detectPermissionRequest(alert);
     if (state.humanOnlyAlerts && !needsHumanAttention(alert)) {
       return;
     }
+    const pinned = isAlertPinned(node, alert);
+    const pinPrefix = pinned ? "📌 " : "";
     const baseTitle = perm.isPermission
-      ? `[${perm.agent.label} 权限申请] ${alert.target || alert.session_name || ""}`.trim()
-      : (alert.title || alertKindLabel(alert.kind));
+      ? `${pinPrefix}[${perm.agent.label} 权限申请] ${alert.target || alert.session_name || ""}`.trim()
+      : `${pinPrefix}${alert.title || alertKindLabel(alert.kind)}`;
     const title = (state.nodes.length > 1 || (alert.node && alert.node !== node.hostname))
       ? `[${alert.node || node.hostname}] ${baseTitle}`
       : baseTitle;
@@ -1299,7 +1818,7 @@
     if (perm.isPermission && !alert.acked) {
       enqueuePermissionAlert(node, alert);
     } else {
-      const toastKind = alert.kind === "needs_attention" || alert.kind === "error" ? "attention" : "auto";
+      const toastKind = (pinned || alert.kind === "needs_attention" || alert.kind === "error") ? "attention" : "auto";
       showToast(title, (alert.body || "").slice(0, 120), toastKind, () => {
         jumpToAlert(node, alert);
       });
@@ -1362,12 +1881,13 @@
         ? `<span class="host-tag">${escapeHTML(a._host)}</span>`
         : "";
       const orderTag = !a.acked ? `<span class="queue-order-tag">#${++unreadOrder}</span>` : "";
+      const pinTag = a._pinned ? `<span class="pin-tag">📌 Pin</span>` : "";
       const permTag = perm.isPermission
         ? `<span class="agent-badge agent-${perm.agent.id}" style="margin-right:4px">🔐 ${escapeHTML(perm.agent.label)}</span>`
         : "";
       row.innerHTML = `
         <div class="alert-item-head">
-          <span>${orderTag}${hostPrefix}${permTag}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
+          <span>${orderTag}${pinTag}${hostPrefix}${permTag}<b>[${alertKindLabel(a.kind)}]</b> ${escapeHTML(a.title || a.target || "")} <span style="color:var(--text-muted)">${t}</span></span>
           <span class="alert-row-btns"></span>
         </div>
         <div class="alert-item-body">${escapeHTML(a.body || "")}</div>
@@ -1446,8 +1966,7 @@
   }
 
   function paneTitleHTML(p, multiHost) {
-    const hasRemoteNode = p.node && p._node && p.node !== p._node.hostname;
-    const hostPrefix = (multiHost || hasRemoteNode) ? `<span class="host-tag">${escapeHTML(p._host)}</span>` : "";
+    const hostPrefix = `<span class="host-tag clickable" data-node-link="${escapeHTML(p._host)}" title="查看节点 ${escapeHTML(p._host)} 的资源与会话">${escapeHTML(p._host)}</span>`;
     const sockPrefix = p.socket_name && p.socket_name !== "default"
       ? `<span class="sock-tag">${escapeHTML(p.socket_name)}</span>`
       : "";
@@ -1504,7 +2023,7 @@
     els.paneList.innerHTML = "";
     for (const p of filtered) {
       const card = document.createElement("div");
-      card.className = `pane-card status-${p.status}` + (p._key === state.selectedKey ? " selected" : "");
+      card.className = `pane-card status-${p.status}` + (p._pinned ? " is-pinned" : "") + (p._key === state.selectedKey ? " selected" : "");
       card.onclick = () => {
         setViewMode("terminal");
         selectPane(p);
@@ -1517,7 +2036,10 @@
       card.innerHTML = `
         <div class="pane-top">
           <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
-          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button type="button" class="pin-btn ${p._pinned ? "pinned" : ""}" title="${p._pinned ? "取消置顶" : "置顶并优先提醒此会话"}">📌</button>
+            <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          </div>
         </div>
         <div class="pane-status-row">
           <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
@@ -1526,6 +2048,21 @@
         </div>
         <div class="pane-preview">${escapeHTML(previewText)}</div>
       `;
+      const pinBtn = card.querySelector(".pin-btn");
+      if (pinBtn) {
+        pinBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          togglePinPane(p);
+        };
+      }
+      const nodeLink = card.querySelector("[data-node-link]");
+      if (nodeLink) {
+        nodeLink.onclick = (ev) => {
+          ev.stopPropagation();
+          openNodeView(p._host);
+          els.sidebar.classList.remove("open");
+        };
+      }
 
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
@@ -1544,7 +2081,7 @@
     els.gridContainer.innerHTML = "";
     for (const p of filtered) {
       const card = document.createElement("div");
-      card.className = `grid-card status-${p.status}`;
+      card.className = `grid-card status-${p.status}` + (p._pinned ? " is-pinned" : "");
       card.onclick = () => {
         setViewMode("terminal");
         selectPane(p);
@@ -1554,7 +2091,10 @@
       card.innerHTML = `
         <div class="pane-top">
           <div class="pane-title">${paneTitleHTML(p, multiHost)}</div>
-          <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button type="button" class="pin-btn ${p._pinned ? "pinned" : ""}" title="${p._pinned ? "取消置顶" : "置顶并优先提醒此会话"}">📌</button>
+            <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
+          </div>
         </div>
         <div class="pane-status-row">
           <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
@@ -1563,6 +2103,21 @@
         </div>
         <div class="grid-preview">${escapeHTML(p.preview || "(empty)")}</div>
       `;
+      const pinBtn = card.querySelector(".pin-btn");
+      if (pinBtn) {
+        pinBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          togglePinPane(p);
+        };
+      }
+      const nodeLink = card.querySelector("[data-node-link]");
+      if (nodeLink) {
+        nodeLink.onclick = (ev) => {
+          ev.stopPropagation();
+          openNodeView(p._host);
+          els.sidebar.classList.remove("open");
+        };
+      }
       const actRow = buildActionsRow(p);
       if (actRow) card.appendChild(actRow);
       els.gridContainer.appendChild(card);
@@ -1572,19 +2127,29 @@
   function updateActiveHeader() {
     const p = findSelectedPane();
     if (!p) {
+      if (els.btnActiveNode) els.btnActiveNode.classList.add("hidden");
       els.activeTarget.textContent = "未选择终端";
       els.activeStatusBadge.classList.add("hidden");
       els.activeReason.textContent = "";
       els.btnKillSession.classList.add("hidden");
       els.btnAnalyze.classList.add("hidden");
+      if (els.btnPinSession) els.btnPinSession.classList.add("hidden");
       return;
     }
-    const prefix = state.nodes.length > 1 ? `[${p._host}] ` : "";
-    els.activeTarget.textContent = `${prefix}${p.target} (${p.current_command})`;
+    if (els.btnActiveNode) {
+      els.btnActiveNode.textContent = `🖥 ${p._host}`;
+      els.btnActiveNode.classList.remove("hidden");
+    }
+    els.activeTarget.textContent = `${p.target} (${p.current_command})`;
     els.activeStatusBadge.textContent = statusLabel(p.status);
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
     els.btnKillSession.classList.remove("hidden");
+    if (els.btnPinSession) {
+      els.btnPinSession.classList.remove("hidden");
+      els.btnPinSession.classList.toggle("pinned", !!p._pinned);
+      els.btnPinSession.textContent = p._pinned ? "📌 已置顶" : "📌 Pin";
+    }
     const paneLLMEnabled = p.llm_enabled !== undefined ? !!p.llm_enabled : !!(p._node && p._node.llmEnabled);
     if (paneLLMEnabled) {
       els.btnAnalyze.classList.remove("hidden");
@@ -1928,6 +2493,21 @@
     }
   };
   els.btnViewGrid.onclick = () => setViewMode("grid");
+  if (els.btnViewNodes) {
+    els.btnViewNodes.onclick = () => {
+      state.focusedNodeName = null;
+      setViewMode("nodes");
+    };
+  }
+  if (els.btnRefreshNodes) {
+    els.btnRefreshNodes.onclick = () => refreshNodesView();
+  }
+  if (els.btnActiveNode) {
+    els.btnActiveNode.onclick = () => {
+      const p = findSelectedPane();
+      if (p) openNodeView(p._host);
+    };
+  }
 
   els.searchInput.oninput = () => {
     state.search = els.searchInput.value.trim();
@@ -2183,9 +2763,12 @@
       els.newSessNode.appendChild(opt);
     }
 
-    if (preserveSelection && newSessionNodeTouched && (prevVal === "" || seen.has(prevVal))) {
-      els.newSessNode.value = prevVal;
-    } else if (prevVal && seen.has(prevVal)) {
+    const canKeepPrev = preserveSelection && (
+      newSessionNodeTouched
+        ? (prevVal === "" || seen.has(prevVal))
+        : (prevVal && seen.has(prevVal))
+    );
+    if (canKeepPrev) {
       els.newSessNode.value = prevVal;
     } else if (defaultPeerName && seen.has(defaultPeerName) && defaultPeerName !== hubNode.hostname) {
       els.newSessNode.value = defaultPeerName;
@@ -2198,14 +2781,14 @@
   if (els.newSessNode) {
     els.newSessNode.onchange = () => {
       newSessionNodeTouched = true;
-      const hubNode = activeNode();
+      const hubNode = state.newSessionHubNode || activeNode();
       if (!hubNode) return;
       renderNewSessionDirSuggestions(hubNode, els.newSessNode.value);
     };
   }
   if (els.newSessDir) {
     els.newSessDir.oninput = () => {
-      const hubNode = activeNode();
+      const hubNode = state.newSessionHubNode || activeNode();
       if (!hubNode || !els.newSessNode) return;
       const cur = els.newSessDir.value.trim();
       els.newSessDirChips.querySelectorAll(".dir-chip").forEach((c) => {
@@ -2214,20 +2797,41 @@
     };
   }
 
-  els.btnNewSession.onclick = async () => {
-    const hubNode = activeNode();
-    if (!hubNode) return showAuthModal();
+  function closeNewSessionModal() {
+    newSessionModalGen++;
+    newSessionNodeTouched = false;
+    state.newSessionHubNode = null;
+    if (els.newSessNode) {
+      els.newSessNode.value = "";
+    }
+    if (els.newSessionModal) {
+      els.newSessionModal.classList.add("hidden");
+    }
+  }
+
+  async function openNewSessionModalForNode(hubNode, defaultPeer) {
+    if (!isNodeActive(hubNode)) return showAuthModal();
+    state.newSessionHubNode = hubNode;
     const gen = ++newSessionModalGen;
     newSessionNodeTouched = false;
-    const selectedPane = findSelectedPane();
-    const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
 
-    // Immediately populate from panes we already know
+    // Immediately populate from panes we already know, and ensure the clicked
+    // peer is present even when it has no active panes.
     const knownPeers = [];
     for (const p of hubNode.panes || []) {
       if (p.node && p.node !== hubNode.hostname) {
         knownPeers.push({ name: p.node, connected: true });
       }
+    }
+    const cachedNodes = state.hubNodesCache && Array.isArray(state.hubNodesCache[hubNode.id])
+      ? state.hubNodesCache[hubNode.id]
+      : [];
+    const defaultPeerInfo = cachedNodes.find((n) => n && n.name === defaultPeer);
+    if (defaultPeer && defaultPeer !== hubNode.hostname && !knownPeers.some((p) => p.name === defaultPeer)) {
+      knownPeers.push({
+        name: defaultPeer,
+        connected: defaultPeerInfo ? !!defaultPeerInfo.connected : true,
+      });
     }
     if (els.newSessNode) els.newSessNode.value = "";
     renderNewSessionNodeOptions(hubNode, knownPeers, defaultPeer, { preserveSelection: false });
@@ -2237,16 +2841,35 @@
     // Refresh authoritative peer list from Hub (/api/peers)
     try {
       const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
-      if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden")) return;
-      renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer, { preserveSelection: true });
+      if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden") || !isNodeActive(hubNode)) return;
+      const refreshedPeers = Array.isArray(data.peers) ? data.peers.slice() : [];
+      if (defaultPeer && defaultPeer !== hubNode.hostname && !newSessionNodeTouched && !refreshedPeers.some((p) => p && p.name === defaultPeer)) {
+        refreshedPeers.push({
+          name: defaultPeer,
+          connected: defaultPeerInfo ? !!defaultPeerInfo.connected : true,
+        });
+      }
+      renderNewSessionNodeOptions(hubNode, refreshedPeers, defaultPeer, { preserveSelection: true });
     } catch (_) {}
+  }
+
+  els.btnNewSession.onclick = () => {
+    const hubNode = activeNode();
+    if (!hubNode) return showAuthModal();
+    const selectedPane = findSelectedPane();
+    const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
+    openNewSessionModalForNode(hubNode, defaultPeer);
   };
-  els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
+  els.btnCancelNew.onclick = () => closeNewSessionModal();
 
   els.newSessionForm.onsubmit = async (e) => {
     e.preventDefault();
-    const targetNode = activeNode();
-    if (!targetNode) return;
+    const targetNode = state.newSessionHubNode || activeNode();
+    if (!targetNode || !isNodeActive(targetNode)) {
+      closeNewSessionModal();
+      return;
+    }
+    const gen = newSessionModalGen;
     const peerName = els.newSessNode ? els.newSessNode.value.trim() : "";
     const body = {
       name: els.newSessName.value.trim(),
@@ -2266,10 +2889,12 @@
       }
       const hostName = peerName || targetNode.hostname;
       showToast("会话已创建", `[${hostName}] ${body.name}`, "auto");
-      els.newSessName.value = "";
-      els.newSessDir.value = "";
-      els.newSessCmd.value = "";
-      els.newSessionModal.classList.add("hidden");
+      if (gen === newSessionModalGen) {
+        els.newSessName.value = "";
+        els.newSessDir.value = "";
+        els.newSessCmd.value = "";
+        closeNewSessionModal();
+      }
     } catch (err) {
       alert("创建失败: " + err.message);
     }
@@ -2294,6 +2919,13 @@
       alert("结束失败: " + err.message);
     }
   };
+
+  if (els.btnPinSession) {
+    els.btnPinSession.onclick = () => {
+      const p = findSelectedPane();
+      if (p) togglePinPane(p);
+    };
+  }
 
   els.btnAnalyze.onclick = async () => {
     const p = findSelectedPane();

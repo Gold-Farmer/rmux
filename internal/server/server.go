@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,7 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
 	"github.com/Gold-Farmer/rmux/internal/notify"
+	"github.com/Gold-Farmer/rmux/internal/store"
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 	"github.com/Gold-Farmer/rmux/web"
 	"github.com/gorilla/websocket"
@@ -32,10 +34,20 @@ type Server struct {
 	mgr      *tmux.ServerManager
 	watcher  *detector.Watcher
 	hub      *hub.Aggregator
-	rules    *detector.RuleStore
-	notifier *notify.Manager
-	hostname string
-	upgrader websocket.Upgrader
+	rules            *detector.RuleStore
+	notifier         *notify.Manager
+	hostname         string
+	upgrader         websocket.Upgrader
+	getClusterSnap   func() (store.ClusterSnapshot, error)
+	applyClusterSnap func(store.ClusterSnapshot) (bool, error)
+}
+
+func (s *Server) SetClusterStateHandlers(
+	getSnap func() (store.ClusterSnapshot, error),
+	applySnap func(store.ClusterSnapshot) (bool, error),
+) {
+	s.getClusterSnap = getSnap
+	s.applyClusterSnap = applySnap
 }
 
 func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore, notifier *notify.Manager) *Server {
@@ -108,6 +120,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.handleDeleteRule))
 
 	// Multi-Host Hub Peer Management & Auto-Registration API
+	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
+	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
+	mux.HandleFunc("GET /api/cluster/state", s.requireAuth(s.handleGetClusterState))
+	mux.HandleFunc("POST /api/cluster/state", s.requireAuth(s.handlePostClusterState))
 	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
 	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
@@ -122,6 +138,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/alerts/config", s.requireAuth(s.handlePutAlertConfig))
 	mux.HandleFunc("GET /api/alerts/stream", s.requireAuth(s.handleSSEAlerts))
 	mux.HandleFunc("GET /ws/alerts", s.requireAuth(s.handleWSAlerts))
+
+	// Hub-synced Pinned Sessions API (shared across Web / iPad / macOS clients)
+	mux.HandleFunc("GET /api/pins", s.requireAuth(s.handleListPins))
+	mux.HandleFunc("POST /api/pins", s.requireAuth(s.handlePinSession))
+	mux.HandleFunc("DELETE /api/pins", s.requireAuth(s.handleUnpinSession))
 
 	// Authenticated WebSockets (unified events + Control Mode / peer terminal forwarding)
 	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleWSEvents))
@@ -230,6 +251,13 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) activeSockets() []string {
+	if s.mgr == nil {
+		return nil
+	}
+	return s.mgr.ActiveSockets()
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
@@ -237,7 +265,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mode":        "tmux-control-mode",
 		"tls":         s.cfg.TLSEnabled(),
 		"hostname":    s.hostname,
-		"sockets":     s.mgr.ActiveSockets(),
+		"instance_id": s.hub.InstanceID(),
+		"sockets":     s.activeSockets(),
 		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
 	})
@@ -248,7 +277,7 @@ func (s *Server) handleListPanes(w http.ResponseWriter, r *http.Request) {
 		"service":     "rtd",
 		"hostname":    s.hostname,
 		"mode":        "tmux-control-mode",
-		"sockets":     s.mgr.ActiveSockets(),
+		"sockets":     s.activeSockets(),
 		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
 		"panes":       s.hub.Snapshot(),
@@ -430,7 +459,7 @@ func (s *Server) handleUpsertRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.rules.Upsert(rule); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	if s.watcher != nil {
@@ -446,13 +475,61 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.rules.Delete(id); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	if s.watcher != nil {
 		s.watcher.ReinspectAll(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hub":   s.hostname,
+		"nodes": s.hub.ListNodes(r.Context()),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.hub.LocalMetrics())
+}
+
+func (s *Server) handleGetClusterState(w http.ResponseWriter, r *http.Request) {
+	if s.getClusterSnap == nil {
+		writeJSON(w, http.StatusOK, store.ClusterSnapshot{})
+		return
+	}
+	snap, err := s.getClusterSnap()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handlePostClusterState(w http.ResponseWriter, r *http.Request) {
+	if s.applyClusterSnap == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": false})
+		return
+	}
+	var snap store.ClusterSnapshot
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&snap); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	applied, err := s.applyClusterSnap(snap)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var curVer uint64
+	if s.getClusterSnap != nil {
+		if cur, err := s.getClusterSnap(); err == nil {
+			curVer = cur.Version
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": applied, "version": curVer})
 }
 
 func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
@@ -466,7 +543,7 @@ func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.hub.UpsertPeer(cfg, true); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
@@ -492,7 +569,7 @@ func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
 		BaseURL: baseURL,
 		Token:   tok,
 	}, false); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL})
@@ -505,7 +582,7 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.hub.RemovePeer(name); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": s.hub.ListPeers()})
@@ -519,6 +596,7 @@ func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 		"alerts":       alerts,
 		"unread_count": unread,
 		"config":       s.notifier.GetConfig(),
+		"pins":         s.notifier.ListPins(),
 	})
 }
 
@@ -528,7 +606,11 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "alert id required"})
 		return
 	}
-	ok := s.notifier.Ack(id)
+	ok, err := s.notifier.Ack(id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
 }
 
@@ -537,12 +619,19 @@ func (s *Server) handleAckAllAlerts(w http.ResponseWriter, r *http.Request) {
 		PaneID string `json:"pane_id"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
-	n := s.notifier.AckAll(strings.TrimSpace(req.PaneID))
+	n, err := s.notifier.AckAll(strings.TrimSpace(req.PaneID))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": n})
 }
 
 func (s *Server) handleClearAlerts(w http.ResponseWriter, r *http.Request) {
-	s.notifier.Clear()
+	if err := s.notifier.Clear(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -557,10 +646,65 @@ func (s *Server) handlePutAlertConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.notifier.UpdateConfig(cfg); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.notifier.GetConfig()})
+}
+
+func (s *Server) handleListPins(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"pins": s.notifier.ListPins()})
+}
+
+func (s *Server) handlePinSession(w http.ResponseWriter, r *http.Request) {
+	var req notify.PinnedSession
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.Node) == "" {
+		req.Node = s.hostname
+	}
+	pins, err := s.notifier.PinSession(req)
+	if err != nil {
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
+}
+
+func (s *Server) handleUnpinSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Node    string `json:"node"`
+		Socket  string `json:"socket"`
+		Session string `json:"session"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
+	if req.Session == "" {
+		req.Session = r.URL.Query().Get("session")
+	}
+	if req.Node == "" {
+		req.Node = r.URL.Query().Get("node")
+	}
+	if req.Socket == "" {
+		req.Socket = r.URL.Query().Get("socket")
+	}
+	if strings.TrimSpace(req.Node) == "" {
+		req.Node = s.hostname
+	}
+	pins, err := s.notifier.UnpinSession(req.Node, req.Socket, req.Session)
+	if err != nil {
+		writeJSON(w, mutationErrorStatus(err), map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pins": pins})
+}
+
+func mutationErrorStatus(err error) int {
+	if errors.Is(err, store.ErrPersist) {
+		return http.StatusInternalServerError
+	}
+	return http.StatusBadRequest
 }
 
 func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +717,7 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
+	alerts, unread, cfg, pins, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{
@@ -582,6 +726,7 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 		Alerts:      alerts,
 		UnreadCount: unread,
 		Config:      &cfg,
+		Pins:        pins,
 	}
 	if data, err := json.Marshal(initEv); err == nil {
 		_, _ = w.Write([]byte("event: init\ndata: "))
@@ -621,7 +766,7 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
+	alerts, unread, cfg, pins, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{
@@ -630,6 +775,7 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 		Alerts:      alerts,
 		UnreadCount: unread,
 		Config:      &cfg,
+		Pins:        pins,
 	}
 	if err := conn.WriteJSON(initEv); err != nil {
 		return

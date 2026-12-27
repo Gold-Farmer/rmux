@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ type Config struct {
 	IgnoreSessions string // optional regex to ignore noisy sessions
 	RulesFile      string // optional JSON file for filter/auto-action rules
 	NotifyConfig   string // optional JSON file for independent alerts/notification policy
+	PinsFile       string // optional legacy JSON file for pinned sessions
+	DBFile         string // SQLite database file storing versioned cluster state replica
 
 	// Multi-host Hub aggregation & auto-discovery
 	NodeName     string // optional node display name (defaults to hostname)
@@ -66,6 +69,8 @@ func Load() *Config {
 	flag.StringVar(&cfg.IgnoreSessions, "ignore-sessions", os.Getenv("RTMUX_IGNORE_SESSIONS"), "Regex of tmux session names to ignore")
 	flag.StringVar(&cfg.RulesFile, "rules", os.Getenv("RTMUX_RULES_FILE"), "Optional JSON file with custom filter/auto-action rules")
 	flag.StringVar(&cfg.NotifyConfig, "notify-config", os.Getenv("RTMUX_NOTIFY_CONFIG"), "Optional JSON file for notification policy (new_text, cooldown, etc.)")
+	flag.StringVar(&cfg.PinsFile, "pins-file", os.Getenv("RTMUX_PINS_FILE"), "Optional legacy JSON file for pinned sessions")
+	flag.StringVar(&cfg.DBFile, "db", envOr("RTMUX_DB_FILE", defaultDBFile()), "SQLite database path for local/replicated cluster state")
 	flag.StringVar(&cfg.NodeName, "node-name", os.Getenv("RTMUX_NODE_NAME"), "Optional node name (defaults to OS hostname)")
 	flag.StringVar(&cfg.Peers, "peers", os.Getenv("RTMUX_PEERS"), "Comma-separated remote rtd peers to aggregate (e.g. gpu1=http://100.64.0.2:7681?token=abc)")
 	flag.StringVar(&cfg.PeersFile, "peers-file", os.Getenv("RTMUX_PEERS_FILE"), "Optional JSON file to persist remote rtd peers")
@@ -154,6 +159,21 @@ func envIntOr(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func defaultDBFile() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "rtd", "rtd.db")
+	}
+	return ""
+}
+
+// DefaultPinsFile returns the previous default path where rtd saved pinned sessions.
+func DefaultPinsFile() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "rtd", "pins.json")
+	}
+	return ""
 }
 
 func generateToken(numBytes int) string {

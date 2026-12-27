@@ -62,14 +62,17 @@
           <div class="view-switch">
             <button id="btn-view-term" class="view-tab active">终端</button>
             <button id="btn-view-grid" class="view-tab">总览矩阵</button>
+            <button id="btn-view-nodes" class="view-tab">节点</button>
           </div>
           <div class="active-meta">
+            <button id="btn-active-node" class="node-pill-btn hidden" title="点击查看所属节点资源占用与会话"></button>
             <span id="active-target" class="active-target">未选择终端</span>
             <span id="active-status-badge" class="status-badge hidden"></span>
             <span id="active-reason" class="active-reason"></span>
           </div>
         </div>
         <div class="term-toolbar-right">
+          <button id="btn-pin-session" class="small-btn hidden" title="置顶并优先提醒当前会话">📌 Pin</button>
           <button id="btn-analyze" class="small-btn hidden" title="调用 LLM 立即判读当前屏幕">✨ AI精判</button>
           <button id="btn-font-dec" class="small-btn" title="缩小字体">A-</button>
           <button id="btn-font-inc" class="small-btn" title="放大字体">A+</button>
@@ -81,6 +84,18 @@
       <!-- Grid Wall View (for monitoring dozens of remote sessions at once) -->
       <section id="grid-view" class="grid-view hidden">
         <div id="grid-container" class="grid-container"></div>
+      </section>
+
+      <!-- Nodes View (Hub + remote peers with session count & CPU/Mem/Disk/Net metrics) -->
+      <section id="nodes-view" class="nodes-view hidden">
+        <div class="nodes-view-header">
+          <div>
+            <h2 style="margin:0;font-size:16px">节点监控</h2>
+            <span id="nodes-view-summary" class="nodes-view-sub">加载节点状态中...</span>
+          </div>
+          <button id="btn-refresh-nodes" class="small-btn">↻ 刷新</button>
+        </div>
+        <div id="nodes-grid-container" class="nodes-grid-container"></div>
       </section>
 
       <!-- Interactive Terminal View -->
