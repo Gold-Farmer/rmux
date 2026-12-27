@@ -473,6 +473,7 @@
       node.sockets = data.sockets || [];
       node.llmEnabled = !!data.llm_enabled;
       node.panes = data.panes || [];
+      reconcilePermissionQueue(node);
       node.connected = true;
       updateConnectionHeader();
       renderAll();
@@ -566,6 +567,7 @@
         const ev = JSON.parse(e.data);
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
           node.panes = ev.panes;
+          reconcilePermissionQueue(node);
           renderAll();
           if (state.requestedPaneID) {
             applyRequestedPane();
@@ -630,9 +632,10 @@
           updateAlertBadge();
           renderAlertsList();
           renderAll();
-          // Enqueue any active unacked permission requests in FIFO order
+          // Reconcile queue and enqueue only still-active unacked permission requests in FIFO order
+          reconcilePermissionQueue(node);
           const existingPerms = sortAlerts(
-            node.alerts.filter((a) => !a.acked && detectPermissionRequest(a).isPermission)
+            node.alerts.filter((a) => !a.acked && detectPermissionRequest(a).isPermission && isPermissionAlertStillActive(node, a))
           );
           for (const a of existingPerms) {
             enqueuePermissionAlert(node, a);
@@ -806,6 +809,25 @@
     }
   }
 
+  function isPermissionAlertStillActive(node, alert) {
+    if (!isNodeActive(node) || !alert || !alert.pane_id) return false;
+    const panes = Array.isArray(node.panes) ? node.panes : [];
+    const pane = panes.find((p) => p && p.pane_id === alert.pane_id);
+    if (!pane) return false;
+    if (pane.status !== "needs_attention") return false;
+    const preview = String(pane.preview || "").trim();
+    const reason = String(pane.reason || "");
+    if (preview && !PERMISSION_REQUEST_RE.test(preview) && !PERMISSION_REQUEST_RE.test(reason)) {
+      return false;
+    }
+    return true;
+  }
+
+  function reconcilePermissionQueue(node) {
+    if (!isNodeActive(node)) return;
+    prunePermissionQueue((item) => item.node === node && !isPermissionAlertStillActive(node, item.alert));
+  }
+
   function permissionItemKey(node, alert) {
     if (alert.id) return `${node.id}::id::${alert.id}`;
     return `${node.id}::pane::${alert.pane_id || ""}::${(alert.body || "").slice(0, 120)}`;
@@ -914,12 +936,24 @@
       btn.className = `quick-act-btn ${cls}`;
       btn.textContent = act.label;
       btn.onclick = async () => {
-        if (alert.pane_id && isNodeActive(node)) {
-          await sendToPane(node, alert.pane_id, {
-            text: act.text,
-            key: act.key,
-            enter: act.enter,
-          });
+        if (!isNodeActive(node)) {
+          prunePermissionQueue((item) => item.key === current.key);
+          return;
+        }
+        if (!alert.pane_id || !isPermissionAlertStillActive(node, alert)) {
+          state.dismissedPermissionIDs.add(current.key);
+          prunePermissionQueue((item) => item.key === current.key);
+          showToast("权限请求已失效", "该终端已不再等待此授权，可能已在终端中处理", "info");
+          return;
+        }
+        const ok = await sendToPane(node, alert.pane_id, {
+          text: act.text,
+          key: act.key,
+          enter: act.enter,
+        });
+        if (!ok) {
+          showToast("发送授权响应失败", "请检查终端连接后重试，该权限请求仍保留待处理", "attention");
+          return;
         }
         if (alert.id && !alert.acked && isNodeActive(node)) {
           nodeAPI(node, `/api/alerts/${encodeURIComponent(alert.id)}/ack`, { method: "POST" }).catch(() => {});
@@ -938,6 +972,7 @@
     detectPermissionRequest,
     needsHumanAttention,
     sortAlerts,
+    isPermissionAlertStillActive,
   };
 
   function syncAlertConfigUI() {
@@ -1062,6 +1097,10 @@
         pop.className = "small-btn";
         pop.textContent = "处理权限";
         pop.onclick = () => {
+          if (!isPermissionAlertStillActive(owner, a)) {
+            showToast("权限请求已失效", "该终端已不再等待此授权，可能已在终端中处理", "info");
+            return;
+          }
           els.alertsModal.classList.add("hidden");
           enqueuePermissionAlert(owner, a, { force: true });
         };
@@ -1416,14 +1455,16 @@
   }
 
   async function sendToPane(node, paneId, payload) {
-    if (!node || !paneId) return;
+    if (!node || !paneId) return false;
     try {
       await nodeAPI(node, `/api/panes/${encodeURIComponent(paneId)}/send`, {
         method: "POST",
         body: payload,
       });
+      return true;
     } catch (err) {
       console.error("sendToPane error:", err);
+      return false;
     }
   }
 
