@@ -108,10 +108,11 @@ func (r *ActionRule) lastMatch(text string) autoReplyMatch {
 
 // RuleStore manages dynamic filter & direct-action rules in memory (optionally backed by a JSON file).
 type RuleStore struct {
-	mu       sync.RWMutex
-	filePath string
-	rules    []*ActionRule
-	onChange func([]ActionRule)
+	mu        sync.RWMutex
+	persistMu sync.Mutex
+	filePath  string
+	rules     []*ActionRule
+	onChange  func([]ActionRule)
 }
 
 func (s *RuleStore) SetOnChange(fn func([]ActionRule)) {
@@ -178,6 +179,8 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 	if err := rCopy.compile(); err != nil {
 		return err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	replaced := false
 	for i, existing := range s.rules {
@@ -207,6 +210,8 @@ func (s *RuleStore) Upsert(rule ActionRule) error {
 }
 
 func (s *RuleStore) Delete(id string) error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	next := s.rules[:0]
 	for _, r := range s.rules {

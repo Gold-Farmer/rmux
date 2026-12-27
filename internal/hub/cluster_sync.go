@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/detector"
@@ -52,20 +53,51 @@ func (a *Aggregator) exportPeerConfigsLocked() []PeerConfig {
 	return list
 }
 
-// ApplyPeerConfigs ensures any peer in peers (other than self) is registered locally
+// ApplyPeerConfigs reconciles the local peer map with peers (skipping self)
 // without re-triggering onPeersChange.
 func (a *Aggregator) ApplyPeerConfigs(peers []PeerConfig) {
+	desired := make(map[string]PeerConfig, len(peers))
 	for _, p := range peers {
 		name := sanitizePeerName(p.Name)
-		if name == "" || name == a.localName || strings.TrimSpace(p.BaseURL) == "" {
+		baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+		if name == "" || name == a.localName || baseURL == "" {
 			continue
 		}
-		a.mu.RLock()
-		_, exists := a.peers[name]
-		a.mu.RUnlock()
-		if !exists {
-			_ = a.upsertPeerInternal(p, false, false)
+		p.Name = name
+		p.BaseURL = baseURL
+		desired[name] = p
+	}
+
+	a.mu.RLock()
+	var toUpsert []PeerConfig
+	for name, p := range desired {
+		if old, exists := a.peers[name]; !exists || old.cfg != p {
+			toUpsert = append(toUpsert, p)
 		}
+	}
+	var toRemove []string
+	for name := range a.peers {
+		if _, keep := desired[name]; !keep {
+			toRemove = append(toRemove, name)
+		}
+	}
+	a.mu.RUnlock()
+
+	for _, p := range toUpsert {
+		_ = a.upsertPeerInternal(p, false, false)
+	}
+	removedAny := false
+	for _, name := range toRemove {
+		if removed, _ := a.removePeerInternal(name, false, false); removed {
+			removedAny = true
+		}
+	}
+	if removedAny {
+		a.broadcast(HubEvent{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     a.Snapshot(),
+		})
 	}
 }
 
@@ -254,7 +286,11 @@ func WireClusterStore(
 	getSnap = func() (store.ClusterSnapshot, error) {
 		return st.LoadSnapshot()
 	}
+	var applyMu sync.Mutex
 	applySnap = func(incoming store.ClusterSnapshot) (bool, error) {
+		applyMu.Lock()
+		defer applyMu.Unlock()
+
 		applied, next, err := st.ApplyRemoteSnapshot(incoming)
 		if err != nil || !applied {
 			return applied, err

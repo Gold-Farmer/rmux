@@ -667,3 +667,115 @@ func TestStreamEventMarshalPins(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentPinPersistencePreservesOrder(t *testing.T) {
+	m, err := NewManagerWithPins(50, "", "")
+	if err != nil {
+		t.Fatalf("NewManagerWithPins: %v", err)
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{}, 1)
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		observed [][]PinnedSession
+	)
+	m.SetOnChange(func(section string, value any) {
+		if section != "pins" {
+			return
+		}
+		pins := append([]PinnedSession(nil), value.([]PinnedSession)...)
+		mu.Lock()
+		calls++
+		callNum := calls
+		mu.Unlock()
+
+		if callNum == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		} else {
+			select {
+			case secondEntered <- struct{}{}:
+			default:
+			}
+		}
+
+		mu.Lock()
+		observed = append(observed, pins)
+		mu.Unlock()
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "A"}); err != nil {
+			t.Errorf("PinSession(A): %v", err)
+		}
+	}()
+
+	<-firstEntered
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := m.PinSession(PinnedSession{Node: "hub", Session: "B"}); err != nil {
+			t.Errorf("PinSession(B): %v", err)
+		}
+	}()
+
+	select {
+	case <-secondEntered:
+		t.Fatalf("second onChange ran before first persistence finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+
+	mu.Lock()
+	if len(observed) != 2 || len(observed[0]) != 1 || len(observed[1]) != 2 {
+		t.Fatalf("unexpected persisted pin order: %+v", observed)
+	}
+	if observed[0][0].Session != "A" || observed[1][0].Session != "A" || observed[1][1].Session != "B" {
+		t.Fatalf("unexpected persisted pin contents: %+v", observed)
+	}
+	mu.Unlock()
+
+	// Concurrent burst verifies strictly monotonic persisted lengths.
+	var burstSizes []int
+	m.SetOnChange(func(section string, value any) {
+		if section != "pins" {
+			return
+		}
+		pins := value.([]PinnedSession)
+		mu.Lock()
+		burstSizes = append(burstSizes, len(pins))
+		mu.Unlock()
+	})
+	const extra = 12
+	for i := 0; i < extra; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := m.PinSession(PinnedSession{Node: "hub", Session: fmt.Sprintf("S-%02d", i)}); err != nil {
+				t.Errorf("PinSession(S-%02d): %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(burstSizes) != extra {
+		t.Fatalf("got %d callbacks, want %d", len(burstSizes), extra)
+	}
+	for i, sz := range burstSizes {
+		if sz != 2+i+1 {
+			t.Fatalf("callback[%d] persisted len=%d, want %d (sizes=%v)", i, sz, 2+i+1, burstSizes)
+		}
+	}
+}

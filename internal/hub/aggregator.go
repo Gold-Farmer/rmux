@@ -139,6 +139,7 @@ type Aggregator struct {
 	collector            *sysinfo.Collector
 
 	mu               sync.RWMutex
+	persistMu        sync.Mutex
 	localLLMEnabled  bool
 	peers            map[string]*peerRuntime
 	subs             map[chan HubEvent]struct{}
@@ -394,6 +395,11 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 		return fmt.Errorf("invalid peer base_url %q", cfg.BaseURL)
 	}
 
+	if notifyChange {
+		a.persistMu.Lock()
+		defer a.persistMu.Unlock()
+	}
+
 	a.mu.Lock()
 	if old, exists := a.peers[cfg.Name]; exists {
 		if old.cfg == cfg && old.connected {
@@ -441,31 +447,46 @@ func (a *Aggregator) upsertPeerInternal(cfg PeerConfig, persist bool, notifyChan
 
 // RemovePeer disconnects and removes a remote rtd peer.
 func (a *Aggregator) RemovePeer(name string) error {
+	_, err := a.removePeerInternal(name, true, true)
+	return err
+}
+
+func (a *Aggregator) removePeerInternal(name string, persist bool, notifyChange bool) (bool, error) {
+	if notifyChange {
+		a.persistMu.Lock()
+	}
 	a.mu.Lock()
+	removed := false
 	if old, exists := a.peers[name]; exists {
 		if old.cancel != nil {
 			old.cancel()
 		}
 		delete(a.peers, name)
+		removed = true
 	}
-	err := a.persistPeersLocked()
+	var err error
+	if persist {
+		err = a.persistPeersLocked()
+	}
 	cb := a.onPeersChange
 	var peerSnap []PeerConfig
-	if err == nil && cb != nil {
+	if notifyChange && err == nil && cb != nil {
 		peerSnap = a.exportPeerConfigsLocked()
 	}
 	a.mu.Unlock()
 
-	if err == nil && cb != nil {
-		cb(peerSnap)
+	if notifyChange {
+		if err == nil && cb != nil {
+			cb(peerSnap)
+		}
+		a.persistMu.Unlock()
+		a.broadcast(HubEvent{
+			Type:      "snapshot",
+			Timestamp: time.Now(),
+			Panes:     a.Snapshot(),
+		})
 	}
-
-	a.broadcast(HubEvent{
-		Type:      "snapshot",
-		Timestamp: time.Now(),
-		Panes:     a.Snapshot(),
-	})
-	return err
+	return removed, err
 }
 
 func (a *Aggregator) persistPeersLocked() error {

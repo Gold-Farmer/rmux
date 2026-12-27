@@ -113,6 +113,7 @@ type Manager struct {
 	pinsFile   string
 
 	mu          sync.RWMutex
+	persistMu   sync.Mutex
 	cfg         Config
 	ignoreRe    *regexp.Regexp
 	onlyRe      *regexp.Regexp
@@ -214,29 +215,50 @@ func NewManagerWithPins(maxHistory int, configFile, pinsFile string) (*Manager, 
 		}
 	}
 	if pinsFile != "" {
-		if data, err := os.ReadFile(pinsFile); err == nil && len(data) > 0 {
-			var loaded []PinnedSession
-			if err := json.Unmarshal(data, &loaded); err != nil {
-				return nil, fmt.Errorf("parse pins file %s: %w", pinsFile, err)
-			}
-			seen := make(map[string]struct{}, len(loaded))
-			for _, p := range loaded {
-				np, ok := normalizePin(p)
-				if !ok {
-					continue
-				}
-				k := pinKey(np.Node, np.Socket, np.Session)
-				if _, dup := seen[k]; dup {
-					continue
-				}
-				seen[k] = struct{}{}
-				m.pins = append(m.pins, np)
-			}
-		} else if err != nil && !os.IsNotExist(err) {
+		loaded, err := LoadPinsFile(pinsFile)
+		if err != nil {
 			return nil, err
 		}
+		m.pins = loaded
 	}
 	return m, nil
+}
+
+// LoadPinsFile reads, normalizes, and deduplicates pinned sessions from a JSON file.
+// Missing or empty files return (nil, nil).
+func LoadPinsFile(pinsFile string) ([]PinnedSession, error) {
+	if pinsFile == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(pinsFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var loaded []PinnedSession
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return nil, fmt.Errorf("parse pins file %s: %w", pinsFile, err)
+	}
+	seen := make(map[string]struct{}, len(loaded))
+	var pins []PinnedSession
+	for _, p := range loaded {
+		np, ok := normalizePin(p)
+		if !ok {
+			continue
+		}
+		k := pinKey(np.Node, np.Socket, np.Session)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		pins = append(pins, np)
+	}
+	return pins, nil
 }
 
 func normalizePin(p PinnedSession) (PinnedSession, bool) {
@@ -294,6 +316,9 @@ func (m *Manager) PinSession(p PinnedSession) ([]PinnedSession, error) {
 	}
 	key := pinKey(np.Node, np.Socket, np.Session)
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
 	for _, existing := range m.pins {
 		if pinKey(existing.Node, existing.Socket, existing.Session) == key {
@@ -332,6 +357,9 @@ func (m *Manager) UnpinSession(node, socket, session string) ([]PinnedSession, e
 		return nil, fmt.Errorf("session name is required")
 	}
 	key := pinKey(node, socket, session)
+
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 
 	m.mu.Lock()
 	idx := -1
@@ -402,6 +430,11 @@ func (m *Manager) applyConfig(cfg Config, persist bool) error {
 		}
 	}
 
+	if persist {
+		m.persistMu.Lock()
+		defer m.persistMu.Unlock()
+	}
+
 	m.mu.Lock()
 	if persist && m.configFile != "" {
 		data, err := json.MarshalIndent(cfg, "", "  ")
@@ -445,6 +478,9 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 	if a.ID == "" {
 		a.ID = newAlertID()
 	}
+
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 
 	m.mu.Lock()
 	// Filter by kind toggle
@@ -552,6 +588,8 @@ func (m *Manager) listLocked(unreadOnly bool, limit int) ([]Alert, int) {
 
 func (m *Manager) Ack(id string) bool {
 	now := time.Now()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.Lock()
 	found := false
 	for i := range m.alerts {
@@ -587,6 +625,8 @@ func (m *Manager) Ack(id string) bool {
 // AckAll marks all alerts (or only alerts for paneID if non-empty) as acknowledged.
 func (m *Manager) AckAll(paneID string) int {
 	now := time.Now()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.Lock()
 	count := 0
 	for i := range m.alerts {
@@ -623,6 +663,8 @@ func (m *Manager) AckAll(paneID string) int {
 }
 
 func (m *Manager) Clear() {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mu.Lock()
 	m.alerts = nil
 	cb := m.onChange

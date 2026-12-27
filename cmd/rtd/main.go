@@ -70,6 +70,15 @@ func main() {
 	}
 	defer clusterDB.Close()
 
+	if cfg.PinsFile == "" {
+		legacyPins := config.DefaultPinsFile()
+		if migrated, err := migrateLegacyPins(clusterDB, legacyPins, host); err != nil {
+			log.Printf("[rtd] warning: migrate legacy pins from %s failed: %v", legacyPins, err)
+		} else if migrated {
+			log.Printf("[rtd] migrated legacy pins from %s into %s", legacyPins, clusterDB.Path())
+		}
+	}
+
 	var llm *detector.LLMClassifier
 	if cfg.LLMEnabled() {
 		llm = detector.NewLLMClassifier(cfg.LLMEndpoint, cfg.LLMAPIKey, cfg.LLMModel, cfg.LLMTimeout)
@@ -242,4 +251,28 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+}
+
+func migrateLegacyPins(st *store.Store, legacyPinsPath, originNode string) (bool, error) {
+	if st == nil || legacyPinsPath == "" {
+		return false, nil
+	}
+	snap, err := st.LoadSnapshot()
+	if err != nil {
+		return false, err
+	}
+	if snap.Version > 0 {
+		return false, nil
+	}
+	pins, err := notify.LoadPinsFile(legacyPinsPath)
+	if err != nil {
+		return false, err
+	}
+	if len(pins) == 0 {
+		return false, nil
+	}
+	if _, err := st.SaveSection(store.SectionPins, pins, originNode); err != nil {
+		return false, err
+	}
+	return true, nil
 }

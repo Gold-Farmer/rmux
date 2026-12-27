@@ -168,6 +168,14 @@ func defaultDBFile() string {
 	return ""
 }
 
+// DefaultPinsFile returns the previous default path where rtd saved pinned sessions.
+func DefaultPinsFile() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "rtd", "pins.json")
+	}
+	return ""
+}
+
 func generateToken(numBytes int) string {
 	b := make([]byte, numBytes)
 	if _, err := rand.Read(b); err != nil {
