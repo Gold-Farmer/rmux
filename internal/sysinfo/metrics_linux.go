@@ -4,6 +4,7 @@ package sysinfo
 
 import (
 	"bufio"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -268,22 +269,27 @@ func unescapeMountPath(p string) string {
 	return r.Replace(p)
 }
 
-func readLinuxDisks() []DiskMetric {
-	f, err := os.Open("/proc/mounts")
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
+type linuxMountCandidate struct {
+	device     string
+	mountPoint string
+	fsType     string
+}
 
+func isLinuxDataMountSource(dev, fsType string) bool {
+	if dev == "" || dev == "none" {
+		return false
+	}
+	if strings.HasPrefix(dev, "/") || strings.Contains(dev, ":") {
+		return true
+	}
+	return fsType == "zfs"
+}
+
+func parseLinuxMountCandidates(r io.Reader) []linuxMountCandidate {
 	// Deduplicate by device, keeping the shortest mount point (avoid double-counting bind mounts).
-	type candidate struct {
-		device     string
-		mountPoint string
-		fsType     string
-	}
-	byDev := make(map[string]candidate)
+	byDev := make(map[string]linuxMountCandidate)
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 3 {
@@ -292,19 +298,40 @@ func readLinuxDisks() []DiskMetric {
 		dev := fields[0]
 		mp := unescapeMountPath(fields[1])
 		fsType := fields[2]
-		if linuxPseudoFS[fsType] || isIgnoredLinuxMount(mp) {
-			continue
-		}
-		if !strings.HasPrefix(dev, "/") && !strings.Contains(dev, ":") {
+		if linuxPseudoFS[fsType] || isIgnoredLinuxMount(mp) || !isLinuxDataMountSource(dev, fsType) {
 			continue
 		}
 		if prev, exists := byDev[dev]; !exists || len(mp) < len(prev.mountPoint) {
-			byDev[dev] = candidate{device: dev, mountPoint: mp, fsType: fsType}
+			byDev[dev] = linuxMountCandidate{device: dev, mountPoint: mp, fsType: fsType}
 		}
 	}
 
-	out := make([]DiskMetric, 0, len(byDev))
+	out := make([]linuxMountCandidate, 0, len(byDev))
 	for _, c := range byDev {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].mountPoint == "/" {
+			return true
+		}
+		if out[j].mountPoint == "/" {
+			return false
+		}
+		return out[i].mountPoint < out[j].mountPoint
+	})
+	return out
+}
+
+func readLinuxDisks() []DiskMetric {
+	f, err := os.Open("/proc/mounts")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	candidates := parseLinuxMountCandidates(f)
+	out := make([]DiskMetric, 0, len(candidates))
+	for _, c := range candidates {
 		var st syscall.Statfs_t
 		if err := syscall.Statfs(c.mountPoint, &st); err != nil || st.Blocks == 0 {
 			continue
