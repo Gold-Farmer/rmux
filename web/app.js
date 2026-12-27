@@ -2667,12 +2667,23 @@
     const gen = ++newSessionModalGen;
     newSessionNodeTouched = false;
 
-    // Immediately populate from panes we already know
+    // Immediately populate from panes we already know, and ensure the clicked
+    // peer is present even when it has no active panes.
     const knownPeers = [];
     for (const p of hubNode.panes || []) {
       if (p.node && p.node !== hubNode.hostname) {
         knownPeers.push({ name: p.node, connected: true });
       }
+    }
+    const cachedNodes = state.hubNodesCache && Array.isArray(state.hubNodesCache[hubNode.id])
+      ? state.hubNodesCache[hubNode.id]
+      : [];
+    const defaultPeerInfo = cachedNodes.find((n) => n && n.name === defaultPeer);
+    if (defaultPeer && defaultPeer !== hubNode.hostname && !knownPeers.some((p) => p.name === defaultPeer)) {
+      knownPeers.push({
+        name: defaultPeer,
+        connected: defaultPeerInfo ? !!defaultPeerInfo.connected : true,
+      });
     }
     if (els.newSessNode) els.newSessNode.value = "";
     renderNewSessionNodeOptions(hubNode, knownPeers, defaultPeer, { preserveSelection: false });
@@ -2683,7 +2694,14 @@
     try {
       const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
       if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden") || !isNodeActive(hubNode)) return;
-      renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer, { preserveSelection: true });
+      const refreshedPeers = Array.isArray(data.peers) ? data.peers.slice() : [];
+      if (defaultPeer && defaultPeer !== hubNode.hostname && !newSessionPeerTouched && !refreshedPeers.some((p) => p && p.name === defaultPeer)) {
+        refreshedPeers.push({
+          name: defaultPeer,
+          connected: defaultPeerInfo ? !!defaultPeerInfo.connected : true,
+        });
+      }
+      renderNewSessionNodeOptions(hubNode, refreshedPeers, defaultPeer, { preserveSelection: true });
     } catch (_) {}
   }
 

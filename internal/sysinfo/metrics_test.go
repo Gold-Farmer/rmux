@@ -67,12 +67,52 @@ utun3      1280  <Link#18>                         2000     0    1000000     150
 	}
 
 	dfOut := `Filesystem   1024-blocks      Used Available Capacity  Mounted on
-/dev/disk3s1s1 971350180  15000000 400000000     4%    /
+/dev/disk3s1s1 971350180  15000000 350000000     5%    /
 devfs                200       200         0   100%    /dev
+/dev/disk3s6   971350180   2097152 350000000     1%    /System/Volumes/VM
+/dev/disk3s5   971350180 600000000 350000000    64%    /System/Volumes/Data
+map auto_home          0         0         0   100%    /System/Volumes/Data/home
 /dev/disk4s1  3900000000 100000000 3800000000    3%    /Volumes/External SSD
 `
 	disks := parseDarwinDF(dfOut)
-	if len(disks) != 2 || disks[0].MountPoint != "/" || disks[1].MountPoint != "/Volumes/External SSD" {
-		t.Fatalf("parseDarwinDF = %+v, want 2 volumes (/ and /Volumes/External SSD)", disks)
+	if len(disks) != 3 ||
+		disks[0].MountPoint != "/" ||
+		disks[1].MountPoint != "/System/Volumes/Data" ||
+		disks[2].MountPoint != "/Volumes/External SSD" {
+		t.Fatalf("parseDarwinDF = %+v, want 3 volumes (/, /System/Volumes/Data, /Volumes/External SSD)", disks)
+	}
+	if disks[1].Percent != 63.2 {
+		t.Fatalf("data volume percent = %v, want 63.2", disks[1].Percent)
+	}
+
+	// Shared APFS container capacity (disk3s1s1 + disk3s5) must be counted once in aggregate totals.
+	aggPath, aggTotal, aggUsed, aggPct := aggregateDarwinDisks(disks)
+	wantAggTotal := uint64(971350180+3900000000) * 1024
+	wantAggUsed := uint64(15000000+600000000+100000000) * 1024
+	if aggPath != "/" || aggTotal != wantAggTotal || aggUsed != wantAggUsed || aggPct != 14.7 {
+		t.Fatalf("aggregateDarwinDisks = (%q, %d, %d, %v), want (\"/\", %d, %d, 14.7)",
+			aggPath, aggTotal, aggUsed, aggPct, wantAggTotal, wantAggUsed)
+	}
+
+	// Only System + Data volumes on same APFS container: aggregate should not halve usage.
+	_, apfsTotal, apfsUsed, apfsPct := aggregateDarwinDisks(disks[:2])
+	wantAPFSTotal := uint64(971350180) * 1024
+	wantAPFSUsed := uint64(15000000+600000000) * 1024
+	if apfsTotal != wantAPFSTotal || apfsUsed != wantAPFSUsed || apfsPct != 63.3 {
+		t.Fatalf("aggregateDarwinDisks(System+Data) = (%d, %d, %v), want (%d, %d, 63.3)",
+			apfsTotal, apfsUsed, apfsPct, wantAPFSTotal, wantAPFSUsed)
+	}
+
+	// Sibling partitions on the same disk with different sizes stay additive, while
+	// APFS used sum is capped at the container total.
+	_, mixedTotal, mixedUsed, mixedPct := aggregateDarwinDisks([]DiskMetric{
+		{Device: "/dev/disk3s1s1", MountPoint: "/", TotalBytes: 1000, UsedBytes: 400},
+		{Device: "/dev/disk3s5", MountPoint: "/System/Volumes/Data", TotalBytes: 1000, UsedBytes: 800},
+		{Device: "/dev/disk4s1", MountPoint: "/Volumes/Part1", TotalBytes: 500, UsedBytes: 100},
+		{Device: "/dev/disk4s2", MountPoint: "/Volumes/Part2", TotalBytes: 700, UsedBytes: 200},
+	})
+	if mixedTotal != 2200 || mixedUsed != 1300 || mixedPct != 59.1 {
+		t.Fatalf("aggregateDarwinDisks(mixed) = (%d, %d, %v), want (2200, 1300, 59.1)",
+			mixedTotal, mixedUsed, mixedPct)
 	}
 }

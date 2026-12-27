@@ -50,21 +50,15 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 		}
 	}
 
-	// Disks via `df -kP` (covers "/" and "/Volumes/*"), fallback to statfs("/")
+	// Disks via `df -kP` (covers "/", "/System/Volumes/Data", and "/Volumes/*"), fallback to statfs("/")
 	if out, err := runCmdQuick(500*time.Millisecond, "df", "-kP"); err == nil {
 		if disks := parseDarwinDF(out); len(disks) > 0 {
 			m.Disks = disks
-			var aggTotal, aggUsed uint64
-			for _, d := range disks {
-				aggTotal += d.TotalBytes
-				aggUsed += d.UsedBytes
-			}
-			m.DiskPath = disks[0].MountPoint
+			aggPath, aggTotal, aggUsed, aggPct := aggregateDarwinDisks(disks)
+			m.DiskPath = aggPath
 			m.DiskTotalBytes = aggTotal
 			m.DiskUsedBytes = aggUsed
-			if aggTotal > 0 {
-				m.DiskPercent = clampPct(float64(aggUsed) / float64(aggTotal) * 100.0)
-			}
+			m.DiskPercent = aggPct
 		}
 	}
 	if len(m.Disks) == 0 {

@@ -185,7 +185,7 @@ func parseDarwinNetstat(out string) (rx, tx uint64, ok bool) {
 }
 
 // parseDarwinDF parses `df -kP` output on macOS, returning real mounted volumes
-// (keeping "/" and "/Volumes/*", deduplicating by device).
+// (keeping "/", "/System/Volumes/Data", and "/Volumes/*", deduplicating by device).
 func parseDarwinDF(out string) []DiskMetric {
 	lines := strings.Split(out, "\n")
 	if len(lines) < 2 {
@@ -208,7 +208,7 @@ func parseDarwinDF(out string) []DiskMetric {
 		}
 		// Mount point may contain spaces (everything from column 5 onward).
 		mp := strings.Join(fields[5:], " ")
-		if mp != "/" && !strings.HasPrefix(mp, "/Volumes/") {
+		if mp != "/" && mp != "/System/Volumes/Data" && !strings.HasPrefix(mp, "/Volumes/") {
 			continue
 		}
 		if _, dup := seenDev[dev]; dup {
@@ -237,13 +237,92 @@ func parseDarwinDF(out string) []DiskMetric {
 		})
 	}
 	sort.Slice(disks, func(i, j int) bool {
-		if disks[i].MountPoint == "/" {
-			return true
+		rank := func(mp string) int {
+			switch mp {
+			case "/":
+				return 0
+			case "/System/Volumes/Data":
+				return 1
+			default:
+				return 2
+			}
 		}
-		if disks[j].MountPoint == "/" {
-			return false
+		ri, rj := rank(disks[i].MountPoint), rank(disks[j].MountPoint)
+		if ri != rj {
+			return ri < rj
 		}
 		return disks[i].MountPoint < disks[j].MountPoint
 	})
 	return disks
+}
+
+// darwinAPFSContainer returns the base disk device (e.g. "/dev/disk3" for
+// "/dev/disk3s1s1" or "/dev/disk3s5") so sibling APFS volumes sharing one
+// container capacity are not double-counted in aggregate totals.
+func darwinAPFSContainer(dev string) (string, bool) {
+	if !strings.HasPrefix(dev, "/dev/disk") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(dev, "/dev/disk")
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(rest) || rest[i] != 's' {
+		return "", false
+	}
+	return "/dev/disk" + rest[:i], true
+}
+
+// aggregateDarwinDisks combines per-volume metrics into host aggregate disk
+// stats without double-counting shared APFS container capacity (such as "/"
+// and "/System/Volumes/Data" on macOS).
+func aggregateDarwinDisks(disks []DiskMetric) (path string, totalBytes, usedBytes uint64, percent float64) {
+	if len(disks) == 0 {
+		return "", 0, 0, 0
+	}
+	type containerKey struct {
+		base  string
+		total uint64
+	}
+	type containerAgg struct {
+		total uint64
+		used  uint64
+	}
+	containers := make(map[containerKey]*containerAgg)
+	var order []containerKey
+	var standaloneTotal, standaloneUsed uint64
+
+	for _, d := range disks {
+		if base, ok := darwinAPFSContainer(d.Device); ok && d.TotalBytes > 0 {
+			key := containerKey{base: base, total: d.TotalBytes}
+			agg, exists := containers[key]
+			if !exists {
+				agg = &containerAgg{total: d.TotalBytes}
+				containers[key] = agg
+				order = append(order, key)
+			}
+			if d.UsedBytes > agg.total-agg.used {
+				agg.used = agg.total
+			} else {
+				agg.used += d.UsedBytes
+			}
+			continue
+		}
+		standaloneTotal += d.TotalBytes
+		standaloneUsed += d.UsedBytes
+	}
+
+	totalBytes = standaloneTotal
+	usedBytes = standaloneUsed
+	for _, key := range order {
+		agg := containers[key]
+		totalBytes += agg.total
+		usedBytes += agg.used
+	}
+	path = disks[0].MountPoint
+	if totalBytes > 0 {
+		percent = clampPct(float64(usedBytes) / float64(totalBytes) * 100.0)
+	}
+	return path, totalBytes, usedBytes, percent
 }
