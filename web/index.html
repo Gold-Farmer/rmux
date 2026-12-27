@@ -27,7 +27,7 @@
         <div class="header-actions">
           <button id="btn-cmdk" class="icon-btn" title="快捷跳转 (Ctrl/Cmd + K)">⌘</button>
           <button id="btn-rules" class="icon-btn" title="过滤与自动处理规则">🛡️</button>
-          <button id="btn-notify" class="icon-btn" title="开启需干预桌面提醒">🔔</button>
+          <button id="btn-notify" class="icon-btn badge-btn" title="提醒中心与提醒规则">🔔<span id="alert-badge" class="alert-badge hidden">0</span></button>
           <button id="btn-new-session" class="icon-btn" title="新建 tmux 会话">＋</button>
           <button id="btn-settings" class="icon-btn" title="多主机节点与 Token 设置">⚙️</button>
         </div>
@@ -121,17 +121,33 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <!-- Auth / Multi-Host Modal -->
+  <!-- Auth / Hub Peers Modal -->
   <div id="auth-modal" class="modal hidden">
     <div class="modal-card modal-wide">
-      <h3>连接与多主机节点管理</h3>
-      <p>支持同时接入多台远程机器的 <code>rtd</code>，统一聚合「需干预」终端。</p>
+      <h3>Hub 连接与远程机器汇总</h3>
+      <p>将多台机器的 <code>rtd</code> 汇总到当前中心节点，Web / iPad / macOS 只需连这一台。</p>
+
+      <label>服务端已汇总的远程机器 (<code>/api/peers</code>)</label>
+      <div id="hub-peers-list" class="nodes-list"></div>
+      <form id="hub-peer-form" class="rule-form">
+        <div class="form-row">
+          <input id="peer-name-input" type="text" placeholder="节点名 (例如: gpu1)" required />
+          <input id="peer-url-input" type="text" placeholder="http://100.64.0.2:7681" required />
+        </div>
+        <div class="form-row" style="margin-top:6px">
+          <input id="peer-token-input" type="password" placeholder="远端 rtd Token" required />
+          <button type="submit" class="btn-primary">添加到 Hub 汇总</button>
+        </div>
+      </form>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+      <label>当前客户端直连的 Hub 地址与 Token</label>
       <div id="nodes-list" class="nodes-list"></div>
       <form id="auth-form">
-        <label>节点地址 (留空默认当前站点)</label>
-        <input id="node-url-input" type="text" placeholder="例如: http://100.64.0.2:7681" />
-        <label>Auth Token</label>
-        <input id="token-input" type="password" placeholder="粘贴 Bearer Token" required />
+        <div class="form-row">
+          <input id="node-url-input" type="text" placeholder="留空默认当前站点" />
+          <input id="token-input" type="password" placeholder="Hub Auth Token" required />
+        </div>
         <div class="modal-actions">
           <button type="button" id="btn-close-auth" class="btn-secondary">关闭</button>
           <button type="submit" class="btn-primary">保存并连接</button>
@@ -194,6 +210,30 @@
     <div class="modal-card modal-cmdk">
       <input id="cmdk-input" type="text" placeholder="输入主机、会话名或命令快速跳转 (↑↓ 选择，Enter 打开，Esc 关闭)..." autocomplete="off" />
       <div id="cmdk-results" class="cmdk-results"></div>
+    </div>
+  </div>
+
+  <!-- Alerts Center Modal (independent /api/alerts + /ws/alerts) -->
+  <div id="alerts-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">提醒中心 (<code>/api/alerts</code>)</h3>
+        <div style="display:flex;gap:6px">
+          <button id="btn-browser-notify" class="small-btn">桌面推送: 关</button>
+          <button id="btn-ack-all" class="small-btn">全部已读</button>
+          <button id="btn-clear-alerts" class="small-btn danger">清空</button>
+        </div>
+      </div>
+      <div class="alert-config-bar">
+        <label class="inline-check"><input id="cfg-new-text" type="checkbox" checked /> 有新文本即提醒</label>
+        <label class="inline-check"><input id="cfg-attention" type="checkbox" checked /> 需干预提醒</label>
+        <label class="inline-check">冷却(秒) <input id="cfg-cooldown" type="number" min="0" max="3600" value="5" style="width:64px" /></label>
+        <button id="btn-save-alert-cfg" class="small-btn">保存规则</button>
+      </div>
+      <div id="alerts-list" class="alerts-list"></div>
+      <div class="modal-actions">
+        <button type="button" id="btn-close-alerts" class="btn-secondary">关闭</button>
+      </div>
     </div>
   </div>
 
