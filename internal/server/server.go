@@ -573,7 +573,7 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(50)
+	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{
@@ -621,7 +621,7 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(50)
+	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
 
 	initEv := notify.StreamEvent{

@@ -253,13 +253,16 @@ func (m *Manager) Publish(a Alert) (Alert, bool) {
 func (m *Manager) List(unreadOnly bool, limit int) ([]Alert, int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
 	return m.listLocked(unreadOnly, limit)
 }
 
 func (m *Manager) listLocked(unreadOnly bool, limit int) ([]Alert, int) {
 	unread := m.unreadCountLocked()
 	if limit <= 0 || limit > m.maxHistory {
-		limit = 50
+		limit = m.maxHistory
 	}
 	out := make([]Alert, 0, min(limit, len(m.alerts)))
 	for _, a := range m.alerts {

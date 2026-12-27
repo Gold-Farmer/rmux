@@ -288,3 +288,49 @@ func TestBroadcastOverflowClosesSlowSubscriber(t *testing.T) {
 	// Subsequent publishes must also remain safe.
 	m.Publish(Alert{ID: "after-ov", Kind: KindAutoHandled, PaneID: "%1", SessionName: "agent", Body: "ok"})
 }
+
+func TestSubscribeWithSnapshotReturnsFullRetainedHistory(t *testing.T) {
+	m, err := NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.CooldownSeconds = 0
+	cfg.MinNewChars = 1
+	if err := m.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	const total = 120
+	for i := 0; i < total; i++ {
+		m.Publish(Alert{
+			ID:          fmt.Sprintf("hist-%03d", i),
+			Kind:        KindAutoHandled,
+			PaneID:      "%1",
+			SessionName: "agent",
+			Body:        "entry",
+		})
+	}
+
+	snap, unread, _, _, unsub := m.SubscribeWithSnapshot(0)
+	defer unsub()
+	if unread != total {
+		t.Fatalf("unread = %d, want %d", unread, total)
+	}
+	if len(snap) != total {
+		t.Fatalf("SubscribeWithSnapshot(0) returned %d alerts, want %d", len(snap), total)
+	}
+	if snap[0].ID != "hist-119" || snap[total-1].ID != "hist-000" {
+		t.Fatalf("unexpected history bounds: first=%s last=%s", snap[0].ID, snap[total-1].ID)
+	}
+
+	// Verify default List(false, 0) preserves its 50-item default while explicit high limit caps at maxHistory.
+	defList, defUnread := m.List(false, 0)
+	if defUnread != total || len(defList) != 50 {
+		t.Fatalf("List(false, 0) = (len=%d, unread=%d), want (50, %d)", len(defList), defUnread, total)
+	}
+	highList, _ := m.List(false, 999)
+	if len(highList) != total {
+		t.Fatalf("List(false, 999) len = %d, want %d", len(highList), total)
+	}
+}

@@ -600,7 +600,7 @@
           if (activeNode() === node) syncAlertConfigUI();
         }
         if (ev.type === "init") {
-          node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice(0, 200) : [];
+          node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
           renderAlertsList();
         } else if (ev.type === "alert" && ev.alert) {
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
