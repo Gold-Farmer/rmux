@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -542,5 +544,59 @@ func TestUpsertPeerUnchangedDoesNotLeakContext(t *testing.T) {
 	}
 	if origCtx.Err() != nil {
 		t.Fatalf("unchanged UpsertPeer canceled existing peer context: %v", origCtx.Err())
+	}
+}
+
+func TestUpsertPeerUnchangedPersistsWhenRequested(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc := &trackingContext{Context: baseCtx}
+
+	peersFile := filepath.Join(t.TempDir(), "peers.json")
+	agg := NewAggregator("node-a", nil, peersFile, nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.ctx = tc
+
+	cfg := PeerConfig{Name: "node-b", BaseURL: "http://127.0.0.1:7681", Token: "tok"}
+	origCtx, origCancel := context.WithCancel(baseCtx)
+	defer origCancel()
+	origRT := &peerRuntime{
+		cfg:       cfg,
+		cancel:    origCancel,
+		connected: true,
+	}
+	agg.peers[cfg.Name] = origRT
+
+	beforeDone := tc.doneCalls.Load()
+	if err := agg.UpsertPeer(cfg, false); err != nil {
+		t.Fatalf("UpsertPeer(persist=false): %v", err)
+	}
+	if _, err := os.Stat(peersFile); !os.IsNotExist(err) {
+		t.Fatalf("expected peers file not to be written when persist=false, got err=%v", err)
+	}
+
+	if err := agg.UpsertPeer(cfg, true); err != nil {
+		t.Fatalf("UpsertPeer(persist=true): %v", err)
+	}
+
+	data, err := os.ReadFile(peersFile)
+	if err != nil {
+		t.Fatalf("read peers file: %v", err)
+	}
+	var saved []PeerConfig
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatalf("unmarshal peers file: %v", err)
+	}
+	if len(saved) != 1 || saved[0] != cfg {
+		t.Fatalf("saved peers = %+v, want [%+v]", saved, cfg)
+	}
+	if gotDone := tc.doneCalls.Load(); gotDone != beforeDone {
+		t.Fatalf("unchanged UpsertPeer(persist=true) allocated child contexts: doneCalls before=%d after=%d", beforeDone, gotDone)
+	}
+	if agg.peers[cfg.Name] != origRT {
+		t.Fatalf("unchanged UpsertPeer(persist=true) replaced existing peerRuntime")
+	}
+	if origCtx.Err() != nil {
+		t.Fatalf("unchanged UpsertPeer(persist=true) canceled existing peer context: %v", origCtx.Err())
 	}
 }

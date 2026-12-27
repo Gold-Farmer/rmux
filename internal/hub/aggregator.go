@@ -289,8 +289,12 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 	a.mu.Lock()
 	if old, exists := a.peers[cfg.Name]; exists {
 		if old.cfg == cfg && old.connected {
+			var persistErr error
+			if persist {
+				persistErr = a.persistPeersLocked()
+			}
 			a.mu.Unlock()
-			return nil
+			return persistErr
 		}
 		if old.cancel != nil {
 			old.cancel()
