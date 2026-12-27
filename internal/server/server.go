@@ -265,6 +265,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mode":        "tmux-control-mode",
 		"tls":         s.cfg.TLSEnabled(),
 		"hostname":    s.hostname,
+		"instance_id": s.hub.InstanceID(),
 		"sockets":     s.activeSockets(),
 		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),

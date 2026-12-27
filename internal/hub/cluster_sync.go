@@ -122,13 +122,60 @@ func (a *Aggregator) exportPeerDirectoryLocked() []PeerConfig {
 	}
 	list := make([]PeerConfig, 0, capHint)
 	for _, rt := range a.peers {
-		list = append(list, rt.cfg)
+		cp := rt.cfg
+		if rt.hostname != "" && sanitizePeerName(rt.hostname) != cp.Name {
+			cp.NodeName = rt.hostname
+		}
+		list = append(list, cp)
 	}
 	if a.selfPeer != nil {
 		list = append(list, *a.selfPeer)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list
+}
+
+func (a *Aggregator) isSelfNodeName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	return trimmed == a.localName || sanitizePeerName(trimmed) == sanitizePeerName(a.localName)
+}
+
+func normalizePeerBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		u.Host = host + ":" + port
+	} else {
+		u.Host = host
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
+}
+
+func samePeerConfig(a, b PeerConfig) bool {
+	return a.Name == b.Name && a.BaseURL == b.BaseURL && a.Token == b.Token
+}
+
+func (a *Aggregator) isSelfPeerConfigLocked(p PeerConfig) bool {
+	if a.isSelfNodeName(p.Name) || a.isSelfNodeName(p.NodeName) {
+		return true
+	}
+	if a.selfPeer != nil && normalizePeerBaseURL(p.BaseURL) == normalizePeerBaseURL(a.selfPeer.BaseURL) {
+		return true
+	}
+	return false
 }
 
 func (a *Aggregator) exportRemovedPeersLocked() []string {
@@ -154,8 +201,9 @@ func (a *Aggregator) ApplyPeerDirectory(peers []PeerConfig, removed []string, ha
 }
 
 func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, hasRemoved bool, strictRemove bool) {
-	desired := make(map[string]PeerConfig, len(peers))
+	a.mu.Lock()
 	var selfCandidate *PeerConfig
+	desired := make(map[string]PeerConfig, len(peers))
 	for _, p := range peers {
 		name := sanitizePeerName(p.Name)
 		baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
@@ -164,8 +212,12 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 		}
 		p.Name = name
 		p.BaseURL = baseURL
-		if name == a.localName {
-			cp := p
+		if a.isSelfPeerConfigLocked(p) {
+			cp := PeerConfig{
+				Name:    a.localName,
+				BaseURL: p.BaseURL,
+				Token:   p.Token,
+			}
 			selfCandidate = &cp
 			continue
 		}
@@ -177,7 +229,7 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 		removedSet = make(map[string]struct{}, len(removed))
 		for _, rawName := range removed {
 			name := sanitizePeerName(rawName)
-			if name == "" || name == a.localName {
+			if name == "" || a.isSelfNodeName(name) {
 				continue
 			}
 			if _, keep := desired[name]; keep {
@@ -187,7 +239,6 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 		}
 	}
 
-	a.mu.Lock()
 	if selfCandidate != nil && !a.selfPeerExplicit {
 		a.selfPeer = selfCandidate
 	}
@@ -196,12 +247,20 @@ func (a *Aggregator) reconcilePeerConfigs(peers []PeerConfig, removed []string, 
 	}
 	var toUpsert []PeerConfig
 	for name, p := range desired {
-		if old, exists := a.peers[name]; !exists || old.cfg != p {
+		nodeName := p.NodeName
+		p.NodeName = ""
+		if old, exists := a.peers[name]; !exists || !samePeerConfig(old.cfg, p) {
 			toUpsert = append(toUpsert, p)
+		} else if nodeName != "" && old.hostname == "" {
+			old.hostname = nodeName
 		}
 	}
 	var toRemove []string
-	for name := range a.peers {
+	for name, old := range a.peers {
+		if a.isSelfPeerConfigLocked(old.cfg) || a.isSelfNodeName(old.hostname) {
+			toRemove = append(toRemove, name)
+			continue
+		}
 		if strictRemove {
 			if _, keep := desired[name]; !keep {
 				toRemove = append(toRemove, name)

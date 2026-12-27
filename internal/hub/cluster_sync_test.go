@@ -1678,3 +1678,83 @@ func TestSetSelfPeerPreservedOverReplicatedDirectory(t *testing.T) {
 		t.Fatalf("fallback selfPeer not learned: %+v", dirC)
 	}
 }
+
+func TestPeerAliasResolvesSelfIdentity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Case 1: Exported peer directory carries resolved NodeName so aliased worker skips itself immediately.
+	hubAgg := NewAggregator("hub", nil, "", nil)
+	hubAgg.peers["gpu1"] = &peerRuntime{
+		cfg:      PeerConfig{Name: "gpu1", BaseURL: "http://10.0.0.5:7681", Token: "tok"},
+		hostname: "worker",
+	}
+	dir := hubAgg.ExportPeerDirectory()
+	if len(dir) != 1 || dir[0].NodeName != "worker" {
+		t.Fatalf("expected exported directory to include NodeName=worker, got %+v", dir)
+	}
+
+	worker1 := NewAggregator("worker", nil, "", nil)
+	worker1.watcher = newFakeLocalWatcher()
+	worker1.ctx = ctx
+	worker1.ApplyPeerDirectory(dir, nil, false)
+	if got := worker1.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("worker1 connected to self alias via NodeName: %+v", got)
+	}
+
+	// Case 2: Explicit selfPeer URL match skips self alias even when NodeName is absent.
+	worker2 := NewAggregator("worker", nil, "", nil)
+	worker2.watcher = newFakeLocalWatcher()
+	worker2.ctx = ctx
+	if err := worker2.SetSelfPeer(PeerConfig{Name: "worker", BaseURL: "HTTP://WORKER.LOCAL:80/"}); err != nil {
+		t.Fatalf("SetSelfPeer: %v", err)
+	}
+	worker2.ApplyPeerDirectory([]PeerConfig{{Name: "gpu1", BaseURL: "http://worker.local", Token: "tok"}}, nil, false)
+	if got := worker2.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("worker2 connected to self alias via BaseURL: %+v", got)
+	}
+
+	// Case 3: Without NodeName or selfPeer, /api/health self-detection aborts before /ws/events and removes alias.
+	var wsHits atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var worker3 *Aggregator
+	selfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostname":    "worker",
+				"instance_id": worker3.InstanceID(),
+			})
+		case "/ws/events":
+			wsHits.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}))
+	defer selfSrv.Close()
+
+	worker3 = NewAggregator("worker", nil, "", nil)
+	worker3.watcher = newFakeLocalWatcher()
+	worker3.ctx = ctx
+	worker3.ApplyPeerDirectory([]PeerConfig{{Name: "gpu1", BaseURL: selfSrv.URL, Token: "tok"}}, nil, false)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(worker3.ExportPeerConfigs()) == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := worker3.ExportPeerConfigs(); len(got) != 0 {
+		t.Fatalf("worker3 retained self alias after /api/health check: %+v", got)
+	}
+	if removed := worker3.ExportRemovedPeers(); len(removed) != 0 {
+		t.Fatalf("self-alias cleanup must not add cluster tombstone, got %+v", removed)
+	}
+	if wsHits.Load() != 0 {
+		t.Fatalf("worker3 opened /ws/events to itself %d times", wsHits.Load())
+	}
+}

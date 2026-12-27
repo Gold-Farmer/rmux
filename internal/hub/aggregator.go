@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,9 +27,10 @@ import (
 
 // PeerConfig configures one remote rtd node to aggregate.
 type PeerConfig struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	Token   string `json:"token,omitempty"`
+	Name     string `json:"name"`
+	BaseURL  string `json:"base_url"`
+	Token    string `json:"token,omitempty"`
+	NodeName string `json:"node_name,omitempty"`
 }
 
 // PeerStatus is the public (token-free) runtime status of a remote peer.
@@ -138,10 +140,13 @@ type localWatcher interface {
 
 const defaultTerminalPingInterval = 25 * time.Second
 
+var errSelfPeer = errors.New("peer endpoint resolves to local node")
+
 // Aggregator combines local watcher panes with any number of remote rtd peers
 // into a single unified view and transparently proxies terminal/API calls.
 type Aggregator struct {
 	localName            string
+	instanceID           string
 	watcher              localWatcher
 	peersFile            string
 	httpClient           *http.Client
@@ -199,8 +204,9 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		lw = watcher
 	}
 	return &Aggregator{
-		localName: localName,
-		watcher:   lw,
+		localName:            localName,
+		instanceID:           newHubEventID(),
+		watcher:              lw,
 		peersFile: peersFile,
 		httpClient: &http.Client{
 			Timeout:   15 * time.Second,
@@ -853,6 +859,11 @@ func (a *Aggregator) fetchPeerMetrics(ctx context.Context, baseURL, token string
 	return m, nil
 }
 
+// InstanceID returns the ephemeral per-process identifier used to detect self-referential peers.
+func (a *Aggregator) InstanceID() string {
+	return a.instanceID
+}
+
 func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 	backoff := 2 * time.Second
 	for {
@@ -860,7 +871,7 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 			return
 		}
 		err := a.connectPeerOnce(ctx, rt)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, errSelfPeer) {
 			return
 		}
 		a.mu.Lock()
@@ -890,6 +901,20 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error {
 	// Fetch health/hostname and LLM capability first
 	if info, err := a.fetchPeerHealth(ctx, rt.cfg); err == nil {
+		if (info.InstanceID != "" && info.InstanceID == a.instanceID) || a.isSelfNodeName(info.Hostname) {
+			log.Printf("[hub] ignoring self-referential peer alias %q (%s -> node %q)", rt.cfg.Name, rt.cfg.BaseURL, info.Hostname)
+			a.mu.Lock()
+			if cur, ok := a.peers[rt.cfg.Name]; ok && cur == rt {
+				delete(a.peers, rt.cfg.Name)
+			}
+			a.mu.Unlock()
+			a.broadcast(HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes:     a.Snapshot(),
+			})
+			return errSelfPeer
+		}
 		a.mu.Lock()
 		if info.Hostname != "" {
 			rt.hostname = info.Hostname
@@ -1058,6 +1083,7 @@ func (a *Aggregator) qualifyPeerPane(peerName string, p detector.PaneState, llmE
 
 type peerHealth struct {
 	Hostname   string `json:"hostname"`
+	InstanceID string `json:"instance_id,omitempty"`
 	LLMEnabled bool   `json:"llm_enabled"`
 }
 

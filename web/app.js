@@ -281,6 +281,7 @@
       alertsWS: null,
       alertsReconnectTimer: null,
       alertsInitialized: false,
+      knownAlertIDs: new Set(),
       alerts: [],
       pins: [],
       pinsStreamEpoch: 0,
@@ -314,6 +315,7 @@
       try { ws.close(); } catch (_) {}
     }
     node.alertsInitialized = false;
+    node.knownAlertIDs = new Set();
     node.alerts = [];
     node.pins = [];
     node.pinsStreamEpoch = (node.pinsStreamEpoch || 0) + 1;
@@ -1083,14 +1085,18 @@
           node.pins = ev.pins.slice();
         }
         if (ev.type === "init") {
+          const wasInitialized = !!node.alertsInitialized;
+          if (!(node.knownAlertIDs instanceof Set)) {
+            node.knownAlertIDs = new Set();
+          }
           node.alertsInitialized = true;
-          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
           node.alerts = Array.isArray(ev.alerts) ? ev.alerts.slice() : [];
-          const activeIds = new Set(
-            node.alerts.filter((a) => !a.acked && a.id).map((a) => a.id)
-          );
-          prunePermissionQueue((q) => q.node === node && (!q.alert.id || !activeIds.has(q.alert.id)));
-          resortPermissionQueue();
+          const newlyAdded = wasInitialized
+            ? node.alerts.filter((a) => a && !a.acked && a.id && !node.knownAlertIDs.has(a.id))
+            : [];
+          for (const a of node.alerts) {
+            if (a && a.id) rememberAlertID(node, a.id);
+          }
           updateAlertBadge();
           renderAlertsList();
           renderAll();
@@ -1098,13 +1104,18 @@
           // Reconcile queue against refreshed history and current pane state in Pinned-first + FIFO order
           reconcilePermissionQueue(node, { fromInit: true });
           resortPermissionQueue();
+          if (wasInitialized) {
+            for (let i = newlyAdded.length - 1; i >= 0; i--) {
+              onLiveAlert(node, newlyAdded[i]);
+            }
+          }
         } else if (ev.type === "pins") {
-          node.pins = Array.isArray(ev.pins) ? ev.pins.slice() : [];
           resortPermissionQueue();
           renderAlertsList();
           renderAll();
           updateActiveHeader();
         } else if (ev.type === "alert" && ev.alert) {
+          if (ev.alert.id) rememberAlertID(node, ev.alert.id);
           if (!ev.alert.id || !node.alerts.some((a) => a.id === ev.alert.id)) {
             node.alerts.unshift(ev.alert);
             if (node.alerts.length > 200) node.alerts.pop();
@@ -1771,6 +1782,21 @@
       case "error": return "异常";
       case "auto_handled": return "自动处理";
       default: return kind;
+    }
+  }
+
+  function rememberAlertID(node, id) {
+    if (!id) return;
+    if (!(node.knownAlertIDs instanceof Set)) {
+      node.knownAlertIDs = new Set();
+    }
+    if (node.knownAlertIDs.has(id)) {
+      node.knownAlertIDs.delete(id);
+    }
+    node.knownAlertIDs.add(id);
+    while (node.knownAlertIDs.size > 2000) {
+      const oldest = node.knownAlertIDs.values().next().value;
+      node.knownAlertIDs.delete(oldest);
     }
   }
 
