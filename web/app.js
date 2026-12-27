@@ -91,6 +91,7 @@
     btnKillSession: document.getElementById("btn-kill-session"),
     quickReplyForm: document.getElementById("quick-reply-form"),
     quickReplyInput: document.getElementById("quick-reply-input"),
+    quickReplyHistory: document.getElementById("quick-reply-history"),
     authModal: document.getElementById("auth-modal"),
     hubPeersList: document.getElementById("hub-peers-list"),
     hubPeerForm: document.getElementById("hub-peer-form"),
@@ -3060,12 +3061,144 @@
     }
   };
 
+  function loadRecentReplies() {
+    try {
+      const arr = JSON.parse(localStorage.getItem("rtd_recent_replies") || "[]");
+      return Array.isArray(arr) ? arr.filter((s) => typeof s === "string" && s.trim() !== "") : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function recordRecentReply(text) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    const prev = loadRecentReplies();
+    const next = [clean, ...prev.filter((s) => s !== clean)].slice(0, 8);
+    try {
+      localStorage.setItem("rtd_recent_replies", JSON.stringify(next));
+    } catch (_) {}
+  }
+
+  let replyHistoryIdx = -1;
+  let replyHistoryMatches = [];
+  let replyHistoryQuery = "";
+
+  function hideQuickReplyHistory() {
+    replyHistoryIdx = -1;
+    replyHistoryMatches = [];
+    replyHistoryQuery = "";
+    if (els.quickReplyHistory) els.quickReplyHistory.classList.add("hidden");
+  }
+
+  function renderQuickReplyHistory() {
+    if (!els.quickReplyHistory) return;
+    const all = loadRecentReplies();
+    const q = replyHistoryQuery.trim().toLowerCase();
+    const matches = q ? all.filter((s) => s.toLowerCase().includes(q)) : all;
+    replyHistoryMatches = matches;
+    if (matches.length === 0) {
+      els.quickReplyHistory.classList.add("hidden");
+      return;
+    }
+    if (replyHistoryIdx >= matches.length) replyHistoryIdx = matches.length - 1;
+
+    els.quickReplyHistory.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "quick-reply-history-head";
+    head.innerHTML = `<span>最近回复（点击填入，或点右侧直接发送）</span>`;
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "quick-reply-clear-btn";
+    clearBtn.textContent = "清空";
+    clearBtn.onmousedown = (ev) => ev.preventDefault();
+    clearBtn.onclick = () => {
+      try { localStorage.removeItem("rtd_recent_replies"); } catch (_) {}
+      hideQuickReplyHistory();
+    };
+    head.appendChild(clearBtn);
+    els.quickReplyHistory.appendChild(head);
+
+    matches.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "quick-reply-hist-item" + (idx === replyHistoryIdx ? " active" : "");
+      row.onmousedown = (ev) => ev.preventDefault();
+      row.onclick = () => {
+        els.quickReplyInput.value = item;
+        els.quickReplyInput.focus();
+        hideQuickReplyHistory();
+      };
+
+      const txt = document.createElement("span");
+      txt.className = "quick-reply-hist-text";
+      txt.textContent = item;
+      txt.title = item;
+      row.appendChild(txt);
+
+      const sendNow = document.createElement("button");
+      sendNow.type = "button";
+      sendNow.className = "quick-reply-hist-send";
+      sendNow.textContent = "发送 ↵";
+      sendNow.onmousedown = (ev) => ev.preventDefault();
+      sendNow.onclick = async (ev) => {
+        ev.stopPropagation();
+        const p = findSelectedPane();
+        if (!p) return;
+        recordRecentReply(item);
+        els.quickReplyInput.value = "";
+        hideQuickReplyHistory();
+        await sendToPane(p._node, p.pane_id, { text: item, enter: true });
+      };
+      row.appendChild(sendNow);
+      els.quickReplyHistory.appendChild(row);
+    });
+
+    els.quickReplyHistory.classList.remove("hidden");
+  }
+
+  if (els.quickReplyInput) {
+    els.quickReplyInput.onfocus = () => {
+      replyHistoryIdx = -1;
+      replyHistoryQuery = els.quickReplyInput.value || "";
+      renderQuickReplyHistory();
+    };
+    els.quickReplyInput.oninput = () => {
+      replyHistoryIdx = -1;
+      replyHistoryQuery = els.quickReplyInput.value || "";
+      renderQuickReplyHistory();
+    };
+    els.quickReplyInput.onblur = () => {
+      setTimeout(() => hideQuickReplyHistory(), 120);
+    };
+    els.quickReplyInput.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!replyHistoryMatches.length) return;
+      if (e.key === "Escape") {
+        hideQuickReplyHistory();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        replyHistoryIdx = replyHistoryIdx <= 0 ? replyHistoryMatches.length - 1 : replyHistoryIdx - 1;
+        els.quickReplyInput.value = replyHistoryMatches[replyHistoryIdx];
+        renderQuickReplyHistory();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        replyHistoryIdx = (replyHistoryIdx + 1) % replyHistoryMatches.length;
+        els.quickReplyInput.value = replyHistoryMatches[replyHistoryIdx];
+        renderQuickReplyHistory();
+      }
+    };
+  }
+
   els.quickReplyForm.onsubmit = async (e) => {
     e.preventDefault();
     const p = findSelectedPane();
     if (!p) return;
     const text = els.quickReplyInput.value;
+    if (text.trim()) {
+      recordRecentReply(text);
+    }
     els.quickReplyInput.value = "";
+    hideQuickReplyHistory();
     await sendToPane(p._node, p.pane_id, { text, enter: true });
   };
 
