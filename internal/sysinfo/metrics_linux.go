@@ -55,17 +55,11 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 	disks := readLinuxDisks()
 	if len(disks) > 0 {
 		m.Disks = disks
-		var aggTotal, aggUsed uint64
-		for _, d := range disks {
-			aggTotal += d.TotalBytes
-			aggUsed += d.UsedBytes
-		}
+		aggTotal, aggUsed, aggPct := aggregateLinuxDisks(disks)
 		m.DiskPath = disks[0].MountPoint
 		m.DiskTotalBytes = aggTotal
 		m.DiskUsedBytes = aggUsed
-		if aggTotal > 0 {
-			m.DiskPercent = clampPercent(float64(aggUsed) / float64(aggTotal) * 100.0)
-		}
+		m.DiskPercent = aggPct
 	} else {
 		var st syscall.Statfs_t
 		if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
@@ -273,6 +267,64 @@ type linuxMountCandidate struct {
 	device     string
 	mountPoint string
 	fsType     string
+}
+
+func zfsPoolName(dev string) string {
+	dev = strings.TrimSpace(dev)
+	if dev == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(dev, '/'); idx >= 0 {
+		return dev[:idx]
+	}
+	return dev
+}
+
+// aggregateLinuxDisks combines per-mount metrics into host aggregate disk stats.
+// Mounted ZFS datasets from the same pool share available pool space, so pool
+// capacity is derived once as sum(used) + max(avail) rather than summing each
+// dataset's reported total capacity.
+func aggregateLinuxDisks(disks []DiskMetric) (total, used uint64, pct float64) {
+	type zfsPoolAgg struct {
+		used     uint64
+		maxAvail uint64
+	}
+	pools := make(map[string]*zfsPoolAgg)
+	var poolOrder []string
+
+	for _, d := range disks {
+		if strings.EqualFold(d.FSType, "zfs") {
+			if pool := zfsPoolName(d.Device); pool != "" {
+				pa, exists := pools[pool]
+				if !exists {
+					pa = &zfsPoolAgg{}
+					pools[pool] = pa
+					poolOrder = append(poolOrder, pool)
+				}
+				pa.used += d.UsedBytes
+				var avail uint64
+				if d.TotalBytes > d.UsedBytes {
+					avail = d.TotalBytes - d.UsedBytes
+				}
+				if avail > pa.maxAvail {
+					pa.maxAvail = avail
+				}
+				continue
+			}
+		}
+		total += d.TotalBytes
+		used += d.UsedBytes
+	}
+
+	for _, pool := range poolOrder {
+		pa := pools[pool]
+		used += pa.used
+		total += pa.used + pa.maxAvail
+	}
+	if total > 0 {
+		pct = clampPercent(float64(used) / float64(total) * 100.0)
+	}
+	return total, used, pct
 }
 
 func isLinuxDataMountSource(dev, fsType string) bool {

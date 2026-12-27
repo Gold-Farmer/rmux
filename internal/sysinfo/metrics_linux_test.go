@@ -65,3 +65,45 @@ func TestParseLinuxMountCandidatesIncludesZFS(t *testing.T) {
 		t.Fatalf("expected none zfs source to be rejected")
 	}
 }
+
+func TestAggregateLinuxDisksSharedZFSPool(t *testing.T) {
+	// Single ZFS dataset + ext4 root
+	total, used, pct := aggregateLinuxDisks([]DiskMetric{
+		{Device: "/dev/sda1", MountPoint: "/", FSType: "ext4", TotalBytes: 200, UsedBytes: 50},
+		{Device: "tank/data", MountPoint: "/data", FSType: "zfs", TotalBytes: 700, UsedBytes: 400},
+	})
+	if total != 900 || used != 450 || pct != 50.0 {
+		t.Fatalf("single ZFS + ext4 = (%d, %d, %v), want (900, 450, 50.0)", total, used, pct)
+	}
+
+	// Two quota-free datasets sharing 300 GB free space in pool "tank":
+	// total must be 400 + 300 + 300 = 1000 (not 700 + 600 = 1300).
+	total, used, pct = aggregateLinuxDisks([]DiskMetric{
+		{Device: "tank/a", MountPoint: "/a", FSType: "zfs", TotalBytes: 700, UsedBytes: 400},
+		{Device: "tank/b", MountPoint: "/b", FSType: "zfs", TotalBytes: 600, UsedBytes: 300},
+	})
+	if total != 1000 || used != 700 || pct != 70.0 {
+		t.Fatalf("shared ZFS pool = (%d, %d, %v), want (1000, 700, 70.0)", total, used, pct)
+	}
+
+	// Two distinct ZFS pools remain additive.
+	total, used, pct = aggregateLinuxDisks([]DiskMetric{
+		{Device: "tank/a", MountPoint: "/a", FSType: "zfs", TotalBytes: 700, UsedBytes: 400},
+		{Device: "backup/b", MountPoint: "/backup", FSType: "zfs", TotalBytes: 500, UsedBytes: 100},
+	})
+	if total != 1200 || used != 500 || pct != 41.7 {
+		t.Fatalf("distinct ZFS pools = (%d, %d, %v), want (1200, 500, 41.7)", total, used, pct)
+	}
+
+	// Mixed ext4 root + shared ZFS pool (including root dataset + quota-constrained sibling).
+	total, used, pct = aggregateLinuxDisks([]DiskMetric{
+		{Device: "/dev/sda1", MountPoint: "/", FSType: "ext4", TotalBytes: 500, UsedBytes: 100},
+		{Device: "tank", MountPoint: "/tank", FSType: "zfs", TotalBytes: 600, UsedBytes: 300},
+		{Device: "tank/data", MountPoint: "/data", FSType: "zfs", TotalBytes: 500, UsedBytes: 200},
+		{Device: "tank/quota", MountPoint: "/quota", FSType: "zfs", TotalBytes: 150, UsedBytes: 100},
+	})
+	// ext4: 100/500; tank pool: used=600, maxAvail=max(300,300,50)=300, total=900 -> agg: 700/1400 = 50.0%
+	if total != 1400 || used != 700 || pct != 50.0 {
+		t.Fatalf("mixed ext4 + shared ZFS pool = (%d, %d, %v), want (1400, 700, 50.0)", total, used, pct)
+	}
+}
