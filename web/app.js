@@ -108,6 +108,7 @@
     cmdkResults: document.getElementById("cmdk-results"),
     newSessionModal: document.getElementById("new-session-modal"),
     newSessionForm: document.getElementById("new-session-form"),
+    newSessNode: document.getElementById("new-sess-node"),
     newSessName: document.getElementById("new-sess-name"),
     newSessDir: document.getElementById("new-sess-dir"),
     newSessCmd: document.getElementById("new-sess-cmd"),
@@ -1739,9 +1740,62 @@
     connectNode(node);
   };
 
-  els.btnNewSession.onclick = () => {
+  let newSessionModalGen = 0;
+
+  function renderNewSessionNodeOptions(hubNode, peers, defaultPeerName) {
+    if (!els.newSessNode || !hubNode) return;
+    const prevVal = els.newSessNode.value;
+    els.newSessNode.innerHTML = "";
+
+    const localOpt = document.createElement("option");
+    localOpt.value = "";
+    localOpt.textContent = `${hubNode.hostname || "local"} (Hub 本机)`;
+    els.newSessNode.appendChild(localOpt);
+
+    const seen = new Set([hubNode.hostname]);
+    for (const p of peers) {
+      if (!p || !p.name || seen.has(p.name)) continue;
+      seen.add(p.name);
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = `${p.connected ? "🟢" : "🔴"} ${p.name}${p.connected ? "" : " (离线)"}`;
+      els.newSessNode.appendChild(opt);
+    }
+
+    if (prevVal && seen.has(prevVal)) {
+      els.newSessNode.value = prevVal;
+    } else if (defaultPeerName && seen.has(defaultPeerName) && defaultPeerName !== hubNode.hostname) {
+      els.newSessNode.value = defaultPeerName;
+    } else {
+      els.newSessNode.value = "";
+    }
+  }
+
+  els.btnNewSession.onclick = async () => {
+    const hubNode = activeNode();
+    if (!hubNode) return showAuthModal();
+    const gen = ++newSessionModalGen;
+    const selectedPane = findSelectedPane();
+    const defaultPeer = selectedPane && selectedPane._node === hubNode ? (selectedPane.node || "") : "";
+
+    // Immediately populate from panes we already know
+    const knownPeers = [];
+    for (const p of hubNode.panes || []) {
+      if (p.node && p.node !== hubNode.hostname) {
+        knownPeers.push({ name: p.node, connected: true });
+      }
+    }
+    if (els.newSessNode) els.newSessNode.value = "";
+    renderNewSessionNodeOptions(hubNode, knownPeers, defaultPeer);
     els.newSessionModal.classList.remove("hidden");
     setTimeout(() => els.newSessName.focus(), 50);
+
+    // Refresh authoritative peer list from Hub (/api/peers)
+    try {
+      const data = await nodeAPI(hubNode, "/api/peers", { skipAuthModal: true });
+      if (gen !== newSessionModalGen || els.newSessionModal.classList.contains("hidden")) return;
+      renderNewSessionNodeOptions(hubNode, data.peers || [], defaultPeer);
+    } catch (_) {}
   };
   els.btnCancelNew.onclick = () => els.newSessionModal.classList.add("hidden");
 
@@ -1749,15 +1803,22 @@
     e.preventDefault();
     const targetNode = activeNode();
     if (!targetNode) return;
+    const peerName = els.newSessNode ? els.newSessNode.value.trim() : "";
+    const body = {
+      name: els.newSessName.value.trim(),
+      dir: els.newSessDir.value.trim(),
+      command: els.newSessCmd.value.trim(),
+    };
+    if (peerName) {
+      body.node = peerName;
+    }
     try {
       await nodeAPI(targetNode, "/api/sessions", {
         method: "POST",
-        body: {
-          name: els.newSessName.value.trim(),
-          dir: els.newSessDir.value.trim(),
-          command: els.newSessCmd.value.trim(),
-        },
+        body,
       });
+      const hostName = peerName || targetNode.hostname;
+      showToast("会话已创建", `[${hostName}] ${body.name}`, "auto");
       els.newSessName.value = "";
       els.newSessDir.value = "";
       els.newSessCmd.value = "";
