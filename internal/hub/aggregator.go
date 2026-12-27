@@ -206,9 +206,35 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 
 // Start launches the local watcher event forwarder and connects to all configured peers.
 // Startup peer loading is treated as bootstrap configuration so it does not advance
-// the local cluster version before peer recovery completes.
+// the local cluster version before peer recovery completes, and honors any peer
+// directory entries or tombstones already restored from SQLite.
 func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error {
 	a.ctx = ctx
+
+	a.mu.RLock()
+	restoredPeers := make(map[string]struct{}, len(a.peers))
+	for name := range a.peers {
+		restoredPeers[name] = struct{}{}
+	}
+	restoredRemoved := make(map[string]struct{}, len(a.removedPeers))
+	for name := range a.removedPeers {
+		restoredRemoved[name] = struct{}{}
+	}
+	a.mu.RUnlock()
+
+	skipBootstrap := func(p PeerConfig) bool {
+		name := sanitizePeerName(p.Name)
+		if name == "" || name == a.localName {
+			return true
+		}
+		if _, removed := restoredRemoved[name]; removed {
+			return true
+		}
+		if _, exists := restoredPeers[name]; exists {
+			return true
+		}
+		return false
+	}
 
 	// Load persisted peers file if present
 	if a.peersFile != "" {
@@ -218,6 +244,9 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 				return fmt.Errorf("parse peers file %s: %w", a.peersFile, err)
 			}
 			for _, p := range filePeers {
+				if skipBootstrap(p) {
+					continue
+				}
 				_ = a.upsertPeerInternal(p, false, false)
 			}
 		} else if err != nil && !os.IsNotExist(err) {
@@ -226,6 +255,9 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 	}
 
 	for _, p := range initialPeers {
+		if skipBootstrap(p) {
+			continue
+		}
 		if err := a.upsertPeerInternal(p, false, false); err != nil {
 			log.Printf("[hub] invalid initial peer %q: %v", p.Name, err)
 		}

@@ -486,7 +486,9 @@ func WireClusterStore(
 		log.Printf("[cluster] loaded local SQLite state v%d (origin=%s) from %s", snap.Version, snap.OriginNode, st.Path())
 	}
 
+	var applyMu sync.Mutex
 	saveSectionsAndReplicate := func(updates map[string]any) {
+		applyMu.Lock()
 		defaults := make(map[string]any, 6)
 		if rules != nil {
 			defaults[store.SectionRules] = rules.List()
@@ -513,9 +515,15 @@ func WireClusterStore(
 
 		snap, err := st.SaveSectionsWithDefaults(updates, defaults, localNode)
 		if err != nil {
+			applyMu.Unlock()
 			log.Printf("[cluster] save sections error: %v", err)
 			return
 		}
+		// Keep in-memory state aligned with the committed snapshot if a remote
+		// apply ran right before we acquired applyMu.
+		applyInMemory(snap)
+		applyMu.Unlock()
+
 		if agg != nil {
 			agg.ReplicateClusterState(snap)
 		}
@@ -543,7 +551,6 @@ func WireClusterStore(
 	getSnap = func() (store.ClusterSnapshot, error) {
 		return st.LoadSnapshot()
 	}
-	var applyMu sync.Mutex
 	applySnap = func(incoming store.ClusterSnapshot) (bool, error) {
 		applyMu.Lock()
 		defer applyMu.Unlock()

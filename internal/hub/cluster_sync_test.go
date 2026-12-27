@@ -947,3 +947,231 @@ func TestSyncClusterStateWithPeerEqualVersionTieBreak(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestConcurrentLocalMutationsAndRemoteApplyStayConsistent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	rules, err := detector.NewRuleStore("")
+	if err != nil {
+		t.Fatalf("NewRuleStore: %v", err)
+	}
+	notifier, err := notify.NewManager(200, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	agg := NewAggregator("node-local", nil, "", nil)
+	agg.watcher = newFakeLocalWatcher()
+	agg.ctx = ctx
+
+	_, applySnap := WireClusterStore(st, "node-local", agg, rules, notifier)
+
+	baseTime := time.Now().UTC()
+	for round := 0; round < 20; round++ {
+		cur, err := st.LoadSnapshot()
+		if err != nil {
+			t.Fatalf("LoadSnapshot round %d: %v", round, err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		// Local concurrent mutations (pins, rules, config).
+		for i := 0; i < 4; i++ {
+			wg.Add(2)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_, _ = notifier.PinSession(notify.PinnedSession{
+					Node:    "node-local",
+					Session: fmt.Sprintf("local-%d-%d", round, i),
+				})
+			}(i)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_ = rules.Upsert(detector.ActionRule{
+					ID:      fmt.Sprintf("local-r-%d-%d", round, i),
+					Name:    "local",
+					Enabled: true,
+					Pattern: "LOCAL",
+					Action:  "ignore",
+				})
+			}(i)
+		}
+
+		// Overlapping remote snapshots around the current version.
+		for i := 1; i <= 4; i++ {
+			v := cur.Version + uint64(i)
+			pinsRaw, _ := json.Marshal([]notify.PinnedSession{{
+				Node:    "remote",
+				Socket:  "default",
+				Session: fmt.Sprintf("remote-%d-%d", round, i),
+			}})
+			rulesRaw, _ := json.Marshal([]detector.ActionRule{{
+				ID:      fmt.Sprintf("remote-r-%d-%d", round, i),
+				Name:    "remote",
+				Enabled: true,
+				Pattern: "REMOTE",
+				Action:  "ignore",
+			}})
+			cfgRaw, _ := json.Marshal(notify.Config{
+				NotifyOnAttention: true,
+				CooldownSeconds:   int(v),
+				MinNewChars:       1,
+			})
+			snap := store.ClusterSnapshot{
+				Version:      v,
+				UpdatedAt:    baseTime.Add(time.Duration(v) * time.Millisecond),
+				OriginNode:   "remote",
+				Pins:         pinsRaw,
+				Rules:        rulesRaw,
+				NotifyConfig: cfgRaw,
+			}
+			wg.Add(1)
+			go func(s store.ClusterSnapshot) {
+				defer wg.Done()
+				<-start
+				if _, err := applySnap(s); err != nil {
+					t.Errorf("applySnap(v%d): %v", s.Version, err)
+				}
+			}(snap)
+		}
+
+		close(start)
+		wg.Wait()
+
+		// In-memory state must match committed SQLite snapshot exactly after every round.
+		dbSnap, err := st.LoadSnapshot()
+		if err != nil {
+			t.Fatalf("LoadSnapshot after round %d: %v", round, err)
+		}
+		var dbPins []notify.PinnedSession
+		if err := json.Unmarshal(dbSnap.Pins, &dbPins); err != nil {
+			t.Fatalf("unmarshal db pins: %v", err)
+		}
+		memPins := notifier.ListPins()
+		if len(memPins) != len(dbPins) {
+			t.Fatalf("round %d: pin count mismatch mem=%d db=%d (v%d)", round, len(memPins), len(dbPins), dbSnap.Version)
+		}
+		for i := range dbPins {
+			if memPins[i].Node != dbPins[i].Node || memPins[i].Socket != dbPins[i].Socket || memPins[i].Session != dbPins[i].Session {
+				t.Fatalf("round %d: pin[%d] mismatch mem=%+v db=%+v (v%d)", round, i, memPins[i], dbPins[i], dbSnap.Version)
+			}
+		}
+
+		var dbRules []detector.ActionRule
+		if err := json.Unmarshal(dbSnap.Rules, &dbRules); err != nil {
+			t.Fatalf("unmarshal db rules: %v", err)
+		}
+		memRules := rules.List()
+		if len(memRules) != len(dbRules) {
+			t.Fatalf("round %d: rule count mismatch mem=%d db=%d (v%d)", round, len(memRules), len(dbRules), dbSnap.Version)
+		}
+		for i := range dbRules {
+			if memRules[i].ID != dbRules[i].ID {
+				t.Fatalf("round %d: rule[%d] mismatch mem=%s db=%s (v%d)", round, i, memRules[i].ID, dbRules[i].ID, dbSnap.Version)
+			}
+		}
+
+		var dbCfg notify.Config
+		if err := json.Unmarshal(dbSnap.NotifyConfig, &dbCfg); err != nil {
+			t.Fatalf("unmarshal db cfg: %v", err)
+		}
+		if memCfg := notifier.GetConfig(); memCfg != dbCfg {
+			t.Fatalf("round %d: cfg mismatch mem=%+v db=%+v (v%d)", round, memCfg, dbCfg, dbSnap.Version)
+		}
+	}
+}
+
+func TestStartHonorsRestoredPeerTombstonesAndDirectory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rtd.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	seeded, err := st.SaveSections(map[string]any{
+		store.SectionPeers: []PeerConfig{
+			{Name: "peer-keep", BaseURL: "http://127.0.0.1:29999", Token: "new-tok"},
+		},
+		store.SectionRemovedPeers: []string{"peer-removed"},
+	}, "hub")
+	if err != nil {
+		t.Fatalf("SaveSections: %v", err)
+	}
+
+	peersFile := filepath.Join(dir, "peers.json")
+	stalePeers, _ := json.Marshal([]PeerConfig{
+		{Name: "peer-removed", BaseURL: "http://127.0.0.1:19998", Token: "old"},
+		{Name: "peer-keep", BaseURL: "http://127.0.0.1:19999", Token: "old-tok"},
+		{Name: "peer-fallback", BaseURL: "http://127.0.0.1:19997", Token: "tok-fallback"},
+	})
+	if err := os.WriteFile(peersFile, stalePeers, 0600); err != nil {
+		t.Fatalf("WriteFile peers.json: %v", err)
+	}
+
+	agg := NewAggregator("replica", nil, peersFile, nil)
+	agg.watcher = newFakeLocalWatcher()
+	WireClusterStore(st, "replica", agg, nil, nil)
+
+	if err := agg.Start(ctx, []PeerConfig{
+		{Name: "peer-removed", BaseURL: "http://127.0.0.1:18888", Token: "cli-old"},
+		{Name: "peer-keep", BaseURL: "http://127.0.0.1:18889", Token: "cli-old-tok"},
+	}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	got := agg.ExportPeerConfigs()
+	want := []PeerConfig{
+		{Name: "peer-fallback", BaseURL: "http://127.0.0.1:19997", Token: "tok-fallback"},
+		{Name: "peer-keep", BaseURL: "http://127.0.0.1:29999", Token: "new-tok"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ExportPeerConfigs = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("peer[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	afterStart, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot after Start: %v", err)
+	}
+	if afterStart.Version != seeded.Version {
+		t.Fatalf("Start bumped version from %d to %d", seeded.Version, afterStart.Version)
+	}
+
+	// Subsequent local mutation must not resurrect peer-removed or overwrite peer-keep.
+	if err := agg.UpsertPeer(PeerConfig{Name: "peer-added", BaseURL: "http://127.0.0.1:30001", Token: "tok-added"}, false); err != nil {
+		t.Fatalf("UpsertPeer peer-added: %v", err)
+	}
+	finalSnap, err := st.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot final: %v", err)
+	}
+	var saved []PeerConfig
+	if err := json.Unmarshal(finalSnap.Peers, &saved); err != nil {
+		t.Fatalf("unmarshal final peers: %v", err)
+	}
+	for _, p := range saved {
+		if p.Name == "peer-removed" {
+			t.Fatalf("tombstoned peer-removed was resurrected: %+v", saved)
+		}
+		if p.Name == "peer-keep" && (p.BaseURL != "http://127.0.0.1:29999" || p.Token != "new-tok") {
+			t.Fatalf("peer-keep was overwritten with stale bootstrap entry: %+v", p)
+		}
+	}
+}
