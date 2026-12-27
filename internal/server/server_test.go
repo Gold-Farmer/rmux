@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -288,7 +290,8 @@ func TestAuthCookieHandlesSpecialCharacters(t *testing.T) {
 	defer cancel()
 
 	const specialToken = "sec;ret\"\\中文"
-	_, agg, ts := newTestServer(t, "hub", specialToken)
+	srv, agg, ts := newTestServer(t, "hub", specialToken)
+	cookieName := srv.sessionCookieName()
 	if err := agg.Start(ctx, nil); err != nil {
 		t.Fatalf("agg.Start: %v", err)
 	}
@@ -310,13 +313,13 @@ func TestAuthCookieHandlesSpecialCharacters(t *testing.T) {
 
 	var sessionCookie *http.Cookie
 	for _, c := range resp.Cookies() {
-		if c.Name == sessionCookieName {
+		if c.Name == cookieName {
 			sessionCookie = c
 			break
 		}
 	}
 	if sessionCookie == nil {
-		t.Fatalf("missing %s cookie in login response", sessionCookieName)
+		t.Fatalf("missing %s cookie in login response", cookieName)
 	}
 	wantVal := base64.RawURLEncoding.EncodeToString([]byte(specialToken))
 	if sessionCookie.Value != wantVal {
@@ -358,7 +361,7 @@ func TestAuthCookieHandlesSpecialCharacters(t *testing.T) {
 
 	// Invalid cookie is still rejected
 	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
-	badReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "wrong"})
+	badReq.AddCookie(&http.Cookie{Name: cookieName, Value: "wrong"})
 	badResp, err := http.DefaultClient.Do(badReq)
 	if err != nil {
 		t.Fatalf("GET /api/panes with bad cookie: %v", err)
@@ -488,12 +491,13 @@ func TestQueryTokenTakesPrecedenceOverCookie(t *testing.T) {
 	defer cancel()
 
 	const token = "instance-b-token"
-	_, agg, ts := newTestServer(t, "node-b", token)
+	srv, agg, ts := newTestServer(t, "node-b", token)
+	cookieName := srv.sessionCookieName()
 	if err := agg.Start(ctx, nil); err != nil {
 		t.Fatalf("agg.Start: %v", err)
 	}
 
-	staleCookie := &http.Cookie{Name: sessionCookieName, Value: base64.RawURLEncoding.EncodeToString([]byte("instance-a-token"))}
+	staleCookie := &http.Cookie{Name: cookieName, Value: base64.RawURLEncoding.EncodeToString([]byte("instance-a-token"))}
 
 	// Mismatched cookie + valid query token succeeds for REST.
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes?token="+token, nil)
@@ -534,7 +538,7 @@ func TestQueryTokenTakesPrecedenceOverCookie(t *testing.T) {
 	}
 
 	// Valid cookie + invalid query token is also rejected because explicit query credential wins.
-	validCookie := &http.Cookie{Name: sessionCookieName, Value: base64.RawURLEncoding.EncodeToString([]byte(token))}
+	validCookie := &http.Cookie{Name: cookieName, Value: base64.RawURLEncoding.EncodeToString([]byte(token))}
 	overrideReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes?token=wrong", nil)
 	overrideReq.AddCookie(validCookie)
 	overrideResp, err := http.DefaultClient.Do(overrideReq)
@@ -545,4 +549,87 @@ func TestQueryTokenTakesPrecedenceOverCookie(t *testing.T) {
 	if overrideResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("override invalid query token status = %d, want 401", overrideResp.StatusCode)
 	}
+}
+
+func TestSessionCookiesIsolatedAcrossInstances(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvA, aggA, tsA := newTestServer(t, "node-a", "token-a")
+	srvB, aggB, tsB := newTestServer(t, "node-b", "token-b")
+	if err := aggA.Start(ctx, nil); err != nil {
+		t.Fatalf("aggA.Start: %v", err)
+	}
+	if err := aggB.Start(ctx, nil); err != nil {
+		t.Fatalf("aggB.Start: %v", err)
+	}
+
+	if srvA.sessionCookieName() == srvB.sessionCookieName() {
+		t.Fatalf("expected distinct session cookie names, both got %q", srvA.sessionCookieName())
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+
+	login := func(baseURL, token string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"token": token})
+		resp, err := client.Post(baseURL+"/api/auth/login", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("login to %s: %v", baseURL, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("login to %s status = %d, body = %s", baseURL, resp.StatusCode, string(b))
+		}
+	}
+
+	// Simulate a single browser logging into two instances on the same host (different ports).
+	login(tsA.URL, "token-a")
+	login(tsB.URL, "token-b")
+
+	assertCookieAuth := func(name, baseURL string) {
+		t.Helper()
+		resp, err := client.Get(baseURL + "/api/panes")
+		if err != nil {
+			t.Fatalf("%s GET /api/panes: %v", name, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s GET /api/panes status = %d, body = %s", name, resp.StatusCode, string(b))
+		}
+
+		u, _ := url.Parse(baseURL)
+		var cookiePairs []string
+		for _, c := range jar.Cookies(u) {
+			cookiePairs = append(cookiePairs, c.Name+"="+c.Value)
+		}
+		wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/ws/events"
+		conn, wsResp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+			"Cookie": []string{strings.Join(cookiePairs, "; ")},
+		})
+		if err != nil {
+			status := 0
+			if wsResp != nil {
+				status = wsResp.StatusCode
+			}
+			t.Fatalf("%s dial /ws/events with shared cookie jar failed (status=%d): %v", name, status, err)
+		}
+		defer conn.Close()
+		var ev hub.HubEvent
+		if err := conn.ReadJSON(&ev); err != nil {
+			t.Fatalf("%s read /ws/events snapshot: %v", name, err)
+		}
+		if ev.Type != "snapshot" {
+			t.Fatalf("%s initial ws event type = %q, want snapshot", name, ev.Type)
+		}
+	}
+
+	assertCookieAuth("node-a", tsA.URL)
+	assertCookieAuth("node-b", tsB.URL)
 }

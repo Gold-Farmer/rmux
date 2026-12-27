@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -74,7 +76,12 @@ func (s *Server) checkWSOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
-const sessionCookieName = "rtd_session"
+const sessionCookiePrefix = "rtd_session_"
+
+func (s *Server) sessionCookieName() string {
+	sum := sha256.Sum256([]byte("rtd-session-cookie:" + s.cfg.Token))
+	return sessionCookiePrefix + hex.EncodeToString(sum[:6])
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -155,7 +162,7 @@ func (s *Server) checkToken(r *http.Request) bool {
 	if provided := r.URL.Query().Get("token"); provided != "" {
 		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 	}
-	if c, err := r.Cookie(sessionCookieName); err == nil {
+	if c, err := r.Cookie(s.sessionCookieName()); err == nil {
 		if provided := strings.TrimSpace(c.Value); provided != "" {
 			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.sessionCookieValue())) == 1
 		}
@@ -176,7 +183,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     s.sessionCookieName(),
 		Value:    s.sessionCookieValue(),
 		Path:     "/",
 		HttpOnly: true,
@@ -189,7 +196,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     s.sessionCookieName(),
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
