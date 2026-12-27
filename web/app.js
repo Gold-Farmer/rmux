@@ -3082,17 +3082,19 @@
 
   let replyHistoryIdx = -1;
   let replyHistoryMatches = [];
+  let replyHistoryQuery = "";
 
   function hideQuickReplyHistory() {
     replyHistoryIdx = -1;
     replyHistoryMatches = [];
+    replyHistoryQuery = "";
     if (els.quickReplyHistory) els.quickReplyHistory.classList.add("hidden");
   }
 
   function renderQuickReplyHistory() {
     if (!els.quickReplyHistory) return;
     const all = loadRecentReplies();
-    const q = (els.quickReplyInput.value || "").trim().toLowerCase();
+    const q = replyHistoryQuery.trim().toLowerCase();
     const matches = q ? all.filter((s) => s.toLowerCase().includes(q)) : all;
     replyHistoryMatches = matches;
     if (matches.length === 0) {
@@ -3157,10 +3159,12 @@
   if (els.quickReplyInput) {
     els.quickReplyInput.onfocus = () => {
       replyHistoryIdx = -1;
+      replyHistoryQuery = els.quickReplyInput.value || "";
       renderQuickReplyHistory();
     };
     els.quickReplyInput.oninput = () => {
       replyHistoryIdx = -1;
+      replyHistoryQuery = els.quickReplyInput.value || "";
       renderQuickReplyHistory();
     };
     els.quickReplyInput.onblur = () => {
