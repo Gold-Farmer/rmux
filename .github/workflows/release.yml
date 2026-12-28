@@ -77,18 +77,18 @@ jobs:
             GOARCH="${pair#*/}"
             STAGE="$(mktemp -d)"
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/rtd" ./cmd/rtd
-            chmod 0755 "${STAGE}/rtd"
+              go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/rmuxd" ./cmd/rmuxd
+            chmod 0755 "${STAGE}/rmuxd"
 
             cp README.md "${STAGE}/README.md"
             if [ "$GOOS" = "linux" ]; then
-              cp packaging/systemd/rtd.service "${STAGE}/rtd.service"
-              tar -C "${STAGE}" -czf "dist/rtd_${VER}_${GOOS}_${GOARCH}.tar.gz" rtd README.md rtd.service
-              cp "${STAGE}/rtd" "dist/bin-linux-${GOARCH}"
+              cp packaging/systemd/rmuxd.service "${STAGE}/rmuxd.service"
+              tar -C "${STAGE}" -czf "dist/rmuxd_${VER}_${GOOS}_${GOARCH}.tar.gz" rmuxd README.md rmuxd.service
+              cp "${STAGE}/rmuxd" "dist/bin-linux-${GOARCH}"
             else
-              cp packaging/macos/com.goldfarmer.rtd.plist "${STAGE}/com.goldfarmer.rtd.plist"
-              tar -C "${STAGE}" -czf "dist/rtd_${VER}_${GOOS}_${GOARCH}.tar.gz" rtd README.md com.goldfarmer.rtd.plist
-              cp "${STAGE}/rtd" "darwin-bins/rtd-darwin-${GOARCH}"
+              cp packaging/macos/com.goldfarmer.rmuxd.plist "${STAGE}/com.goldfarmer.rmuxd.plist"
+              tar -C "${STAGE}" -czf "dist/rmuxd_${VER}_${GOOS}_${GOARCH}.tar.gz" rmuxd README.md com.goldfarmer.rmuxd.plist
+              cp "${STAGE}/rmuxd" "darwin-bins/rmuxd-darwin-${GOARCH}"
             fi
             rm -rf "${STAGE}"
           done
@@ -105,8 +105,8 @@ jobs:
           for ARCH in amd64 arm64; do
             export VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}"
             envsubst < packaging/nfpm.yaml > "/tmp/nfpm-${ARCH}.yaml"
-            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager deb --target "dist/rtd_${VER}_linux_${ARCH}.deb"
-            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager rpm --target "dist/rtd_${VER}_linux_${ARCH}.rpm"
+            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager deb --target "dist/rmuxd_${VER}_linux_${ARCH}.deb"
+            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager rpm --target "dist/rmuxd_${VER}_linux_${ARCH}.rpm"
             rm -f "dist/bin-linux-${ARCH}" "/tmp/nfpm-${ARCH}.yaml"
           done
 
@@ -144,30 +144,30 @@ jobs:
           VER: ${{ needs.build-linux-and-tarballs.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p pkgroot/usr/local/bin pkgroot/usr/local/share/rtd dist
-          chmod 0755 darwin-bins/rtd-darwin-amd64 darwin-bins/rtd-darwin-arm64
+          mkdir -p pkgroot/usr/local/bin pkgroot/usr/local/share/rmuxd dist
+          chmod 0755 darwin-bins/rmuxd-darwin-amd64 darwin-bins/rmuxd-darwin-arm64
 
           lipo -create \
-            darwin-bins/rtd-darwin-amd64 \
-            darwin-bins/rtd-darwin-arm64 \
-            -output pkgroot/usr/local/bin/rtd
-          chmod 0755 pkgroot/usr/local/bin/rtd
-          file pkgroot/usr/local/bin/rtd
+            darwin-bins/rmuxd-darwin-amd64 \
+            darwin-bins/rmuxd-darwin-arm64 \
+            -output pkgroot/usr/local/bin/rmuxd
+          chmod 0755 pkgroot/usr/local/bin/rmuxd
+          file pkgroot/usr/local/bin/rmuxd
 
-          cp packaging/macos/com.goldfarmer.rtd.plist pkgroot/usr/local/share/rtd/com.goldfarmer.rtd.plist
-          chmod 0644 pkgroot/usr/local/share/rtd/com.goldfarmer.rtd.plist
+          cp packaging/macos/com.goldfarmer.rmuxd.plist pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
+          chmod 0644 pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
 
           PKG_VER="${VER%%-*}"
           pkgbuild \
             --root pkgroot \
-            --identifier com.goldfarmer.rtd \
+            --identifier com.goldfarmer.rmuxd \
             --version "$PKG_VER" \
             --install-location / \
-            rtd-component.pkg
+            rmuxd-component.pkg
 
           productbuild \
-            --package rtd-component.pkg \
-            "dist/rtd_${VER}_darwin_universal.pkg"
+            --package rmuxd-component.pkg \
+            "dist/rmuxd_${VER}_darwin_universal.pkg"
 
       - name: Upload macOS .pkg artifact
         uses: actions/upload-artifact@v4
@@ -202,7 +202,7 @@ jobs:
 
           (
             cd release-assets
-            sha256sum rtd_* install.sh > checksums.txt
+            sha256sum rmuxd_* install.sh > checksums.txt
             ls -lh
             cat checksums.txt
           )
@@ -221,23 +221,23 @@ jobs:
             ```bash
             curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh
             ```
-            Downloads and verifies the binary against `checksums.txt`, creates `~/.config/rtd/env`, and configures automatic startup on boot (Linux `systemd --user` + linger / macOS `LaunchAgent`). Pass `-s -- --no-autostart` to install the binary only, or `-s -- --uninstall` to remove it.
+            Downloads and verifies the binary against `checksums.txt`, creates `~/.config/rmuxd/env`, and configures automatic startup on boot (Linux `systemd --user` + linger / macOS `LaunchAgent`). Pass `-s -- --no-autostart` to install the binary only, or `-s -- --uninstall` to remove it.
 
             ### Linux Native Packages
             - **Debian / Ubuntu (`.deb`)**:
               ```bash
-              sudo dpkg -i rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.deb
+              sudo dpkg -i rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.deb
               # Use arm64.deb on ARM64; optional user-level systemd service:
-              systemctl --user enable --now rtd
+              systemctl --user enable --now rmuxd
               ```
             - **Fedora / RHEL / Rocky (`.rpm`)**:
               ```bash
-              sudo rpm -Uvh rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.rpm
+              sudo rpm -Uvh rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.rpm
               ```
 
             ### macOS Universal Installer (Apple Silicon + Intel)
-            - Download and open `rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg` to install `/usr/local/bin/rtd` (and LaunchAgent template `/usr/local/share/rtd/com.goldfarmer.rtd.plist`).
+            - Download and open `rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg` to install `/usr/local/bin/rmuxd` (and LaunchAgent template `/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist`).
             - Or install via terminal:
               ```bash
-              sudo installer -pkg rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg -target /
+              sudo installer -pkg rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg -target /
               ```

@@ -1,19 +1,19 @@
-# RemoteTmux (`rtd`)
+# RemoteTmux (`rmuxd`)
 
-An ultra-lightweight remote gateway built directly on **`tmux` Control Mode (`tmux -C`)**. On startup, `rtd` automatically discovers every live local `tmux` server, screens and filters agent output, handles routine prompts automatically, and streams terminal I/O and alerts to a built-in Web / iPad PWA client—purpose-built for managing dozens of coding agents across multiple Linux and macOS machines.
+An ultra-lightweight remote gateway built directly on **`tmux` Control Mode (`tmux -C`)**. On startup, `rmuxd` automatically discovers every live local `tmux` server, screens and filters agent output, handles routine prompts automatically, and streams terminal I/O and alerts to a built-in Web / iPad PWA client—purpose-built for managing dozens of coding agents across multiple Linux and macOS machines.
 
 ## Key Features
 
-- **Zero-Config Auto-Discovery**: Running `rtd` automatically scans `$TMUX_TMPDIR/tmux-<uid>/` (default `/tmp/tmux-<uid>/`) for live `tmux` server sockets (probing via Unix sockets to skip stale files), attaches to new servers as they appear, and cleans up exited ones. Optional `-L` / `-S` flags pin a specific server.
+- **Zero-Config Auto-Discovery**: Running `rmuxd` automatically scans `$TMUX_TMPDIR/tmux-<uid>/` (default `/tmp/tmux-<uid>/`) for live `tmux` server sockets (probing via Unix sockets to skip stale files), attaches to new servers as they appear, and cleans up exited ones. Optional `-L` / `-S` flags pin a specific server.
 - **No PTY, No Polling**: Uses `tmux -C attach-session -f ignore-size` to receive real-time `%output` and topology events directly from the `tmux` server—near-0% CPU when idle and zero terminal resize interference across multiple viewers.
 - **Screen → Filter → Auto-Handle → Forward**:
   - **Screen**: Debounces `%output` pauses to detect permission requests (Codex, Claude Code, Antigravity, generic prompts), errors, and questions, with optional OpenAI-compatible LLM classification.
   - **Filter**: Ignore noisy sessions via `--ignore-sessions <regex>` or dynamic rules (`action: "ignore"`).
   - **Auto-Handle**: Automatically reply to trusted prompts via custom rules (`action: "reply"` with deduplication).
   - **Forward**: Streams raw `%output` bytes over `/ws/terminal` and forwards keystrokes via `send-keys -H`; pushes real-time status & alerts over `/ws/events`, `/ws/alerts`, and `/api/alerts/stream` (SSE).
-- **Stateless On-Demand Standby Hub**: Every `rtd` node starts in lightweight Standby Hub mode by default (zero extra flags). When a user opens the Web UI or hits a Hub API on any node, it automatically wakes up to aggregate peer sessions and host metrics, and returns to standby after 5 minutes of inactivity.
+- **Stateless On-Demand Standby Hub**: Every `rmuxd` node starts in lightweight Standby Hub mode by default (zero extra flags). When a user opens the Web UI or hits a Hub API on any node, it automatically wakes up to aggregate peer sessions and host metrics, and returns to standby after 5 minutes of inactivity.
 - **Multi-Host Monitoring & Weak-Network Resilience**: Built-in Hub ↔ Peer WebSocket heartbeat & offline alerts, host CPU/memory/disk resource exhaustion alerts, terminal output coalescing, quick-reply history, and client-side session pinning.
-- **Single Static Binary**: Only one third-party Go dependency (`gorilla/websocket`), with the Web UI embedded directly into the `rtd` binary.
+- **Single Static Binary**: Only one third-party Go dependency (`gorilla/websocket`), with the Web UI embedded directly into the `rmuxd` binary.
 
 ---
 
@@ -26,15 +26,15 @@ curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/insta
 ```
 
 The script automatically:
-1. Detects your OS (`linux` / `darwin`) and architecture (`amd64` / `arm64`), downloads the latest GitHub Release archive, verifies its SHA-256 checksum against `checksums.txt`, and installs `rtd` to `/usr/local/bin/rtd` (falling back to `~/.local/bin/rtd` if non-root without `sudo`).
-2. Creates `~/.config/rtd/env` (`0600`) if it does not already exist. You can pre-populate configuration during installation:
+1. Detects your OS (`linux` / `darwin`) and architecture (`amd64` / `arm64`), downloads the latest GitHub Release archive, verifies its SHA-256 checksum against `checksums.txt`, and installs `rmuxd` to `/usr/local/bin/rmuxd` (falling back to `~/.local/bin/rmuxd` if non-root without `sudo`).
+2. Creates `~/.config/rmuxd/env` (`0600`) if it does not already exist. You can pre-populate configuration during installation:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | \
      RTMUX_TOKEN="shared-secret" RTMUX_HUB="http://<hub-ip>:7681" sh
    ```
 3. Configures and starts automatic boot-time startup:
-   - **Linux**: Installs and enables `~/.config/systemd/user/rtd.service`, restarts it on upgrades, and enables `loginctl enable-linger` so it starts on boot without login (falls back to `/etc/systemd/system/rtd.service` when run as `root` without a user systemd session).
-   - **macOS**: Installs and loads `~/Library/LaunchAgents/com.goldfarmer.rtd.plist` (`RunAtLoad` + `KeepAlive`), safely loading `~/.config/rtd/env` on launch.
+   - **Linux**: Installs and enables `~/.config/systemd/user/rmuxd.service`, restarts it on upgrades, and enables `loginctl enable-linger` so it starts on boot without login (falls back to `/etc/systemd/system/rmuxd.service` when run as `root` without a user systemd session).
+   - **macOS**: Installs and loads `~/Library/LaunchAgents/com.goldfarmer.rmuxd.plist` (`RunAtLoad` + `KeepAlive`), safely loading `~/.config/rmuxd/env` on launch.
 
 **Installer options**:
 - Install binary only (skip auto-start):
@@ -43,7 +43,7 @@ The script automatically:
   ```
 - Install a specific release version:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | RTD_VERSION=v0.1.0 sh
+  curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | RMUXD_VERSION=v0.1.1 sh
   ```
 - Uninstall binary and remove auto-start service:
   ```bash
@@ -56,19 +56,19 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Gold-Farmer
 
 - **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo dpkg -i rtd_<version>_linux_amd64.deb   # or arm64.deb
-  # Optional: enable user-level systemd service (reads ~/.config/rtd/env)
-  systemctl --user enable --now rtd
+  sudo dpkg -i rmuxd_<version>_linux_amd64.deb   # or arm64.deb
+  # Optional: enable user-level systemd service (reads ~/.config/rmuxd/env)
+  systemctl --user enable --now rmuxd
   ```
 - **Fedora / RHEL / Rocky (`.rpm`)**:
   ```bash
-  sudo rpm -Uvh rtd_<version>_linux_amd64.rpm  # or arm64.rpm
+  sudo rpm -Uvh rmuxd_<version>_linux_amd64.rpm  # or arm64.rpm
   ```
 - **macOS Universal Installer (`.pkg`, Apple Silicon + Intel)**:
-  - Download and open `rtd_<version>_darwin_universal.pkg` to install `/usr/local/bin/rtd` and the LaunchAgent template `/usr/local/share/rtd/com.goldfarmer.rtd.plist`.
+  - Download and open `rmuxd_<version>_darwin_universal.pkg` to install `/usr/local/bin/rmuxd` and the LaunchAgent template `/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist`.
   - Or install from the terminal:
     ```bash
-    sudo installer -pkg rtd_<version>_darwin_universal.pkg -target /
+    sudo installer -pkg rmuxd_<version>_darwin_universal.pkg -target /
     ```
 - **Universal Tarballs (`.tar.gz`)**: Available for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64`, verified with `checksums.txt`.
 
@@ -77,8 +77,8 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Gold-Farmer
 Requires Go 1.24+ and `tmux`:
 
 ```bash
-go build -o rtd ./cmd/rtd
-./rtd --version
+go build -o rmuxd ./cmd/rmuxd
+./rmuxd --version
 ```
 
 ---
@@ -87,39 +87,39 @@ go build -o rtd ./cmd/rtd
 
 ### 1. Single-Machine Quick Start
 
-Start `rtd` with zero flags:
+Start `rmuxd` with zero flags:
 
 ```bash
-rtd
+rmuxd
 ```
 
-`rtd` listens on `0.0.0.0:7681` with **no auth token by default** (ideal inside a private NetBird / Tailscale / WireGuard network). Open `http://<host>:7681` in your browser or iPad and you will immediately see all active `tmux` sessions—no login required.
+`rmuxd` listens on `0.0.0.0:7681` with **no auth token by default** (ideal inside a private NetBird / Tailscale / WireGuard network). Open `http://<host>:7681` in your browser or iPad and you will immediately see all active `tmux` sessions—no login required.
 
-To enable authentication, pass `--token <secret>` (or set `RTMUX_TOKEN`). When two `rtd` nodes connect:
+To enable authentication, pass `--token <secret>` (or set `RTMUX_TOKEN`). When two `rmuxd` nodes connect:
 - **Neither has a token** → connects directly with no token.
 - **One has a token, the other does not** → connects and **automatically syncs the token** to the tokenless node.
 - **Both have tokens** → tokens **must match** (mismatched tokens are rejected with `401`).
 
 ### 2. Multi-Machine Cluster (Hub + Worker Nodes)
 
-Run `rtd` on every machine you want to monitor, then connect them using any of the three methods below. Once connected, you only need to open the Web UI on your Hub node to view all remote sessions (prefixed with `@<node>/`), monitor CPU/memory/disk metrics, and receive attention alerts:
+Run `rmuxd` on every machine you want to monitor, then connect them using any of the three methods below. Once connected, you only need to open the Web UI on your Hub node to view all remote sessions (prefixed with `@<node>/`), monitor CPU/memory/disk metrics, and receive attention alerts:
 
 - **Method A — Worker Auto-Registration (recommended for NetBird / Tailscale / WireGuard)**:
   ```bash
   # Hub node (no flags required; add --token "shared-secret" to protect the cluster):
-  rtd
+  rmuxd
 
   # Any worker node (Linux or macOS; auto-syncs token if Hub has one):
-  rtd --hub "http://<hub-ip>:7681"
+  rmuxd --hub "http://<hub-ip>:7681"
   ```
 - **Method B — Zero-Config LAN Auto-Discovery (UDP broadcast)**:
   ```bash
   # Run the exact same command on every machine on the LAN (optional --token):
-  rtd --discover
+  rmuxd --discover
   ```
 - **Method C — Explicit Peer List**:
   ```bash
-  rtd \
+  rmuxd \
     --listen 0.0.0.0:7681 \
     --token "hub-secret" \
     --peers "gpu1=http://100.64.0.2:7681?token=tok1,mac1=http://100.64.0.3:7681?token=tok2" \
@@ -130,18 +130,18 @@ Run `rtd` on every machine you want to monitor, then connect them using any of t
 
 ### 3. Managing the Auto-Start Service
 
-Edit `~/.config/rtd/env` to configure `RTMUX_TOKEN`, `RTMUX_HUB`, `RTMUX_LISTEN`, or `RTMUX_DISCOVER`, then restart the service:
+Edit `~/.config/rmuxd/env` to configure `RTMUX_TOKEN`, `RTMUX_HUB`, `RTMUX_LISTEN`, or `RTMUX_DISCOVER`, then restart the service:
 
 - **Linux (`systemd --user`)**:
   ```bash
-  systemctl --user status rtd
-  systemctl --user restart rtd
-  journalctl --user -u rtd -f
+  systemctl --user status rmuxd
+  systemctl --user restart rmuxd
+  journalctl --user -u rmuxd -f
   ```
 - **macOS (`LaunchAgent`)**:
   ```bash
-  launchctl kickstart -k gui/$(id -u)/com.goldfarmer.rtd
-  tail -f ~/Library/Logs/rtd/rtd.stderr.log
+  launchctl kickstart -k gui/$(id -u)/com.goldfarmer.rmuxd
+  tail -f ~/Library/Logs/rmuxd/rmuxd.stderr.log
   ```
 
 ### 4. Custom Filter & Auto-Reply Rules (`rules.json`)
@@ -176,10 +176,10 @@ Terminal traffic can carry credentials, API keys, and source code. **Never expos
 1. **Enable Built-In TLS 1.3 (HTTPS / WSS)**:
    ```bash
    # Auto-generate and persist an ECDSA P-256 certificate (prints SHA-256 pin):
-   rtd --tls-auto --token "your-secret"
+   rmuxd --tls-auto --token "your-secret"
 
    # Or use your own certificate (Let's Encrypt / Tailscale cert):
-   rtd --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem --token "your-secret"
+   rmuxd --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem --token "your-secret"
    ```
 2. **Mutual Hub ↔ Peer Certificate Trust**:
    - **1:1 Fingerprint Pinning**: When using `--tls-auto`, pin each side's printed `TLS SHA-256 Pin` on the other side via `--tls-pin "<sha256-hex>"`.

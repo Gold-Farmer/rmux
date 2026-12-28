@@ -1,12 +1,12 @@
 [Unit]
-Description=RemoteTmux Daemon (rtd) - Lightweight tmux Control Mode Gateway
+Description=RemoteTmux Daemon (rmuxd) - Lightweight tmux Control Mode Gateway
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-%h/.config/rtd/env
-ExecStart=/usr/bin/rtd
+EnvironmentFile=-%h/.config/rmuxd/env
+ExecStart=/usr/bin/rmuxd
 Restart=on-failure
 RestartSec=3
 

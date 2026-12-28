@@ -30,11 +30,11 @@ var (
 func main() {
 	cfg := config.Load()
 	if cfg.ShowVersion {
-		fmt.Printf("rtd %s (commit %s, built %s)\n", version, commit, buildDate)
+		fmt.Printf("rmuxd %s (commit %s, built %s)\n", version, commit, buildDate)
 		return
 	}
 	if err := cfg.ValidateTLS(); err != nil {
-		log.Fatalf("[rtd] TLS config error: %v", err)
+		log.Fatalf("[rmuxd] TLS config error: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -53,33 +53,33 @@ func main() {
 		var err error
 		serverTLS, err = tlsutil.LoadOrGenerateServerTLS(cfg.TLSCert, cfg.TLSKey, cfg.TLSDir)
 		if err != nil {
-			log.Fatalf("[rtd] TLS setup error: %v", err)
+			log.Fatalf("[rmuxd] TLS setup error: %v", err)
 		}
 	}
 
 	clientTLS, err := tlsutil.NewClientTLSConfig(cfg.TLSCA, cfg.TLSPin)
 	if err != nil {
-		log.Fatalf("[rtd] client TLS setup error: %v", err)
+		log.Fatalf("[rmuxd] client TLS setup error: %v", err)
 	}
 
 	mgr := tmux.NewServerManager(cfg.TmuxBin, cfg.SocketName, cfg.SocketPath)
 
 	ruleStore, err := detector.NewRuleStore(cfg.RulesFile)
 	if err != nil {
-		log.Fatalf("[rtd] load rules error: %v", err)
+		log.Fatalf("[rmuxd] load rules error: %v", err)
 	}
 
 	notifier, err := notify.NewManager(200, cfg.NotifyConfig)
 	if err != nil {
-		log.Fatalf("[rtd] load notify config error: %v", err)
+		log.Fatalf("[rmuxd] load notify config error: %v", err)
 	}
 
 	var llm *detector.LLMClassifier
 	if cfg.LLMEnabled() {
 		llm = detector.NewLLMClassifier(cfg.LLMEndpoint, cfg.LLMAPIKey, cfg.LLMModel, cfg.LLMTimeout)
-		log.Printf("[rtd] LLM classifier enabled: model=%s endpoint=%s", cfg.LLMModel, cfg.LLMEndpoint)
+		log.Printf("[rmuxd] LLM classifier enabled: model=%s endpoint=%s", cfg.LLMModel, cfg.LLMEndpoint)
 	} else {
-		log.Printf("[rtd] Running in auto-discover tmux Control Mode (-C) + local filter/rules")
+		log.Printf("[rmuxd] Running in auto-discover tmux Control Mode (-C) + local filter/rules")
 	}
 
 	watcher := detector.NewWatcher(
@@ -96,7 +96,7 @@ func main() {
 
 	initialPeers, err := hub.ParsePeersFlag(cfg.Peers)
 	if err != nil {
-		log.Fatalf("[rtd] invalid --peers: %v", err)
+		log.Fatalf("[rmuxd] invalid --peers: %v", err)
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	adoptToken := func(tok string) bool {
@@ -116,7 +116,7 @@ func main() {
 	agg.SetResourceMonitorConfig(resCfg)
 	agg.SetStandbyMode(true, 0)
 	if err := agg.Start(ctx, initialPeers); err != nil {
-		log.Fatalf("[rtd] start hub aggregator error: %v", err)
+		log.Fatalf("[rmuxd] start hub aggregator error: %v", err)
 	}
 
 	// Bridge Hub events into the independent Notification/Alerts Manager
@@ -135,7 +135,7 @@ func main() {
 
 	listenPort := hub.ParseListenPort(cfg.ListenAddr)
 	if cfg.HubURL != "" {
-		log.Printf("[rtd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
+		log.Printf("[rmuxd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
 		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.GetToken, adoptToken, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
 	}
 	if cfg.Discover {
@@ -155,7 +155,7 @@ func main() {
 	}
 
 	log.Printf("============================================================")
-	log.Printf("  rtd (RemoteTmux Daemon) listening on %s://%s", scheme, cfg.ListenAddr)
+	log.Printf("  rmuxd (RemoteTmux Daemon) listening on %s://%s", scheme, cfg.ListenAddr)
 	if serverTLS != nil {
 		log.Printf("  TLS 1.3 enabled (cert=%s)", serverTLS.CertFile)
 		log.Printf("  TLS SHA-256 Pin: %s", serverTLS.Fingerprint)
@@ -195,7 +195,7 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	log.Printf("[rtd] Shutting down...")
+	log.Printf("[rmuxd] Shutting down...")
 	mgr.CloseAll()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

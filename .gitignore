@@ -1,5 +1,6 @@
 # Compiled binaries
 /rtd
+/rmuxd
 /rtmuxd
 *.exe
 *.out

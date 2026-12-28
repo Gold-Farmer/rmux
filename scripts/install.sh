@@ -2,8 +2,8 @@
 set -eu
 
 REPO="Gold-Farmer/rmux"
-BIN_NAME="rtd"
-SERVICE_LABEL="com.goldfarmer.rtd"
+BIN_NAME="rmuxd"
+SERVICE_LABEL="com.goldfarmer.rmuxd"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -12,8 +12,8 @@ need_cmd() {
   fi
 }
 
-UNINSTALL="${RTD_UNINSTALL:-0}"
-NO_AUTOSTART="${RTD_NO_AUTOSTART:-0}"
+UNINSTALL="${RMUXD_UNINSTALL:-${RTD_UNINSTALL:-0}}"
+NO_AUTOSTART="${RMUXD_NO_AUTOSTART:-${RTD_NO_AUTOSTART:-0}}"
 for arg in "$@"; do
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
@@ -43,12 +43,12 @@ esac
 remove_autostart() {
   if [ "$OS" = "linux" ]; then
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user disable --now rtd.service 2>/dev/null || true
-      rm -f "${HOME}/.config/systemd/user/rtd.service"
+      systemctl --user disable --now rmuxd.service 2>/dev/null || true
+      rm -f "${HOME}/.config/systemd/user/rmuxd.service"
       systemctl --user daemon-reload 2>/dev/null || true
-      if [ "$(id -u)" -eq 0 ] && [ -f /etc/systemd/system/rtd.service ]; then
-        systemctl disable --now rtd.service 2>/dev/null || true
-        rm -f /etc/systemd/system/rtd.service
+      if [ "$(id -u)" -eq 0 ] && [ -f /etc/systemd/system/rmuxd.service ]; then
+        systemctl disable --now rmuxd.service 2>/dev/null || true
+        rm -f /etc/systemd/system/rmuxd.service
         systemctl daemon-reload 2>/dev/null || true
       fi
     fi
@@ -82,8 +82,8 @@ fi
 need_cmd curl
 need_cmd tar
 
-if [ -n "${RTD_VERSION:-}" ]; then
-  TAG="$RTD_VERSION"
+if [ -n "${RMUXD_VERSION:-${RTD_VERSION:-}}" ]; then
+  TAG="${RMUXD_VERSION:-${RTD_VERSION}}"
 else
   TAG=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -152,8 +152,8 @@ ensure_env_file() {
   if [ ! -f "$ENV_FILE" ]; then
     umask 077
     {
-      echo "# RemoteTmux (rtd) environment configuration"
-      echo "# Uncomment or edit variables below, then restart the rtd service."
+      echo "# RemoteTmux (rmuxd) environment configuration"
+      echo "# Uncomment or edit variables below, then restart the rmuxd service."
       if [ -n "${RTMUX_TOKEN:-}" ]; then
         printf 'RTMUX_TOKEN=%s\n' "$RTMUX_TOKEN"
       else
@@ -187,22 +187,22 @@ setup_autostart_linux() {
   fi
 
   if systemctl --user show-environment >/dev/null 2>&1; then
-    ENV_DIR="${HOME}/.config/rtd"
+    ENV_DIR="${HOME}/.config/rmuxd"
     ENV_FILE="${ENV_DIR}/env"
     ensure_env_file "$ENV_DIR" "$ENV_FILE"
 
     UNIT_DIR="${HOME}/.config/systemd/user"
-    UNIT_FILE="${UNIT_DIR}/rtd.service"
+    UNIT_FILE="${UNIT_DIR}/rmuxd.service"
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=RemoteTmux Daemon (rtd) - Lightweight tmux Control Mode Gateway
+Description=RemoteTmux Daemon (rmuxd) - Lightweight tmux Control Mode Gateway
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-%h/.config/rtd/env
+EnvironmentFile=-%h/.config/rmuxd/env
 ExecStart=${BIN_PATH}
 Restart=on-failure
 RestartSec=3
@@ -211,28 +211,28 @@ RestartSec=3
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload
-    systemctl --user enable rtd.service
-    systemctl --user restart rtd.service
+    systemctl --user enable rmuxd.service
+    systemctl --user restart rmuxd.service
     if command -v loginctl >/dev/null 2>&1 && [ -n "${USER:-}" ]; then
       loginctl enable-linger "$USER" 2>/dev/null || true
     fi
     echo "Auto-start enabled via systemd user service: ${UNIT_FILE}"
-    echo "Manage with: systemctl --user status|restart|stop rtd"
+    echo "Manage with: systemctl --user status|restart|stop rmuxd"
   elif [ "$(id -u)" -eq 0 ]; then
-    ENV_DIR="/etc/rtd"
+    ENV_DIR="/etc/rmuxd"
     ENV_FILE="${ENV_DIR}/env"
     ensure_env_file "$ENV_DIR" "$ENV_FILE"
 
-    UNIT_FILE="/etc/systemd/system/rtd.service"
+    UNIT_FILE="/etc/systemd/system/rmuxd.service"
     cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=RemoteTmux Daemon (rtd) - Lightweight tmux Control Mode Gateway
+Description=RemoteTmux Daemon (rmuxd) - Lightweight tmux Control Mode Gateway
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/rtd/env
+EnvironmentFile=-/etc/rmuxd/env
 ExecStart=${BIN_PATH}
 Restart=on-failure
 RestartSec=3
@@ -241,24 +241,24 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable rtd.service
-    systemctl restart rtd.service
+    systemctl enable rmuxd.service
+    systemctl restart rmuxd.service
     echo "Auto-start enabled via systemd system service: ${UNIT_FILE}"
-    echo "Manage with: systemctl status|restart|stop rtd"
+    echo "Manage with: systemctl status|restart|stop rmuxd"
   else
     echo "Note: systemd user session is not active; skipping auto-start setup."
-    echo "You can start manually or enable later with: systemctl --user enable rtd"
+    echo "You can start manually or enable later with: systemctl --user enable rmuxd"
   fi
 }
 
 setup_autostart_macos() {
-  ENV_DIR="${HOME}/.config/rtd"
+  ENV_DIR="${HOME}/.config/rmuxd"
   ENV_FILE="${ENV_DIR}/env"
   ensure_env_file "$ENV_DIR" "$ENV_FILE"
 
   AGENT_DIR="${HOME}/Library/LaunchAgents"
   PLIST="${AGENT_DIR}/${SERVICE_LABEL}.plist"
-  LOG_DIR="${HOME}/Library/Logs/rtd"
+  LOG_DIR="${HOME}/Library/Logs/rmuxd"
   mkdir -p "$AGENT_DIR" "$LOG_DIR"
 
   cat > "$PLIST" <<EOF
@@ -272,7 +272,7 @@ setup_autostart_macos() {
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>if [ -f "\$HOME/.config/rtd/env" ]; then while IFS= read -r line || [ -n "\$line" ]; do case "\$line" in ""|\#*) continue ;; *=*) ;; *) continue ;; esac; k=\${line%%=*}; v=\${line#*=}; case "\$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac; case "\$v" in \'*\') v=\${v#\'}; v=\${v%\'} ;; \"*\") v=\${v#\"}; v=\${v%\"}; v=\$(printf '%s' "\$v" | sed 's/\\\\\"/"/g; s/\\\\\\\\/\\\\/g') ;; esac; export "\$k=\$v"; done &lt; "\$HOME/.config/rtd/env"; fi; exec "${BIN_PATH}"</string>
+    <string>if [ -f "\$HOME/.config/rmuxd/env" ]; then while IFS= read -r line || [ -n "\$line" ]; do case "\$line" in ""|\#*) continue ;; *=*) ;; *) continue ;; esac; k=\${line%%=*}; v=\${line#*=}; case "\$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac; case "\$v" in \'*\') v=\${v#\'}; v=\${v%\'} ;; \"*\") v=\${v#\"}; v=\${v%\"}; v=\$(printf '%s' "\$v" | sed 's/\\\\\"/"/g; s/\\\\\\\\/\\\\/g') ;; esac; export "\$k=\$v"; done &lt; "\$HOME/.config/rmuxd/env"; fi; exec "${BIN_PATH}"</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -284,9 +284,9 @@ setup_autostart_macos() {
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_DIR}/rtd.stdout.log</string>
+  <string>${LOG_DIR}/rmuxd.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/rtd.stderr.log</string>
+  <string>${LOG_DIR}/rmuxd.stderr.log</string>
 </dict>
 </plist>
 EOF
@@ -300,7 +300,7 @@ EOF
     launchctl load -w "$PLIST" 2>/dev/null || true
   fi
   echo "Auto-start enabled via macOS LaunchAgent: ${PLIST}"
-  echo "Logs: ${LOG_DIR}/rtd.stdout.log"
+  echo "Logs: ${LOG_DIR}/rmuxd.stdout.log"
 }
 
 if [ "$NO_AUTOSTART" != "1" ]; then
