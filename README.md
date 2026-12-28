@@ -2,6 +2,14 @@
 
 An ultra-lightweight remote gateway built directly on **`tmux` Control Mode (`tmux -C`)**. On startup, `rmuxd` automatically discovers every live local `tmux` server, screens and filters agent output, handles routine prompts automatically, and streams terminal I/O and alerts to a built-in Web / iPad PWA client—purpose-built for managing dozens of coding agents across multiple Linux and macOS machines.
 
+## Quick Install (Linux & macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh
+```
+
+Or download packages (`.deb`, `.rpm`, `.pkg`, `.tar.gz`) directly from [GitHub Releases](https://github.com/Gold-Farmer/rmux/releases/latest).
+
 ## Key Features
 
 - **Zero-Config Auto-Discovery**: Running `rmuxd` automatically scans `$TMUX_TMPDIR/tmux-<uid>/` (default `/tmp/tmux-<uid>/`) for live `tmux` server sockets (probing via Unix sockets to skip stale files), attaches to new servers as they appear, and cleans up exited ones. Optional `-L` / `-S` flags pin a specific server.
