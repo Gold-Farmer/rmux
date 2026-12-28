@@ -25,6 +25,8 @@ type Pane struct {
 	Title           string `json:"title"`
 	Width           int    `json:"width"`
 	Height          int    `json:"height"`
+	WindowWidth     int    `json:"window_width"`
+	WindowHeight    int    `json:"window_height"`
 	Active          bool   `json:"active"`
 	SessionAttached bool   `json:"session_attached"`
 }
@@ -93,6 +95,8 @@ var ListPanesFormat = strings.Join([]string{
 	"#{pane_height}",
 	"#{pane_active}",
 	"#{session_attached}",
+	"#{window_width}",
+	"#{window_height}",
 }, ListPanesSep)
 
 // ParsePanes parses output lines produced by ListPanesFormat.
@@ -110,6 +114,11 @@ func ParsePanes(out string) []Pane {
 		paneIdx, _ := strconv.Atoi(parts[4])
 		w, _ := strconv.Atoi(parts[8])
 		h, _ := strconv.Atoi(parts[9])
+		var ww, wh int
+		if len(parts) >= 14 {
+			ww, _ = strconv.Atoi(parts[12])
+			wh, _ = strconv.Atoi(parts[13])
+		}
 
 		panes = append(panes, Pane{
 			PaneID:          parts[0],
@@ -123,6 +132,8 @@ func ParsePanes(out string) []Pane {
 			Title:           parts[7],
 			Width:           w,
 			Height:          h,
+			WindowWidth:     ww,
+			WindowHeight:    wh,
 			Active:          parts[10] == "1",
 			SessionAttached: parts[11] != "0" && parts[11] != "",
 		})
@@ -157,6 +168,9 @@ var PaneStateFormat = strings.Join([]string{
 	"#{mouse_sgr_flag}",
 	"#{scroll_region_upper}",
 	"#{scroll_region_lower}",
+	"#{alternate_on}",
+	"#{origin_flag}",
+	"#{pane_width}",
 }, ListPanesSep)
 
 // PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, input modes,
@@ -176,6 +190,12 @@ type PaneCursor struct {
 	HasScrollRegion   bool
 	ScrollRegionUpper int
 	ScrollRegionLower int
+	AlternateOn       bool
+	HasAlternateOn    bool
+	OriginMode        bool
+	HasOriginMode     bool
+	PaneWidth         int
+	HasPaneWidth      bool
 }
 
 // ParsePaneCursor parses output produced by PaneStateFormat or the legacy
@@ -214,6 +234,14 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 			scrollLower = l
 		}
 	}
+	paneWidth := 0
+	hasPaneWidth := false
+	if len(fields) > 15 && fields[15] != "" {
+		if width, widthErr := strconv.Atoi(fields[15]); widthErr == nil && width > 0 {
+			paneWidth = width
+			hasPaneWidth = true
+		}
+	}
 	return PaneCursor{
 		X:                 x,
 		Y:                 y,
@@ -229,6 +257,12 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 		HasScrollRegion:   hasScrollRegion,
 		ScrollRegionUpper: scrollUpper,
 		ScrollRegionLower: scrollLower,
+		AlternateOn:       flag(13),
+		HasAlternateOn:    len(fields) > 13 && fields[13] != "",
+		OriginMode:        flag(14),
+		HasOriginMode:     len(fields) > 14 && fields[14] != "",
+		PaneWidth:         paneWidth,
+		HasPaneWidth:      hasPaneWidth,
 	}, nil
 }
 

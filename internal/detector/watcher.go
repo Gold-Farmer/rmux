@@ -359,6 +359,8 @@ func (w *Watcher) syncTopology(ctx context.Context, initial bool) {
 				tr.state.PaneIndex != p.PaneIndex ||
 				tr.state.Width != p.Width ||
 				tr.state.Height != p.Height ||
+				tr.state.WindowWidth != p.WindowWidth ||
+				tr.state.WindowHeight != p.WindowHeight ||
 				cmdChanged
 			tr.state.Pane = p
 			if metaChanged {

@@ -75,6 +75,7 @@
         <div class="term-toolbar-right">
           <button id="btn-pin-session" class="small-btn hidden" title="置顶并优先提醒当前会话">📌 Pin</button>
           <button id="btn-analyze" class="small-btn hidden" title="调用 LLM 立即判读当前屏幕">✨ AI精判</button>
+          <button id="btn-auto-resize" class="small-btn" title="终端尺寸自适应当前窗口（开启后会同步调整 tmux 窗口宽高）">⤢ 自适应</button>
           <button id="btn-font-dec" class="small-btn" title="缩小字体">A-</button>
           <button id="btn-font-inc" class="small-btn" title="放大字体">A+</button>
           <button id="btn-toggle-touchbar" class="small-btn" title="切换触控快捷栏">⌨️</button>
@@ -312,6 +313,7 @@
 
   <script src="/vendor/xterm.min.js"></script>
   <script src="/vendor/addon-fit.min.js"></script>
+  <script src="/terminal-geometry.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

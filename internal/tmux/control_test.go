@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -132,6 +133,31 @@ func TestParsePaneCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePaneCursor full modes: %v", err)
 	}
+
+	alt, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f1\n")
+	if err != nil || !alt.HasAlternateOn || !alt.AlternateOn {
+		t.Fatalf("expected alternate screen state, got %+v, err=%v", alt, err)
+	}
+	legacyAlt, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f\n")
+	if err != nil || legacyAlt.HasAlternateOn {
+		t.Fatalf("blank alternate state should remain unknown, got %+v, err=%v", legacyAlt, err)
+	}
+
+	origin, err := ParsePaneCursor("7\x1f3\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f2\x1f7\x1f0\x1f1\n")
+	if err != nil || !origin.HasOriginMode || !origin.OriginMode {
+		t.Fatalf("expected origin mode, got %+v, err=%v", origin, err)
+	}
+	legacyOrigin, err := ParsePaneCursor("7\x1f3\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f2\x1f7\x1f0\x1f\n")
+	if err != nil || legacyOrigin.HasOriginMode {
+		t.Fatalf("blank origin state should remain unknown, got %+v, err=%v", legacyOrigin, err)
+	}
+	widthCursor, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f1\x1f0\x1f80\n")
+	if err != nil || !widthCursor.HasPaneWidth || widthCursor.PaneWidth != 80 {
+		t.Fatalf("expected pane width 80, got %+v, err=%v", widthCursor, err)
+	}
+	if legacyOrigin.HasPaneWidth {
+		t.Fatalf("legacy cursor unexpectedly has pane width: %+v", legacyOrigin)
+	}
 	if full.X != 7 || full.Y != 2 || !full.Visible ||
 		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
 		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR ||
@@ -251,6 +277,108 @@ func TestControlHubHydrationBoundary(t *testing.T) {
 	<-cc.closed
 }
 
+func TestOrderedRepaintBoundaryPreservesOutputOrder(t *testing.T) {
+	hub := NewControlHub(NewClient("/nonexistent/tmux-test", "default", ""))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+	cc := &ControlConn{sessionName: "work", stdin: outW, closed: make(chan struct{})}
+	hub.conns["work"] = cc
+	go cc.readLoop(inR, hub.handleOutput, hub.handleTopology)
+	commands := bufio.NewReader(outR)
+	writeReply := func(data string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, data); err != nil {
+			t.Fatalf("write Control Mode reply: %v", err)
+		}
+	}
+	go func() {
+		_, _ = commands.ReadString('\n')
+		_, _ = commands.ReadString('\n')
+		writeReply("%begin 1 1 1\nINITIAL\n%end 1 1 1\n%begin 1 2 1\n3 0 1\n%end 1 2 1\n")
+	}()
+	snap, _, events, cancel, requestRepaint, err := hub.SubscribeAndHydrateOrdered(context.Background(), "%0", "work", 150, true)
+	if err != nil {
+		t.Fatalf("SubscribeAndHydrateOrdered: %v", err)
+	}
+	defer cancel()
+	if snap != "INITIAL" {
+		t.Fatalf("initial snapshot = %q, want INITIAL", snap)
+	}
+	requestRepaint()
+	go func() {
+		_, _ = commands.ReadString('\n')
+		_, _ = commands.ReadString('\n')
+		writeReply("%output %0 BEFORE\n%begin 1 3 1\nSNAPSHOT\n%end 1 3 1\n%output %0 AFTER\n%begin 1 4 1\n4 1 1\n%end 1 4 1\n")
+	}()
+	read := func(want string) PaneStreamEvent {
+		t.Helper()
+		select {
+		case event, ok := <-events:
+			if !ok {
+				t.Fatal("ordered event channel closed")
+			}
+			if got := string(event.Data); got != want {
+				t.Fatalf("event data = %q, want %q (repaint=%v)", got, want, event.Repaint != nil)
+			}
+			return event
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event %q", want)
+			return PaneStreamEvent{}
+		}
+	}
+	read("BEFORE")
+	var marker PaneStreamEvent
+	select {
+	case marker = <-events:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for repaint marker")
+	}
+	if marker.Repaint == nil {
+		t.Fatalf("expected repaint marker, got data %q", marker.Data)
+	}
+	select {
+	case result := <-marker.Repaint.Result:
+		if result.Snapshot != "SNAPSHOT" || result.Cursor == nil || result.Cursor.X != 4 || result.Err != nil {
+			t.Fatalf("repaint result = %+v, want snapshot and cursor", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for repaint result")
+	}
+	read("AFTER")
+}
+
+func TestCapturePairIgnoresLateCallbackAfterTimeout(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	cc := &ControlConn{sessionName: "work", stdin: outW, closed: make(chan struct{})}
+	go cc.readLoop(inR, nil, nil)
+	commands := bufio.NewReader(outR)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	called := atomic.Bool{}
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := capturePair(ctx, cc, "%0", 0, true, func(string) {
+			called.Store(true)
+		})
+		result <- err
+	}()
+	_, _ = commands.ReadString('\n')
+	_, _ = commands.ReadString('\n')
+	if err := <-result; err == nil {
+		t.Fatal("capturePair succeeded despite timeout")
+	}
+	_, _ = io.WriteString(inW, "%begin 1 1 1\nLATE\n%end 1 1 1\n%begin 1 2 1\n3 0 1\n%end 1 2 1\n")
+	time.Sleep(20 * time.Millisecond)
+	if called.Load() {
+		t.Fatal("capture callback ran after capturePair returned")
+	}
+	_ = inW.Close()
+	_ = outW.Close()
+	<-cc.closed
+}
+
 func TestDefaultSocketDir(t *testing.T) {
 	uidDir := fmt.Sprintf("tmux-%d", os.Getuid())
 
@@ -324,5 +452,60 @@ func TestSubscribeAndHydrateLinesPreservation(t *testing.T) {
 	cancelNeg()
 	if snapNeg != "SCREEN150" {
 		t.Fatalf("snap for lines=-1 = %q, want SCREEN150", snapNeg)
+	}
+}
+
+func TestControlHubResizeWindow(t *testing.T) {
+	hub := NewControlHub(NewClient("/nonexistent/tmux-test", "default", ""))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+
+	cc := &ControlConn{
+		sessionName: "work",
+		stdin:       outW,
+		closed:      make(chan struct{}),
+	}
+	hub.conns["work"] = cc
+
+	gotCmdCh := make(chan string, 1)
+	go cc.readLoop(inR, hub.handleOutput, hub.handleTopology)
+	go func() {
+		reader := bufio.NewReader(outR)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "resize-window") {
+				gotCmdCh <- line
+				_, _ = io.WriteString(inW, "%begin 1 1 1\n%end 1 1 1\n")
+			}
+		}
+	}()
+	defer inW.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Invalid sizes rejected without issuing command.
+	for _, bad := range [][2]int{{10, 30}, {600, 30}, {80, 2}, {80, 300}} {
+		if err := hub.ResizeWindow(ctx, "%5", bad[0], bad[1]); err == nil {
+			t.Fatalf("ResizeWindow(%d, %d) expected error, got nil", bad[0], bad[1])
+		}
+	}
+
+	if err := hub.ResizeWindow(ctx, "%5", 132, 42); err != nil {
+		t.Fatalf("ResizeWindow(132, 42) unexpected error: %v", err)
+	}
+	select {
+	case cmd := <-gotCmdCh:
+		want := `resize-window -t "%5" -x 132 -y 42`
+		if cmd != want {
+			t.Fatalf("sent tmux cmd = %q, want %q", cmd, want)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for resize-window command")
 	}
 }

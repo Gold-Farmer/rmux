@@ -283,6 +283,14 @@ func (m *ServerManager) SendSpecialKey(ctx context.Context, qualifiedPaneID, key
 	return hub.SendSpecialKey(ctx, rawID, key)
 }
 
+func (m *ServerManager) ResizeWindow(ctx context.Context, qualifiedPaneID string, cols, rows int) error {
+	hub, rawID, err := m.resolveHub(qualifiedPaneID)
+	if err != nil {
+		return err
+	}
+	return hub.ResizeWindow(ctx, rawID, cols, rows)
+}
+
 func (m *ServerManager) SubscribePaneOutput(qualifiedPaneID string) (chan []byte, func(), error) {
 	hub, rawID, err := m.resolveHub(qualifiedPaneID)
 	if err != nil {
@@ -298,6 +306,14 @@ func (m *ServerManager) SubscribeAndHydrate(ctx context.Context, qualifiedPaneID
 		return "", nil, nil, nil, err
 	}
 	return hub.SubscribeAndHydrate(ctx, rawID, lines, withANSI)
+}
+
+func (m *ServerManager) SubscribeAndHydrateOrdered(ctx context.Context, qualifiedPaneID, sessionName string, lines int, withANSI bool) (string, *PaneCursor, <-chan PaneStreamEvent, func(), func(), error) {
+	hub, rawID, err := m.resolveHub(qualifiedPaneID)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	return hub.SubscribeAndHydrateOrdered(ctx, rawID, sessionName, lines, withANSI)
 }
 
 // NewSession creates a session on the specified socket (or "default" / pinned server if empty).
