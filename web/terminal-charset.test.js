@@ -12,7 +12,7 @@ const terminalCode = appSource.slice(
   appSource.indexOf("  const termResizeDebouncer"),
   appSource.indexOf("  const els ="),
 ) + appSource.slice(
-  appSource.indexOf("  function cancelTerminalResize"),
+  appSource.indexOf("  function syncTerminalSessionBinding"),
   appSource.indexOf("  function recoverAllConnections"),
 );
 
@@ -73,6 +73,10 @@ function text(ws, value) {
   ws.onmessage({ data: new TextEncoder().encode(value).buffer });
 }
 
+function bytes(ws, value) {
+  ws.onmessage({ data: Uint8Array.from(value).buffer });
+}
+
 function repaint(ws, alternateOn, hasSnapshot, snapshot) {
   ws.onmessage({ data: JSON.stringify({ type: "repaint_begin", alternate_on: alternateOn, has_snapshot: hasSnapshot }) });
   if (hasSnapshot) text(ws, snapshot);
@@ -129,6 +133,45 @@ test("alternate exit barrier restores DEC charset before snapshot and live outpu
   assert.equal(term.buffer.active.getLine(1).getCell(0).getChars(), "─");
 });
 
+test("split CSI, OSC, and UTF-8 continuations survive a repaint and trigger one fresh capture", async () => {
+  const cases = [
+    { before: "HELLO\x1b[31", after: "mRED", expected: "HELLORED" },
+    { before: "HELLO\x1b]0;title", after: "\x07RED", expected: "HELLORED" },
+  ];
+  for (const item of cases) {
+    const { term, ws } = makeHarness();
+    text(ws, item.before);
+    repaint(ws, false, true, "\x1b[2J\x1b[Hstale snapshot");
+    text(ws, item.after);
+    await drain(term);
+    assert.equal(term.buffer.active.getLine(0).translateToString(true), item.expected);
+    assert.equal(ws.sent.filter((frame) => {
+      try { return JSON.parse(frame).type === "repaint"; } catch (_) { return false; }
+    }).length, 1);
+  }
+
+  const { term, ws } = makeHarness();
+  text(ws, "HELLO");
+  bytes(ws, [0xc3]);
+  repaint(ws, false, true, "\x1b[2J\x1b[Hstale snapshot");
+  bytes(ws, [0xa9, ...new TextEncoder().encode("RED")]);
+  await drain(term);
+  assert.equal(term.buffer.active.getLine(0).translateToString(true), "HELLOéRED");
+  assert.equal(ws.sent.filter((frame) => {
+    try { return JSON.parse(frame).type === "repaint"; } catch (_) { return false; }
+  }).length, 1);
+
+  const noSnapshot = makeHarness();
+  text(noSnapshot.ws, "HELLO\x1b[31");
+  repaint(noSnapshot.ws, false, false);
+  text(noSnapshot.ws, "mRED");
+  await drain(noSnapshot.term);
+  assert.equal(noSnapshot.term.buffer.active.getLine(0).translateToString(true), "HELLORED");
+  assert.equal(noSnapshot.ws.sent.filter((frame) => {
+    try { return JSON.parse(frame).type === "repaint"; } catch (_) { return false; }
+  }).length, 1);
+});
+
 test("stale snapshot callback does not overwrite a new generation's charset", async () => {
   const { context, pane, sockets, term, ws } = makeHarness();
   text(ws, "\x1b(0");
@@ -157,4 +200,21 @@ test("stale snapshot callback does not overwrite a new generation's charset", as
   await drain(term);
 
   assert.equal(term.buffer.active.getLine(1).translateToString(true), "NEWq");
+});
+
+test("session metadata change rebinds once without resize, including a pending disconnect retry", () => {
+  const { context, pane, sockets, ws } = makeHarness();
+  ws.onclose();
+  pane.session_name = "destination";
+  context.syncTerminalSessionBinding();
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1].url.includes("session=destination"), true);
+
+  context.openTerminalWS(pane, { resetOnOpen: true });
+  assert.equal(sockets.length, 3);
+  sockets[2].open();
+  assert.equal(sockets[2].sent.filter((frame) => {
+    try { return JSON.parse(frame).type === "resize"; } catch (_) { return false; }
+  }).length, 0);
+  assert.equal(context.state.termPassiveBinding, null);
 });

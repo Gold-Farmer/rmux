@@ -31,6 +31,9 @@
     termRepaintContext: null,
     termSupportsRepaint: false,
     termExpectedRepaintSnapshot: null,
+    termDeferredRepaint: null,
+    termBoundIdentity: null,
+    termPassiveBinding: null,
     termHydrationReady: true,
     termHydrationFrames: [],
     cmdkIdx: 0,
@@ -1018,6 +1021,7 @@
       node.connected = true;
       updateConnectionHeader();
       renderAll();
+      syncTerminalSessionBinding();
       connectNodeWS(node);
       connectNodeAlertsWS(node);
 
@@ -1199,6 +1203,7 @@
           node.panes = ev.panes;
           reconcilePermissionQueue(node);
           renderAll();
+          syncTerminalSessionBinding();
           if (state.requestedPaneID) {
             applyRequestedPane();
           }
@@ -2364,6 +2369,16 @@
     syncTerminalGeometry(p);
   }
 
+  function syncTerminalSessionBinding() {
+    if (state.viewMode !== "terminal") return;
+    const pane = findSelectedPane();
+    if (!pane || !state.termBoundIdentity) return;
+    const identity = `${pane._key}\u0000${pane.session_name || ""}`;
+    if (state.termBoundIdentity === identity) return;
+    state.termPassiveBinding = identity;
+    openTerminalWS(pane, { resetOnOpen: true, allowResizeIntent: false });
+  }
+
   function cancelTerminalResize() {
     termResizeDebouncer.cancel();
     state.lastSentTermSize = null;
@@ -2490,6 +2505,10 @@
     if (!context || !state.termSupportsRepaint || !ws || ws.readyState !== WebSocket.OPEN ||
         context.gen !== state.termGen || context.ws !== ws || !pane ||
         pane._key !== context.selectedKey || pane.pane_id !== context.paneID) return false;
+    if (!terminalParserAtBoundary(state.term)) {
+      deferTerminalRepaint(context);
+      return false;
+    }
     try {
       ws.send(JSON.stringify({ type: "repaint" }));
       if (state.termRepaintContext === context) state.termRepaintContext = null;
@@ -2554,6 +2573,8 @@
     state.termHydrationReady = true;
     state.termHydrationFrames = [];
     state.termExpectedRepaintSnapshot = null;
+    state.termDeferredRepaint = null;
+    state.termBoundIdentity = null;
     state.termGen++;
     clearTermReconnect();
     if (state.termWS) {
@@ -2566,6 +2587,24 @@
       prev.onclose = null;
       try { prev.close(); } catch (_) {}
     }
+  }
+
+  function deferTerminalRepaint(context) {
+    const pane = findSelectedPane();
+    if (!pane || context.gen !== state.termGen || context.ws !== state.termWS ||
+        pane._key !== context.selectedKey || pane.pane_id !== context.paneID) return;
+    if (state.termRepaintTimer) clearTimeout(state.termRepaintTimer);
+    state.termRepaintTimer = null;
+    state.termRepaintContext = null;
+    if (!state.termDeferredRepaint || state.termDeferredRepaint.gen !== context.gen || state.termDeferredRepaint.ws !== context.ws) {
+      state.termDeferredRepaint = {
+        gen: context.gen,
+        ws: context.ws,
+        selectedKey: context.selectedKey,
+        paneID: context.paneID,
+      };
+    }
+    state.term.write("", maybeRequestDeferredRepaint);
   }
 
   function scheduleTermReconnect(paneKey, gen, openOptions) {
@@ -2584,6 +2623,10 @@
   }
 
   function openTerminalWS(pane, options = {}) {
+    const identity = `${pane._key}\u0000${pane.session_name || ""}`;
+    if (state.termPassiveBinding === identity) {
+      options = { ...options, resetOnOpen: true, allowResizeIntent: false };
+    }
     const {
       resetOnOpen = false,
       hydrateLines = null,
@@ -2593,6 +2636,8 @@
     state.termHydrationReady = !resetOnOpen;
     state.termHydrationFrames = [];
     state.termExpectedRepaintSnapshot = null;
+    state.termDeferredRepaint = null;
+    state.termBoundIdentity = identity;
     state.termSupportsRepaint = false;
     const gen = state.termGen;
     const paneKey = pane._key;
@@ -2628,6 +2673,9 @@
 
     ws.onopen = () => {
       if (gen !== state.termGen || state.termWS !== ws) return;
+      if (state.termPassiveBinding === identity) {
+        state.termPassiveBinding = null;
+      }
       clearTermReconnect();
       state.termRetryAttempts = 0;
       state.lastSentTermSize = null;
@@ -2685,6 +2733,7 @@
     if (expectedSnapshot && expectedSnapshot.gen === state.termGen && expectedSnapshot.ws === state.termWS &&
         data instanceof ArrayBuffer) {
       state.termExpectedRepaintSnapshot = null;
+      if (expectedSnapshot.skip) return;
       state.termHydrationReady = false;
       writeRepaintSnapshot(state.term, new Uint8Array(data), expectedSnapshot, () => {
         state.termHydrationReady = true;
@@ -2694,7 +2743,7 @@
     }
     if (data instanceof ArrayBuffer) {
       if (expectedSnapshot) state.termExpectedRepaintSnapshot = null;
-      state.term.write(new Uint8Array(data));
+      writeLiveTerminalFrame(new Uint8Array(data));
     } else {
       if (typeof data === "string" && data.startsWith("{")) {
         try {
@@ -2702,6 +2751,7 @@
           if (ctrl && ctrl.type === "pong") return;
           if (ctrl && ctrl.type === "terminal_capabilities") {
             state.termSupportsRepaint = ctrl.repaint === true;
+            if (state.termSupportsRepaint) maybeRequestDeferredRepaint();
             if (state.termSupportsRepaint && state.termRepaintContext && state.termRepaintTimer === null) {
               sendTerminalRepaint(state.termRepaintContext);
             }
@@ -2714,6 +2764,13 @@
             state.termHydrationReady = false;
             state.term.write("", () => {
               if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
+              if (!terminalParserAtBoundary(state.term)) {
+                deferTerminalRepaint({ gen, ws, selectedKey: state.selectedKey, paneID: findSelectedPane()?.pane_id });
+                if (ctrl.has_snapshot === true) state.termExpectedRepaintSnapshot = { gen, ws, skip: true };
+                state.termHydrationReady = true;
+                drainTerminalHydrationFrames();
+                return;
+              }
               state.term.write("\u0018");
               if (typeof ctrl.alternate_on === "boolean") {
                 TerminalGeometry.applyHydrationState(state.term, ctrl.alternate_on);
@@ -2734,7 +2791,53 @@
           }
         } catch (_) {}
       }
+      writeLiveTerminalFrame(data);
+    }
+  }
+
+  function writeLiveTerminalFrame(data) {
+    const deferred = state.termDeferredRepaint;
+    if (!deferred || deferred.gen !== state.termGen || deferred.ws !== state.termWS) {
       state.term.write(data);
+      return;
+    }
+    state.termHydrationReady = false;
+    state.term.write(data, () => {
+      if (deferred.gen !== state.termGen || deferred.ws !== state.termWS || !state.term) return;
+      state.termHydrationReady = true;
+      maybeRequestDeferredRepaint();
+      drainTerminalHydrationFrames();
+    });
+  }
+
+  function terminalParserAtBoundary(term) {
+    const input = term && term._core && term._core._inputHandler;
+    const parser = input && input._parser;
+    const interim = input && input._utf8Decoder && input._utf8Decoder.interim;
+    if (!parser || parser.currentState !== 0 || !interim || typeof interim.length !== "number") return false;
+    for (let index = 0; index < interim.length; index++) {
+      if (interim[index] !== 0) return false;
+    }
+    return true;
+  }
+
+  function maybeRequestDeferredRepaint() {
+    const deferred = state.termDeferredRepaint;
+    if (!deferred) return false;
+    const pane = findSelectedPane();
+    if (deferred.gen !== state.termGen || deferred.ws !== state.termWS ||
+        deferred.selectedKey !== state.selectedKey || !pane || pane.pane_id !== deferred.paneID ||
+        state.termBoundIdentity !== `${pane._key}\u0000${pane.session_name || ""}`) {
+      state.termDeferredRepaint = null;
+      return false;
+    }
+    if (!state.termSupportsRepaint || !terminalParserAtBoundary(state.term)) return false;
+    state.termDeferredRepaint = null;
+    try {
+      deferred.ws.send(JSON.stringify({ type: "repaint" }));
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -2823,6 +2926,7 @@
 
   function selectPane(pane) {
     state.selectedKey = pane._key;
+    state.termPassiveBinding = null;
     renderPaneList();
     updateActiveHeader();
     syncAlertConfigUI();
