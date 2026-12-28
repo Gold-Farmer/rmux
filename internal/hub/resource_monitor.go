@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Gold-Farmer/rmux/internal/sysinfo"
@@ -91,11 +92,14 @@ func (a *Aggregator) checkAllNodeResources(ctx context.Context, now time.Time) {
 		a.localName: {},
 	}
 
-	// 1. Check local host metrics
+	// 1. Check local host metrics and broadcast immediately
 	localMetrics := a.LocalMetrics()
-	events := a.evaluateNodeMetrics(a.localName, localMetrics, cfg, now)
+	localEvents := a.evaluateNodeMetrics(a.localName, localMetrics, cfg, now)
+	for _, ev := range localEvents {
+		a.broadcast(ev)
+	}
 
-	// 2. Snapshot connected peers and fetch their latest metrics
+	// 2. Snapshot connected peers and fetch their latest metrics concurrently with bounded concurrency
 	type peerTarget struct {
 		name string
 		rt   *peerRuntime
@@ -112,41 +116,60 @@ func (a *Aggregator) checkAllNodeResources(ctx context.Context, now time.Time) {
 	}
 	a.mu.RUnlock()
 
-	for _, t := range targets {
-		if ctx.Err() != nil {
-			return
-		}
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		m, err := a.fetchPeerMetrics(reqCtx, t.cfg.BaseURL, t.cfg.Token)
-		cancel()
-		if err != nil {
-			a.mu.Lock()
-			if cur, ok := a.peers[t.name]; ok && cur == t.rt {
-				if cur.metrics != nil {
-					cur.metricsStale = true
-				}
-				cur.metricsError = err.Error()
+	if len(targets) > 0 {
+		const maxConcurrentMetricFetches = 8
+		sem := make(chan struct{}, maxConcurrentMetricFetches)
+		var wg sync.WaitGroup
+
+		for _, t := range targets {
+			if ctx.Err() != nil {
+				break
 			}
-			a.mu.Unlock()
-			continue
+			wg.Add(1)
+			go func(t peerTarget) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+
+				reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				m, err := a.fetchPeerMetrics(reqCtx, t.cfg.BaseURL, t.cfg.Token)
+				if err != nil {
+					a.mu.Lock()
+					if cur, ok := a.peers[t.name]; ok && cur == t.rt {
+						if cur.metrics != nil {
+							cur.metricsStale = true
+						}
+						cur.metricsError = err.Error()
+					}
+					a.mu.Unlock()
+					return
+				}
+				mc := m
+				a.mu.Lock()
+				if cur, ok := a.peers[t.name]; ok && cur == t.rt {
+					cur.metrics = &mc
+					cur.metricsAt = time.Now()
+					cur.metricsStale = false
+					cur.metricsError = ""
+				}
+				a.mu.Unlock()
+
+				evalNow := time.Now()
+				peerEvents := a.evaluateNodeMetrics(t.name, m, cfg, evalNow)
+				for _, ev := range peerEvents {
+					a.broadcast(ev)
+				}
+			}(t)
 		}
-		mc := m
-		a.mu.Lock()
-		if cur, ok := a.peers[t.name]; ok && cur == t.rt {
-			cur.metrics = &mc
-			cur.metricsAt = now
-			cur.metricsStale = false
-			cur.metricsError = ""
-		}
-		a.mu.Unlock()
-		events = append(events, a.evaluateNodeMetrics(t.name, m, cfg, now)...)
+		wg.Wait()
 	}
 
 	a.pruneResourceStates(activeNodes)
-
-	for _, ev := range events {
-		a.broadcast(ev)
-	}
 }
 
 func (a *Aggregator) evaluateNodeMetrics(nodeName string, m sysinfo.Metrics, cfg ResourceMonitorConfig, now time.Time) []HubEvent {

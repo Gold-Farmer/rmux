@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -239,5 +240,87 @@ func TestResourceExhaustionAlertsCooldownHysteresisAndMultiDisk(t *testing.T) {
 	agg.mu.RUnlock()
 	if remaining != 0 {
 		t.Fatalf("expected gpu1 resource states pruned, remaining=%d", remaining)
+	}
+}
+
+func TestCheckAllNodeResourcesConcurrentPeers(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	// 3 peers each delaying 300ms on /api/metrics
+	var peerURLs []string
+	for i := 0; i < 3; i++ {
+		hostname := fmt.Sprintf("peer-host-%d", i)
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/health":
+				_ = json.NewEncoder(w).Encode(map[string]any{"hostname": hostname, "instance_id": "i-" + hostname})
+			case "/api/metrics":
+				time.Sleep(300 * time.Millisecond)
+				_ = json.NewEncoder(w).Encode(sysinfo.Metrics{MemTotalBytes: 100, MemUsedBytes: 10, MemPercent: 10})
+			case "/ws/events":
+				c, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				for {
+					if _, _, err := c.ReadMessage(); err != nil {
+						return
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer s.Close()
+		peerURLs = append(peerURLs, s.URL)
+	}
+
+	agg := NewAggregator("hub-local", nil, "", nil)
+	agg.SetResourceMonitorConfig(ResourceMonitorConfig{
+		CheckInterval: 0,
+		MemPercent:    90,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, unsub := agg.Subscribe()
+	defer unsub()
+
+	var peers []PeerConfig
+	for i, u := range peerURLs {
+		peers = append(peers, PeerConfig{Name: fmt.Sprintf("peer-%d", i), BaseURL: u, Token: "tok"})
+	}
+
+	if err := agg.Start(ctx, peers); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if len(agg.ListPeers()) == 3 {
+			connected := true
+			for _, p := range agg.ListPeers() {
+				if !p.Connected {
+					connected = false
+				}
+			}
+			if connected {
+				break
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for peers to connect")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	tStart := time.Now()
+	agg.checkAllNodeResources(ctx, tStart)
+	tElapsed := time.Since(tStart)
+	if tElapsed >= 600*time.Millisecond {
+		t.Fatalf("checkAllNodeResources took %v, expected concurrent execution < 600ms", tElapsed)
 	}
 }
