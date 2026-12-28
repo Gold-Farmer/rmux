@@ -30,6 +30,7 @@
     termRepaintTimer: null,
     termRepaintContext: null,
     termSupportsRepaint: false,
+    termExpectedRepaintSnapshot: null,
     termHydrationReady: true,
     termHydrationFrames: [],
     cmdkIdx: 0,
@@ -2552,6 +2553,7 @@
     state.termRepaintContext = null;
     state.termHydrationReady = true;
     state.termHydrationFrames = [];
+    state.termExpectedRepaintSnapshot = null;
     state.termGen++;
     clearTermReconnect();
     if (state.termWS) {
@@ -2590,6 +2592,7 @@
     closeTerminalWS();
     state.termHydrationReady = !resetOnOpen;
     state.termHydrationFrames = [];
+    state.termExpectedRepaintSnapshot = null;
     state.termSupportsRepaint = false;
     const gen = state.termGen;
     const paneKey = pane._key;
@@ -2678,7 +2681,19 @@
       state.termHydrationFrames.push(data);
       return;
     }
+    const expectedSnapshot = state.termExpectedRepaintSnapshot;
+    if (expectedSnapshot && expectedSnapshot.gen === state.termGen && expectedSnapshot.ws === state.termWS &&
+        data instanceof ArrayBuffer) {
+      state.termExpectedRepaintSnapshot = null;
+      state.termHydrationReady = false;
+      writeRepaintSnapshot(state.term, new Uint8Array(data), expectedSnapshot, () => {
+        state.termHydrationReady = true;
+        drainTerminalHydrationFrames();
+      });
+      return;
+    }
     if (data instanceof ArrayBuffer) {
+      if (expectedSnapshot) state.termExpectedRepaintSnapshot = null;
       state.term.write(new Uint8Array(data));
     } else {
       if (typeof data === "string" && data.startsWith("{")) {
@@ -2695,6 +2710,7 @@
           if (ctrl && ctrl.type === "repaint_begin") {
             const gen = state.termGen;
             const ws = state.termWS;
+            state.termExpectedRepaintSnapshot = ctrl.has_snapshot === true ? { gen, ws } : null;
             state.termHydrationReady = false;
             state.term.write("", () => {
               if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
@@ -2702,8 +2718,13 @@
               if (typeof ctrl.alternate_on === "boolean") {
                 TerminalGeometry.applyHydrationState(state.term, ctrl.alternate_on);
               }
-              state.termHydrationReady = true;
-              drainTerminalHydrationFrames();
+              const releaseFrames = () => {
+                if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
+                state.termHydrationReady = true;
+                drainTerminalHydrationFrames();
+              };
+              if (ctrl.has_snapshot === true) state.term.write("", releaseFrames);
+              else releaseFrames();
             });
             return;
           }
@@ -2714,6 +2735,44 @@
         } catch (_) {}
       }
       state.term.write(data);
+    }
+  }
+
+  function writeRepaintSnapshot(term, data, context, drained) {
+    // Only clear xterm's active charset projection while painting ordinary snapshot text;
+    // keep G0-G3 designations and the saved cursor intact for the following live stream.
+    const core = term && term._core;
+    const charsetService = core && core._charsetService;
+    const canProjectDefaultCharset = !!charsetService &&
+      Object.prototype.hasOwnProperty.call(charsetService, "charset");
+    const activeCharset = canProjectDefaultCharset ? charsetService.charset : undefined;
+    const activeGLevel = charsetService && charsetService.glevel;
+    const activeCharsets = charsetService && Array.isArray(charsetService._charsets)
+      ? charsetService._charsets.slice(0, 4)
+      : null;
+    let restored = false;
+    const restoreCharset = () => {
+      if (restored) return;
+      restored = true;
+      if (canProjectDefaultCharset && core._charsetService === charsetService) {
+        const current = context.gen === state.termGen && context.ws === state.termWS && state.term === term;
+        const sameDesignations = activeCharsets && charsetService.glevel === activeGLevel &&
+          activeCharsets.every((charset, index) => charsetService._charsets[index] === charset);
+        if (current || sameDesignations) charsetService.charset = activeCharset;
+      }
+    };
+    let completed = false;
+    const finish = () => {
+      restoreCharset();
+      if (completed) return;
+      completed = true;
+      if (context.gen === state.termGen && context.ws === state.termWS && state.term === term) drained();
+    };
+    if (canProjectDefaultCharset) charsetService.charset = undefined;
+    try {
+      term.write(data, finish);
+    } catch (_) {
+      finish();
     }
   }
 

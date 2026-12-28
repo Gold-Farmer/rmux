@@ -1315,10 +1315,11 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 				if result.Cursor != nil && result.Cursor.HasAlternateOn {
 					alternate = result.Cursor.AlternateOn
 				}
-				if err := writeJSONMsg(map[string]any{"type": "repaint_begin", "alternate_on": alternate}); err != nil {
+				hydrated := formatHydration(result.Snapshot, result.Cursor)
+				if err := writeJSONMsg(map[string]any{"type": "repaint_begin", "alternate_on": alternate, "has_snapshot": hydrated != ""}); err != nil {
 					return
 				}
-				if hydrated := formatHydration(result.Snapshot, result.Cursor); hydrated != "" {
+				if hydrated != "" {
 					if err := writeBin([]byte(hydrated)); err != nil {
 						return
 					}
