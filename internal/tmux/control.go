@@ -528,7 +528,7 @@ func (h *ControlHub) SubscribePaneOutput(paneID string) (chan []byte, func()) {
 // synchronized on the Control Mode stream so output already included in the snapshot is not
 // replayed, while output emitted strictly after the snapshot is queued on the returned channel.
 func (h *ControlHub) SubscribeAndHydrate(ctx context.Context, paneID string, lines int, withANSI bool) (string, *PaneCursor, chan []byte, func(), error) {
-	if lines <= 0 {
+	if lines < 0 {
 		lines = 150
 	}
 	sub := &paneSub{ch: make(chan []byte, 128), ready: false}
@@ -566,7 +566,11 @@ func (h *ControlHub) SubscribeAndHydrate(ctx context.Context, paneID string, lin
 		if withANSI {
 			ansiFlag = " -e"
 		}
-		captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(paneID), lines)
+		startArg := fmt.Sprintf("-%d", lines)
+		if lines == 0 {
+			startArg = "0"
+		}
+		captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S %s", ansiFlag, QuoteTmux(paneID), startArg)
 		cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux(PaneStateFormat))
 		var captureDone atomic.Bool
 		var capturedSnap string
@@ -636,14 +640,18 @@ func (h *ControlHub) ListPanes(ctx context.Context) ([]Pane, error) {
 
 // CapturePane captures a pane via Control Mode pipe (zero fork), falling back to CLI.
 func (h *ControlHub) CapturePane(ctx context.Context, target string, lines int, withANSI bool) (string, error) {
-	if lines <= 0 {
+	if lines < 0 {
 		lines = 60
 	}
 	ansiFlag := ""
 	if withANSI {
 		ansiFlag = " -e"
 	}
-	cmd := fmt.Sprintf("capture-pane -p%s -t %s -S -%d", ansiFlag, QuoteTmux(target), lines)
+	startArg := fmt.Sprintf("-%d", lines)
+	if lines == 0 {
+		startArg = "0"
+	}
+	cmd := fmt.Sprintf("capture-pane -p%s -t %s -S %s", ansiFlag, QuoteTmux(target), startArg)
 	if out, err := h.Exec(ctx, cmd); err == nil {
 		return out, nil
 	}

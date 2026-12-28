@@ -234,10 +234,14 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 
 // CapturePane captures the last N lines of a pane. If withANSI is true, escape sequences are preserved.
 func (c *Client) CapturePane(ctx context.Context, target string, lines int, withANSI bool) (string, error) {
-	if lines <= 0 {
+	if lines < 0 {
 		lines = 60
 	}
-	args := []string{"capture-pane", "-p", "-t", target, "-S", fmt.Sprintf("-%d", lines)}
+	startArg := fmt.Sprintf("-%d", lines)
+	if lines == 0 {
+		startArg = "0"
+	}
+	args := []string{"capture-pane", "-p", "-t", target, "-S", startArg}
 	if withANSI {
 		args = append(args, "-e")
 	}

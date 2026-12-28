@@ -1,11 +1,13 @@
 package tmux
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -261,5 +263,66 @@ func TestDefaultSocketDir(t *testing.T) {
 	t.Setenv("TMUX_TMPDIR", "/custom/tmux-tmp")
 	if got, want := DefaultSocketDir(), filepath.Join("/custom/tmux-tmp", uidDir); got != want {
 		t.Fatalf("DefaultSocketDir() with TMUX_TMPDIR = %q, want %q", got, want)
+	}
+}
+
+func TestSubscribeAndHydrateLinesPreservation(t *testing.T) {
+	hub := NewControlHub(NewClient("/nonexistent/tmux-test", "default", ""))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+
+	cc := &ControlConn{
+		sessionName: "work",
+		stdin:       outW,
+		closed:      make(chan struct{}),
+	}
+	hub.conns["work"] = cc
+
+	go cc.readLoop(inR, hub.handleOutput, hub.handleTopology)
+	go func() {
+		reader := bufio.NewReader(outR)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "capture-pane") {
+				if strings.Contains(line, "-S 0") {
+					_, _ = io.WriteString(inW, "%begin 1 1 1\nSCREEN0\n%end 1 1 1\n")
+				} else if strings.Contains(line, "-S -150") {
+					_, _ = io.WriteString(inW, "%begin 1 1 1\nSCREEN150\n%end 1 1 1\n")
+				} else {
+					_, _ = io.WriteString(inW, "%begin 1 1 1\nOTHER\n%end 1 1 1\n")
+				}
+			} else if strings.HasPrefix(line, "display-message") {
+				_, _ = io.WriteString(inW, "%begin 1 2 1\n0 0 1 0 0 0 0 0 0 0 0\n%end 1 2 1\n")
+			}
+		}
+	}()
+	defer inW.Close()
+
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelCtx()
+
+	// Test lines == 0 -> -S 0
+	snap0, _, _, cancel0, err0 := hub.SubscribeAndHydrate(ctx, "%0", 0, true)
+	if err0 != nil {
+		t.Fatalf("SubscribeAndHydrate lines=0: %v", err0)
+	}
+	cancel0()
+	if snap0 != "SCREEN0" {
+		t.Fatalf("snap for lines=0 = %q, want SCREEN0", snap0)
+	}
+
+	// Test lines == -1 -> -S -150
+	snapNeg, _, _, cancelNeg, errNeg := hub.SubscribeAndHydrate(ctx, "%0", -1, true)
+	if errNeg != nil {
+		t.Fatalf("SubscribeAndHydrate lines=-1: %v", errNeg)
+	}
+	cancelNeg()
+	if snapNeg != "SCREEN150" {
+		t.Fatalf("snap for lines=-1 = %q, want SCREEN150", snapNeg)
 	}
 }
