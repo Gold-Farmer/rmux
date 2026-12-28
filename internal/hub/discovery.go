@@ -26,12 +26,24 @@ type RegisterRequest struct {
 	Token   string `json:"token,omitempty"`
 }
 
+// RegisterResponse is returned by a Hub's POST /api/peers/register.
+type RegisterResponse struct {
+	OK      bool   `json:"ok"`
+	BaseURL string `json:"base_url,omitempty"`
+	Token   string `json:"token,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // StartHubReporter periodically registers this rtd instance with a central Hub URL
-// so you never have to manually list peers on the Hub.
-func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advertiseURL string, listenPort int, useTLS bool, clientTLS *tls.Config) {
+// so you never have to manually list peers on the Hub. If one side has a token and
+// the other does not, the token is automatically synced.
+func StartHubReporter(ctx context.Context, hubURL string, getToken func() string, adoptToken func(string) bool, nodeName, advertiseURL string, listenPort int, useTLS bool, clientTLS *tls.Config) {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if hubURL == "" {
 		return
+	}
+	if getToken == nil {
+		getToken = func() string { return "" }
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if clientTLS != nil {
@@ -45,12 +57,13 @@ func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advert
 	}
 
 	sendOnce := func() {
+		curToken := strings.TrimSpace(getToken())
 		reqBody := RegisterRequest{
 			Name:    nodeName,
 			BaseURL: strings.TrimRight(strings.TrimSpace(advertiseURL), "/"),
 			Scheme:  scheme,
 			Port:    listenPort,
-			Token:   sharedToken,
+			Token:   curToken,
 		}
 		data, _ := json.Marshal(reqBody)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/peers/register", bytes.NewReader(data))
@@ -58,17 +71,26 @@ func StartHubReporter(ctx context.Context, hubURL, sharedToken, nodeName, advert
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if sharedToken != "" {
-			req.Header.Set("Authorization", "Bearer "+sharedToken)
+		if curToken != "" {
+			req.Header.Set("Authorization", "Bearer "+curToken)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("[discover] register to hub %s failed: %v", hubURL, err)
 			return
 		}
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
 			log.Printf("[discover] register to hub %s returned HTTP %d", hubURL, resp.StatusCode)
+			return
+		}
+		var regResp RegisterResponse
+		if err := json.NewDecoder(resp.Body).Decode(&regResp); err == nil {
+			if regResp.Token != "" && curToken == "" && adoptToken != nil {
+				if adoptToken(regResp.Token) {
+					log.Printf("[discover] synced auth token from hub %s", hubURL)
+				}
+			}
 		}
 	}
 
@@ -94,11 +116,20 @@ type udpBeacon struct {
 	Sig     string `json:"sig"`
 }
 
+const openLANDiscoveryKey = "rtd-lan-open"
+
+func effectiveBeaconKey(token string) string {
+	if token == "" {
+		return openLANDiscoveryKey
+	}
+	return token
+}
+
 func signBeacon(token, scheme, name string, port int, ts int64) string {
 	if scheme == "" {
 		scheme = "http"
 	}
-	mac := hmac.New(sha256.New, []byte(token))
+	mac := hmac.New(sha256.New, []byte(effectiveBeaconKey(token)))
 	_, _ = fmt.Fprintf(mac, "rtd|%s|%s|%d|%d", scheme, name, port, ts)
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -115,22 +146,32 @@ func verifyBeacon(token string, b udpBeacon, now time.Time) bool {
 	return hmac.Equal([]byte(expected), []byte(b.Sig))
 }
 
+func verifyBeaconForDiscovery(curToken string, b udpBeacon, now time.Time) bool {
+	if verifyBeacon(curToken, b, now) {
+		return true
+	}
+	return curToken != "" && verifyBeacon("", b, now)
+}
+
 // StartLANDiscovery broadcasts HMAC-signed presence beacons over UDP and listens for
-// peers sharing the same token on the local network (zero IP configuration!).
-func StartLANDiscovery(ctx context.Context, agg *Aggregator, nodeName string, httpPort, udpPort int, sharedToken string, useTLS bool) {
-	if sharedToken == "" || httpPort <= 0 || udpPort <= 0 {
+// peers sharing the same token (or open mode when no token is configured) on the local network.
+func StartLANDiscovery(ctx context.Context, agg *Aggregator, nodeName string, httpPort, udpPort int, getToken func() string, useTLS bool) {
+	if httpPort <= 0 || udpPort <= 0 {
 		return
+	}
+	if getToken == nil {
+		getToken = func() string { return "" }
 	}
 	scheme := "http"
 	if useTLS {
 		scheme = "https"
 	}
 
-	go listenUDPBeacons(ctx, agg, nodeName, udpPort, sharedToken)
-	go broadcastUDPBeacons(ctx, nodeName, scheme, httpPort, udpPort, sharedToken)
+	go listenUDPBeacons(ctx, agg, nodeName, udpPort, getToken)
+	go broadcastUDPBeacons(ctx, nodeName, scheme, httpPort, udpPort, getToken)
 }
 
-func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udpPort int, sharedToken string) {
+func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udpPort int, getToken func() string) {
 	pc, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", udpPort))
 	if err != nil {
 		log.Printf("[discover] UDP listen on :%d unavailable: %v", udpPort, err)
@@ -157,7 +198,8 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 		if err := json.Unmarshal(buf[:n], &b); err != nil {
 			continue
 		}
-		if b.Name == selfName || !verifyBeacon(sharedToken, b, time.Now()) {
+		curToken := strings.TrimSpace(getToken())
+		if b.Name == selfName || !verifyBeaconForDiscovery(curToken, b, time.Now()) {
 			continue
 		}
 		udpAddr, ok := addr.(*net.UDPAddr)
@@ -169,20 +211,20 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 			scheme = "http"
 		}
 		peerURL := fmt.Sprintf("%s://%s:%d", scheme, udpAddr.IP.String(), b.Port)
-		if existing, exists := agg.getPeerConfig(b.Name); exists && existing.BaseURL == peerURL {
+		if existing, exists := agg.getPeerConfig(b.Name); exists && existing.BaseURL == peerURL && existing.Token == curToken {
 			continue
 		}
 		if err := agg.UpsertPeer(PeerConfig{
 			Name:    b.Name,
 			BaseURL: peerURL,
-			Token:   sharedToken,
+			Token:   curToken,
 		}, false); err == nil {
 			log.Printf("[discover] auto-discovered LAN peer %q at %s", b.Name, peerURL)
 		}
 	}
 }
 
-func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort, udpPort int, sharedToken string) {
+func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort, udpPort int, getToken func() string) {
 	dst := &net.UDPAddr{
 		IP:   net.IPv4bcast,
 		Port: udpPort,
@@ -196,13 +238,14 @@ func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort,
 
 	send := func() {
 		ts := time.Now().Unix()
+		curToken := strings.TrimSpace(getToken())
 		b := udpBeacon{
 			Service: "rtd",
 			Scheme:  scheme,
 			Name:    selfName,
 			Port:    httpPort,
 			TS:      ts,
-			Sig:     signBeacon(sharedToken, scheme, selfName, httpPort, ts),
+			Sig:     signBeacon(curToken, scheme, selfName, httpPort, ts),
 		}
 		if data, err := json.Marshal(b); err == nil {
 			_, _ = conn.Write(data)

@@ -99,7 +99,9 @@ public final class RemoteTmuxStore: ObservableObject {
     private func fetchPanesInternal(expectedGeneration: UInt64?) async -> FetchResult {
         guard let url = URL(string: "\(normalizedBaseURL)/api/panes") else { return .unauthorized }
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         do {
             let (data, resp) = try await session.data(for: req)
             if let expectedGeneration, (Task.isCancelled || connectionGeneration != expectedGeneration) {
@@ -130,7 +132,9 @@ public final class RemoteTmuxStore: ObservableObject {
               let url = URL(string: "\(normalizedBaseURL)/api/panes/\(encodedID)/send") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let payload: [String: Any] = [
@@ -147,9 +151,11 @@ public final class RemoteTmuxStore: ObservableObject {
     }
 
     public func terminalWebURL() -> URL? {
-        guard let encodedToken = QueryEncoder.encodeValue(token),
-              var comps = URLComponents(string: normalizedBaseURL) else { return nil }
-        comps.percentEncodedQuery = "token=\(encodedToken)"
+        guard var comps = URLComponents(string: normalizedBaseURL) else { return nil }
+        if !token.isEmpty {
+            guard let encodedToken = QueryEncoder.encodeValue(token) else { return nil }
+            comps.percentEncodedQuery = "token=\(encodedToken)"
+        }
         return comps.url
     }
 
@@ -162,8 +168,14 @@ public final class RemoteTmuxStore: ObservableObject {
         let wsBase = normalizedBaseURL
             .replacingOccurrences(of: "https://", with: "wss://")
             .replacingOccurrences(of: "http://", with: "ws://")
-        guard let encodedToken = QueryEncoder.encodeValue(token),
-              let url = URL(string: "\(wsBase)/ws/events?token=\(encodedToken)") else { return }
+        let wsURLString: String
+        if token.isEmpty {
+            wsURLString = "\(wsBase)/ws/events"
+        } else {
+            guard let encodedToken = QueryEncoder.encodeValue(token) else { return }
+            wsURLString = "\(wsBase)/ws/events?token=\(encodedToken)"
+        }
+        guard let url = URL(string: wsURLString) else { return }
 
         let task = session.webSocketTask(with: url)
         self.wsTask = task
@@ -199,7 +211,7 @@ public final class RemoteTmuxStore: ObservableObject {
     }
 
     private func scheduleReconnect(generation: UInt64) {
-        guard connectionGeneration == generation, !token.isEmpty else { return }
+        guard connectionGeneration == generation, !normalizedBaseURL.isEmpty else { return }
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             do {
@@ -210,7 +222,7 @@ public final class RemoteTmuxStore: ObservableObject {
             guard let self,
                   !Task.isCancelled,
                   self.connectionGeneration == generation,
-                  !self.token.isEmpty else {
+                  !self.normalizedBaseURL.isEmpty else {
                 return
             }
             switch await self.fetchPanesInternal(expectedGeneration: generation) {

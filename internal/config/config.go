@@ -1,15 +1,17 @@
 package config
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var tokenMu sync.RWMutex
 
 type Config struct {
 	ShowVersion  bool
@@ -67,7 +69,7 @@ func Load() *Config {
 
 	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print version information and exit")
 	flag.StringVar(&cfg.ListenAddr, "listen", envOr("RTMUX_LISTEN", "0.0.0.0:7681"), "HTTP listen address (host:port)")
-	flag.StringVar(&cfg.Token, "token", os.Getenv("RTMUX_TOKEN"), "Auth bearer token (auto-generated if empty)")
+	flag.StringVar(&cfg.Token, "token", os.Getenv("RTMUX_TOKEN"), "Optional auth bearer token (disabled if empty; auto-synced with connected peers)")
 	flag.StringVar(&cfg.TmuxBin, "tmux", envOr("RTMUX_BIN", "tmux"), "Path to tmux binary")
 	flag.StringVar(&cfg.SocketName, "L", os.Getenv("RTMUX_SOCKET_NAME"), "tmux server socket name (-L)")
 	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
@@ -129,12 +131,38 @@ func Load() *Config {
 		cfg.ResourceCheckInterval = time.Duration(*resourceCheckSec) * time.Second
 	}
 
-	if cfg.Token == "" {
-		cfg.Token = generateToken(24)
-		cfg.TokenAutoGen = true
-	}
+	cfg.Token = strings.TrimSpace(cfg.Token)
 
 	return cfg
+}
+
+// GetToken returns the active auth token safely (empty means auth is disabled).
+func (c *Config) GetToken() string {
+	tokenMu.RLock()
+	defer tokenMu.RUnlock()
+	return c.Token
+}
+
+// AdoptToken reconciles a peer's token with this node's token:
+//   - both empty: no token required (adopted=false, matched=true)
+//   - local empty, peer non-empty: adopts peer's token (adopted=true, matched=true)
+//   - local non-empty, peer empty: keeps local token (adopted=false, matched=true)
+//   - both non-empty: returns matched=true only if equal (constant-time)
+func (c *Config) AdoptToken(peerToken string) (adopted bool, matched bool) {
+	peerToken = strings.TrimSpace(peerToken)
+	tokenMu.Lock()
+	defer tokenMu.Unlock()
+	if c.Token == "" {
+		if peerToken == "" {
+			return false, true
+		}
+		c.Token = peerToken
+		return true, true
+	}
+	if peerToken == "" {
+		return false, true
+	}
+	return false, subtle.ConstantTimeCompare([]byte(c.Token), []byte(peerToken)) == 1
 }
 
 func (c *Config) LLMEnabled() bool {
@@ -179,12 +207,4 @@ func envFloatOr(key string, fallback float64) float64 {
 		}
 	}
 	return fallback
-}
-
-func generateToken(numBytes int) string {
-	b := make([]byte, numBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "rtmux-dev-token"
-	}
-	return hex.EncodeToString(b)
 }

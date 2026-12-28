@@ -153,7 +153,7 @@
           <input id="peer-url-input" type="text" placeholder="http://100.64.0.2:7681" required />
         </div>
         <div class="form-row" style="margin-top:6px">
-          <input id="peer-token-input" type="password" placeholder="远端 rtd Token" required />
+          <input id="peer-token-input" type="password" placeholder="远端 rtd Token（可选，留空自动同步）" />
           <button type="submit" class="btn-primary">添加到 Hub 汇总</button>
         </div>
       </form>
@@ -164,7 +164,7 @@
       <form id="auth-form">
         <div class="form-row">
           <input id="node-url-input" type="text" placeholder="留空默认当前站点" />
-          <input id="token-input" type="password" placeholder="Hub Auth Token" required />
+          <input id="token-input" type="password" placeholder="Hub Auth Token（可选，无 Token 直接留空）" />
         </div>
         <div class="modal-actions">
           <button type="button" id="btn-close-auth" class="btn-secondary">关闭</button>

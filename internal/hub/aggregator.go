@@ -158,6 +158,8 @@ type Aggregator struct {
 	forwardClient        *http.Client
 	wsDialer             *websocket.Dialer
 	terminalPingInterval time.Duration
+	getToken             func() string
+	adoptToken           func(string) bool
 	peerPingInterval     time.Duration
 	peerPongWait         time.Duration
 	collector            *sysinfo.Collector
@@ -815,6 +817,129 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 	}
 }
 
+// SetTokenSync configures optional token getter and adoption callback so peers
+// can synchronize tokens when one side has a token and the other does not.
+func (a *Aggregator) SetTokenSync(getToken func() string, adoptToken func(string) bool) {
+	a.mu.Lock()
+	a.getToken = getToken
+	a.adoptToken = adoptToken
+	a.mu.Unlock()
+}
+
+// ApplySyncedToken updates any tracked peers that currently have an empty token
+// to use the newly adopted cluster token, and pushes the token to already-connected
+// open peers so they immediately adopt it too.
+func (a *Aggregator) ApplySyncedToken(token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	type pushTarget struct {
+		rt   *peerRuntime
+		name string
+	}
+	a.mu.Lock()
+	var toPush []pushTarget
+	for _, rt := range a.peers {
+		if rt.cfg.Token == "" {
+			rt.cfg.Token = token
+			if rt.connected || rt.cancel != nil {
+				toPush = append(toPush, pushTarget{rt: rt, name: rt.cfg.Name})
+			}
+		}
+	}
+	parentCtx := a.activeCtx
+	if parentCtx == nil {
+		parentCtx = a.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	a.mu.Unlock()
+
+	for _, target := range toPush {
+		target := target
+		go func() {
+			ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+			defer cancel()
+			if err := a.syncPeerToken(ctx, target.rt); err != nil {
+				log.Printf("[hub] failed to push synced token to peer %q: %v", target.name, err)
+			}
+		}()
+	}
+}
+
+func (a *Aggregator) syncPeerToken(ctx context.Context, rt *peerRuntime) error {
+	a.mu.RLock()
+	getToken := a.getToken
+	adoptToken := a.adoptToken
+	peerName := rt.cfg.Name
+	baseURL := rt.cfg.BaseURL
+	cfgTok := strings.TrimSpace(rt.cfg.Token)
+	a.mu.RUnlock()
+
+	if getToken == nil && adoptToken == nil {
+		return nil
+	}
+	localTok := ""
+	if getToken != nil {
+		localTok = strings.TrimSpace(getToken())
+	}
+	sendTok := localTok
+	if sendTok == "" {
+		sendTok = cfgTok
+	}
+
+	payload, _ := json.Marshal(map[string]string{"token": sendTok})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/auth/sync", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if sendTok != "" {
+		req.Header.Set("Authorization", "Bearer "+sendTok)
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		// Older peer without /api/auth/sync; fall back to existing behavior.
+		return nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("peer token mismatch (HTTP 401)")
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("peer token sync failed (HTTP %d)", resp.StatusCode)
+	}
+
+	var syncResp struct {
+		OK    bool   `json:"ok"`
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<14)).Decode(&syncResp); err != nil {
+		return nil
+	}
+	synced := strings.TrimSpace(syncResp.Token)
+	if synced != "" {
+		if adoptToken != nil {
+			if !adoptToken(synced) {
+				return fmt.Errorf("peer token mismatch (concurrent token adoption)")
+			}
+			if localTok == "" {
+				log.Printf("[hub] synced auth token from peer %q", peerName)
+			}
+		}
+		a.mu.Lock()
+		rt.cfg.Token = synced
+		a.mu.Unlock()
+	}
+	return nil
+}
+
 func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error {
 	// Fetch health/hostname and LLM capability first
 	if info, err := a.fetchPeerHealth(ctx, rt.cfg); err == nil {
@@ -873,7 +998,16 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		a.mu.Unlock()
 	}
 
-	wsURL, err := toWSURL(rt.cfg.BaseURL, "/ws/events?scope=local", rt.cfg.Token)
+	if err := a.syncPeerToken(ctx, rt); err != nil {
+		return err
+	}
+
+	a.mu.RLock()
+	peerBaseURL := rt.cfg.BaseURL
+	peerTok := rt.cfg.Token
+	a.mu.RUnlock()
+
+	wsURL, err := toWSURL(peerBaseURL, "/ws/events?scope=local", peerTok)
 	if err != nil {
 		return err
 	}
