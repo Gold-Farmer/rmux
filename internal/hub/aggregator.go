@@ -843,7 +843,7 @@ func (a *Aggregator) ApplySyncedToken(token string) {
 	for _, rt := range a.peers {
 		if rt.cfg.Token == "" {
 			rt.cfg.Token = token
-			if rt.connected {
+			if rt.connected || rt.cancel != nil {
 				toPush = append(toPush, pushTarget{rt: rt, name: rt.cfg.Name})
 			}
 		}
