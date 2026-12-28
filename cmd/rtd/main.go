@@ -89,6 +89,12 @@ func main() {
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
+	resCfg := hub.DefaultResourceMonitorConfig()
+	resCfg.CheckInterval = cfg.ResourceCheckInterval
+	resCfg.MemPercent = cfg.AlertMemPercent
+	resCfg.DiskPercent = cfg.AlertDiskPercent
+	resCfg.CPUPercent = cfg.AlertCPUPercent
+	agg.SetResourceMonitorConfig(resCfg)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}
@@ -238,6 +244,31 @@ func bridgeHubEvent(notifier *notify.Manager, host string, ev hub.HubEvent) {
 				}
 			}
 			notifier.Publish(alert)
+		}
+	case "node_alert":
+		if ev.Title != "" || ev.Message != "" {
+			node := ev.Node
+			if node == "" {
+				node = host
+			}
+			title := ev.Title
+			if title == "" {
+				title = "节点异常: " + node
+			}
+			reason := ev.Reason
+			if reason == "" {
+				reason = "节点监控告警"
+			}
+			notifier.Publish(notify.Alert{
+				ID:        ev.EventID,
+				Kind:      notify.KindError,
+				Node:      node,
+				Target:    node,
+				Title:     title,
+				Body:      ev.Message,
+				Reason:    reason,
+				CreatedAt: ev.Timestamp,
+			})
 		}
 	}
 }

@@ -53,11 +53,14 @@ type AggregatedPane struct {
 
 // HubEvent is the unified event pushed by the Hub's /ws/events.
 type HubEvent struct {
-	Type      string           `json:"type"` // "snapshot", "attention", "auto_handled"
+	Type      string           `json:"type"` // "snapshot", "attention", "new_text", "auto_handled", "node_alert"
 	EventID   string           `json:"event_id,omitempty"`
 	Timestamp time.Time        `json:"timestamp"`
 	Panes     []AggregatedPane `json:"panes,omitempty"`
 	Pane      *AggregatedPane  `json:"pane,omitempty"`
+	Node      string           `json:"node,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Reason    string           `json:"reason,omitempty"`
 	Message   string           `json:"message,omitempty"`
 }
 
@@ -135,7 +138,11 @@ type localWatcher interface {
 	Subscribe() (chan detector.Event, func())
 }
 
-const defaultTerminalPingInterval = 25 * time.Second
+const (
+	defaultTerminalPingInterval = 25 * time.Second
+	defaultPeerPingInterval     = 15 * time.Second
+	defaultPeerPongWait         = 35 * time.Second
+)
 
 var errSelfPeer = errors.New("peer endpoint resolves to local node")
 
@@ -150,10 +157,14 @@ type Aggregator struct {
 	forwardClient        *http.Client
 	wsDialer             *websocket.Dialer
 	terminalPingInterval time.Duration
+	peerPingInterval     time.Duration
+	peerPongWait         time.Duration
 	collector            *sysinfo.Collector
 
 	mu              sync.RWMutex
 	localLLMEnabled bool
+	resourceCfg     ResourceMonitorConfig
+	resourceStates  map[string]*resourceAlertState
 	peers           map[string]*peerRuntime
 	subs            map[chan HubEvent]struct{}
 	localSubs       map[chan HubEvent]struct{}
@@ -209,7 +220,11 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		},
 		wsDialer:             &dialer,
 		terminalPingInterval: defaultTerminalPingInterval,
+		peerPingInterval:     defaultPeerPingInterval,
+		peerPongWait:         defaultPeerPongWait,
 		collector:            sysinfo.NewCollector(),
+		resourceCfg:          DefaultResourceMonitorConfig(),
+		resourceStates:       make(map[string]*resourceAlertState),
 		peers:                make(map[string]*peerRuntime),
 		subs:                 make(map[chan HubEvent]struct{}),
 		localSubs:            make(map[chan HubEvent]struct{}),
@@ -243,6 +258,8 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 
 	// Forward local watcher events into the unified Hub broadcast
 	go a.forwardLocalEvents(ctx)
+	// Periodically monitor local and connected peer host resources for exhaustion alerts
+	go a.runResourceMonitor(ctx)
 	return nil
 }
 
@@ -713,17 +730,34 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 			return
 		}
 		a.mu.Lock()
+		wasConnected := rt.connected
 		rt.connected = false
 		if err != nil {
 			rt.lastError = err.Error()
 		}
 		a.mu.Unlock()
 
+		now := time.Now()
 		a.broadcast(HubEvent{
 			Type:      "snapshot",
-			Timestamp: time.Now(),
+			Timestamp: now,
 			Panes:     a.Snapshot(),
 		})
+		if wasConnected {
+			reason := "连接已断开"
+			if err != nil {
+				reason = err.Error()
+			}
+			a.broadcast(HubEvent{
+				Type:      "node_alert",
+				EventID:   newHubEventID(),
+				Timestamp: now,
+				Node:      rt.cfg.Name,
+				Title:     fmt.Sprintf("节点离线: %s", rt.cfg.Name),
+				Reason:    "节点心跳超时或断连",
+				Message:   fmt.Sprintf("节点 %s (%s) 已离线: %s", rt.cfg.Name, rt.cfg.BaseURL, reason),
+			})
+		}
 
 		select {
 		case <-ctx.Done():
@@ -812,13 +846,49 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 	a.mu.Unlock()
 	log.Printf("[hub] connected to peer %q (%s)", rt.cfg.Name, rt.cfg.BaseURL)
 
+	pingInterval := a.peerPingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultPeerPingInterval
+	}
+	pongWait := a.peerPongWait
+	if pongWait <= 0 {
+		pongWait = defaultPeerPongWait
+	}
+	if pongWait <= pingInterval {
+		pongWait = pingInterval * 2
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+		a.mu.Lock()
+		rt.lastSyncAt = time.Now()
+		a.mu.Unlock()
+		return nil
+	})
+
 	connDone := make(chan struct{})
 	defer close(connDone)
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-connDone:
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-connDone:
+				return
+			case <-ticker.C:
+				writeTimeout := pingInterval
+				if writeTimeout > 10*time.Second {
+					writeTimeout = 10 * time.Second
+				}
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
 		}
 	}()
 
@@ -827,6 +897,7 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 		if err != nil {
 			return err
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		var ev HubEvent
 		if err := json.Unmarshal(msg, &ev); err != nil {
 			continue

@@ -42,3 +42,28 @@ func TestBridgeHubEventDeduplicatesSameEventID(t *testing.T) {
 		t.Fatalf("expected single acked alert %s, got len=%d unread=%d alerts=%+v", ev.EventID, len(alerts), unread, alerts)
 	}
 }
+
+func TestBridgeHubEventPublishesNodeAlertAsError(t *testing.T) {
+	notifier, err := notify.NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	bridgeHubEvent(notifier, "hub", hub.HubEvent{
+		Type:      "node_alert",
+		EventID:   "ev_node_001",
+		Timestamp: now,
+		Node:      "gpu1",
+		Title:     "内存即将耗尽: gpu1 (93.5%)",
+		Reason:    "节点内存占用超过阈值",
+		Message:   "节点 gpu1 内存使用率达到 93.5%",
+	})
+
+	alerts, unread := notifier.List(false, 20)
+	if len(alerts) != 1 || unread != 1 {
+		t.Fatalf("expected 1 unread node alert, got len=%d unread=%d", len(alerts), unread)
+	}
+	if alerts[0].Kind != notify.KindError || alerts[0].Node != "gpu1" || alerts[0].Title != "内存即将耗尽: gpu1 (93.5%)" {
+		t.Fatalf("unexpected bridged node alert: %+v", alerts[0])
+	}
+}
