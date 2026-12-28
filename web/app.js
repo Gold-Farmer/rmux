@@ -1002,7 +1002,7 @@
     return exp + jitter;
   }
 
-  function attachWSHeartbeat(ws, { pingMs = 15000, timeoutMs = 5000 } = {}) {
+  function attachWSHeartbeat(ws, { pingMs = 15000, timeoutMs = 5000, onTimeout = null } = {}) {
     let pingTimer = null;
     let pongTimer = null;
     let stopped = false;
@@ -1030,7 +1030,11 @@
         ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
       } catch (_) {
         stop();
-        try { ws.close(); } catch (_) {}
+        if (typeof onTimeout === "function") {
+          onTimeout();
+        } else {
+          try { ws.close(); } catch (_) {}
+        }
         return;
       }
       const wait = typeof overrideTimeoutMs === "number" ? overrideTimeoutMs : timeoutMs;
@@ -1038,7 +1042,11 @@
         pongTimer = null;
         if (stopped) return;
         stop();
-        try { ws.close(); } catch (_) {}
+        if (typeof onTimeout === "function") {
+          onTimeout();
+        } else {
+          try { ws.close(); } catch (_) {}
+        }
       }, wait);
     }
 
@@ -1083,7 +1091,19 @@
       ? "/ws/events"
       : `/ws/events?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
-    const hb = attachWSHeartbeat(ws);
+    const hb = attachWSHeartbeat(ws, {
+      onTimeout: () => {
+        if (node.ws !== ws || !isNodeActive(node)) return;
+        hb.stop();
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        node.ws = null;
+        node.connected = false;
+        try { ws.close(); } catch (_) {}
+        updateConnectionHeader();
+        clearNodeWSRetry(node);
+        connectNodeWS(node);
+      }
+    });
     node.ws = ws;
 
     ws.onopen = () => {
@@ -1180,7 +1200,16 @@
       ? "/ws/alerts"
       : `/ws/alerts?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
-    const hb = attachWSHeartbeat(ws);
+    const hb = attachWSHeartbeat(ws, {
+      onTimeout: () => {
+        if (!isNodeActive(node) || node.alertsWS !== ws) return;
+        hb.stop();
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        node.alertsWS = null;
+        try { ws.close(); } catch (_) {}
+        connectNodeAlertsWS(node);
+      }
+    });
     node.alertsWS = ws;
 
     ws.onopen = () => {
@@ -2379,7 +2408,22 @@
     const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    const hb = attachWSHeartbeat(ws);
+    const hb = attachWSHeartbeat(ws, {
+      onTimeout: () => {
+        if (gen !== state.termGen || state.termWS !== ws) return;
+        hb.stop();
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        state.termWS = null;
+        try { ws.close(); } catch (_) {}
+        if (state.viewMode === "terminal" && state.selectedKey === paneKey) {
+          const current = findSelectedPane();
+          if (current && isNodeActive(current._node) && current._node.token) {
+            state.termRetryAttempts = 0;
+            openTerminalWS(current, { resetOnOpen: true });
+          }
+        }
+      }
+    });
     state.termWS = ws;
 
     ws.onopen = () => {
