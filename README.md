@@ -93,7 +93,12 @@ Start `rtd` with zero flags:
 rtd
 ```
 
-`rtd` listens on `0.0.0.0:7681` and prints an auto-generated auth token on startup (or uses `--token` / `RTMUX_TOKEN`). Open `http://<host>:7681` in your browser or iPad, enter the token, and you will see all active `tmux` sessions on the machine.
+`rtd` listens on `0.0.0.0:7681` with **no auth token by default** (ideal inside a private NetBird / Tailscale / WireGuard network). Open `http://<host>:7681` in your browser or iPad and you will immediately see all active `tmux` sessions—no login required.
+
+To enable authentication, pass `--token <secret>` (or set `RTMUX_TOKEN`). When two `rtd` nodes connect:
+- **Neither has a token** → connects directly with no token.
+- **One has a token, the other does not** → connects and **automatically syncs the token** to the tokenless node.
+- **Both have tokens** → tokens **must match** (mismatched tokens are rejected with `401`).
 
 ### 2. Multi-Machine Cluster (Hub + Worker Nodes)
 
@@ -101,16 +106,16 @@ Run `rtd` on every machine you want to monitor, then connect them using any of t
 
 - **Method A — Worker Auto-Registration (recommended for NetBird / Tailscale / WireGuard)**:
   ```bash
-  # Hub node (no --peers needed):
-  rtd --token "shared-secret"
+  # Hub node (no flags required; add --token "shared-secret" to protect the cluster):
+  rtd
 
-  # Any worker node (Linux or macOS):
-  rtd --token "shared-secret" --hub "http://<hub-ip>:7681"
+  # Any worker node (Linux or macOS; auto-syncs token if Hub has one):
+  rtd --hub "http://<hub-ip>:7681"
   ```
-- **Method B — Zero-Config LAN Auto-Discovery (HMAC-signed UDP, no plaintext token)**:
+- **Method B — Zero-Config LAN Auto-Discovery (UDP broadcast)**:
   ```bash
-  # Run the exact same command on every machine on the LAN:
-  rtd --token "shared-secret" --discover
+  # Run the exact same command on every machine on the LAN (optional --token):
+  rtd --discover
   ```
 - **Method C — Explicit Peer List**:
   ```bash

@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("POST /api/auth/sync", s.handleAuthSync)
 
 	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
@@ -112,7 +113,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
-	mux.HandleFunc("POST /api/peers/register", s.requireAuth(s.handleRegisterPeer))
+	mux.HandleFunc("POST /api/peers/register", s.handleRegisterPeer)
 	mux.HandleFunc("DELETE /api/peers/{name}", s.requireAuth(s.handleDeletePeer))
 
 	// Independent Alerts / Notification API (REST + SSE + WebSocket)
@@ -165,17 +166,26 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 }
 
 func (s *Server) sessionCookieValue() string {
-	return base64.RawURLEncoding.EncodeToString([]byte(s.cfg.Token))
+	return base64.RawURLEncoding.EncodeToString([]byte(s.cfg.GetToken()))
+}
+
+func bearerTokenFromRequest(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
 }
 
 func (s *Server) checkToken(r *http.Request) bool {
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		if provided := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); provided != "" {
-			return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
-		}
+	cur := s.cfg.GetToken()
+	if cur == "" {
+		return true
+	}
+	if provided := bearerTokenFromRequest(r); provided != "" {
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(cur)) == 1
 	}
 	if provided := r.URL.Query().Get("token"); provided != "" {
-		return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(cur)) == 1
 	}
 	if c, err := r.Cookie(s.sessionCookieName()); err == nil {
 		if provided := strings.TrimSpace(c.Value); provided != "" {
@@ -186,6 +196,11 @@ func (s *Server) checkToken(r *http.Request) bool {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	cur := s.cfg.GetToken()
+	if cur == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_required": false})
+		return
+	}
 	var req struct {
 		Token string `json:"token"`
 	}
@@ -193,7 +208,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.cfg.Token)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(cur)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
@@ -206,7 +221,34 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   86400 * 30,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_required": true})
+}
+
+func (s *Server) handleAuthSync(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req)
+	}
+	provided := strings.TrimSpace(req.Token)
+	if provided == "" {
+		provided = bearerTokenFromRequest(r)
+	}
+	adopted, matched := s.cfg.AdoptToken(provided)
+	if !matched {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token mismatch"})
+		return
+	}
+	cur := s.cfg.GetToken()
+	if adopted && s.hub != nil {
+		s.hub.ApplySyncedToken(cur)
+		log.Printf("[rtd] synced auth token from peer (%s)", r.RemoteAddr)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"token": cur,
+	})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -251,13 +293,14 @@ func (s *Server) touchHub(r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"service":     "rtd",
-		"mode":        "tmux-control-mode",
-		"hub_mode":    s.hub.HubMode(),
-		"tls":         s.cfg.TLSEnabled(),
-		"hostname":    s.hostname,
-		"instance_id": s.hub.InstanceID(),
+		"ok":            true,
+		"service":       "rtd",
+		"mode":          "tmux-control-mode",
+		"hub_mode":      s.hub.HubMode(),
+		"auth_required": s.cfg.GetToken() != "",
+		"tls":           s.cfg.TLSEnabled(),
+		"hostname":      s.hostname,
+		"instance_id":   s.hub.InstanceID(),
 		"sockets":     s.activeSockets(),
 		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
@@ -516,24 +559,34 @@ func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
+	provided := strings.TrimSpace(req.Token)
+	if provided == "" {
+		provided = bearerTokenFromRequest(r)
+	}
+	adopted, matched := s.cfg.AdoptToken(provided)
+	if !matched {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token mismatch"})
+		return
+	}
+	cur := s.cfg.GetToken()
+	if adopted && s.hub != nil {
+		s.hub.ApplySyncedToken(cur)
+		log.Printf("[rtd] synced auth token from registering peer %q", req.Name)
+	}
 	baseURL, err := hub.ResolveRemotePeerURL(req, r.RemoteAddr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	tok := req.Token
-	if tok == "" {
-		tok = s.cfg.Token
-	}
 	if err := s.hub.UpsertPeer(hub.PeerConfig{
 		Name:    req.Name,
 		BaseURL: baseURL,
-		Token:   tok,
+		Token:   cur,
 	}, false); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL, "token": cur})
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {

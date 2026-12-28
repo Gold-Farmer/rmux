@@ -2840,7 +2840,6 @@
     e.preventDefault();
     const baseURL = normalizeBaseURL(els.nodeUrlInput.value);
     const token = els.tokenInput.value.trim();
-    if (!token) return;
 
     let node = state.nodes.find((n) => normalizeBaseURL(n.baseURL) === baseURL);
     if (node) {
@@ -3449,7 +3448,26 @@
   setViewMode(state.viewMode);
   loadNodesConfig();
   if (state.nodes.length === 0) {
-    showAuthModal();
+    (async () => {
+      try {
+        const res = await fetch(`${location.origin}/api/health`);
+        if (res.ok) {
+          const info = await res.json();
+          if (info && info.auth_required === false) {
+            const localNode = createNodeState({
+              id: "local",
+              baseURL: location.origin,
+              token: "",
+            });
+            state.nodes.push(localNode);
+            saveNodesConfig();
+            connectNode(localNode);
+            return;
+          }
+        }
+      } catch (_) {}
+      showAuthModal();
+    })();
   } else {
     state.nodes.forEach(connectNode);
   }

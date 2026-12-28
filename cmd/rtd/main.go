@@ -99,6 +99,14 @@ func main() {
 		log.Fatalf("[rtd] invalid --peers: %v", err)
 	}
 	agg := hub.NewAggregator(host, watcher, cfg.PeersFile, clientTLS)
+	adoptToken := func(tok string) bool {
+		adopted, matched := cfg.AdoptToken(tok)
+		if adopted {
+			agg.ApplySyncedToken(tok)
+		}
+		return matched
+	}
+	agg.SetTokenSync(cfg.GetToken, adoptToken)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
 	resCfg := hub.DefaultResourceMonitorConfig()
 	resCfg.CheckInterval = cfg.ResourceCheckInterval
@@ -128,10 +136,10 @@ func main() {
 	listenPort := hub.ParseListenPort(cfg.ListenAddr)
 	if cfg.HubURL != "" {
 		log.Printf("[rtd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
-		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.Token, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
+		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.GetToken, adoptToken, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
 	}
 	if cfg.Discover {
-		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.Token, cfg.TLSEnabled())
+		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.GetToken, cfg.TLSEnabled())
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore, notifier)
@@ -166,10 +174,10 @@ func main() {
 	} else {
 		log.Printf("  Hub aggregation: on-demand standby")
 	}
-	if cfg.TokenAutoGen {
-		log.Printf("  Auth Token (auto-generated): %s", cfg.Token)
+	if cfg.GetToken() == "" {
+		log.Printf("  Auth Token: disabled (open mode; auto-syncs if connected to a tokenized peer)")
 	} else {
-		log.Printf("  Auth Token: (configured via flag/env)")
+		log.Printf("  Auth Token: enabled (configured via flag/env)")
 	}
 	log.Printf("============================================================")
 
