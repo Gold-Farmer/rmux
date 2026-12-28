@@ -1058,7 +1058,7 @@ func TestWSAppLevelPingPong(t *testing.T) {
 }
 
 func TestStandbyHubServerActivationAndForwardedIsolation(t *testing.T) {
-	cfg := &config.Config{Token: "secret-token", NodeName: "standby-node", StandbyHub: true, StandbyIdle: 150 * time.Millisecond}
+	cfg := &config.Config{Token: "secret-token", NodeName: "standby-node"}
 	rules, _ := detector.NewRuleStore("")
 	notifier, err := notify.NewManager(50, "")
 	if err != nil {
