@@ -122,81 +122,26 @@ jobs:
           name: darwin-bins
           path: darwin-bins/*
 
-  build-macos-pkg:
-    name: Build macOS Universal .pkg Installer
-    runs-on: macos-latest
-    needs: build-linux-and-tarballs
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
-      - name: Download darwin binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: darwin-bins
-          path: darwin-bins
-
-      - name: Build universal macOS .pkg
-        shell: bash
-        env:
-          VER: ${{ needs.build-linux-and-tarballs.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p pkgroot/usr/local/bin pkgroot/usr/local/share/rmuxd dist
-          chmod 0755 darwin-bins/rmuxd-darwin-amd64 darwin-bins/rmuxd-darwin-arm64
-
-          lipo -create \
-            darwin-bins/rmuxd-darwin-amd64 \
-            darwin-bins/rmuxd-darwin-arm64 \
-            -output pkgroot/usr/local/bin/rmuxd
-          chmod 0755 pkgroot/usr/local/bin/rmuxd
-          file pkgroot/usr/local/bin/rmuxd
-
-          cp packaging/macos/com.goldfarmer.rmuxd.plist pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
-          chmod 0644 pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
-
-          PKG_VER="${VER%%-*}"
-          pkgbuild \
-            --root pkgroot \
-            --identifier com.goldfarmer.rmuxd \
-            --version "$PKG_VER" \
-            --install-location / \
-            rmuxd-component.pkg
-
-          productbuild \
-            --package rmuxd-component.pkg \
-            "dist/rmuxd_${VER}_darwin_universal.pkg"
-
-      - name: Upload macOS .pkg artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-pkg
-          path: dist/*.pkg
-
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-linux-and-tarballs, build-macos-pkg]
+    needs: [build-linux-and-tarballs]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Download all release artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          name: release-linux-and-tarballs
+          path: release-assets
 
       - name: Assemble release assets & checksums
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          cp artifacts/release-linux-and-tarballs/* release-assets/
-          cp artifacts/release-macos-pkg/* release-assets/
           cp scripts/install.sh release-assets/install.sh
           chmod 0755 release-assets/install.sh
 
@@ -236,8 +181,66 @@ jobs:
               ```
 
             ### macOS Universal Installer (Apple Silicon + Intel)
-            - Download and open `rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg` to install `/usr/local/bin/rmuxd` (and LaunchAgent template `/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist`).
+            - Download and open `rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg` (attached asynchronously once macOS runner completes) to install `/usr/local/bin/rmuxd` (and LaunchAgent template `/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist`).
             - Or install via terminal:
               ```bash
               sudo installer -pkg rmuxd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg -target /
               ```
+
+  build-macos-pkg:
+    name: Build & Attach macOS Universal .pkg Installer (Non-Blocking)
+    runs-on: macos-latest
+    needs: [build-linux-and-tarballs, release]
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Download darwin binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-bins
+          path: darwin-bins
+
+      - name: Build universal macOS .pkg & attach to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-linux-and-tarballs.outputs.tag }}
+          VER: ${{ needs.build-linux-and-tarballs.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkgroot/usr/local/bin pkgroot/usr/local/share/rmuxd dist
+          chmod 0755 darwin-bins/rmuxd-darwin-amd64 darwin-bins/rmuxd-darwin-arm64
+
+          lipo -create \
+            darwin-bins/rmuxd-darwin-amd64 \
+            darwin-bins/rmuxd-darwin-arm64 \
+            -output pkgroot/usr/local/bin/rmuxd
+          chmod 0755 pkgroot/usr/local/bin/rmuxd
+          file pkgroot/usr/local/bin/rmuxd
+
+          cp packaging/macos/com.goldfarmer.rmuxd.plist pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
+          chmod 0644 pkgroot/usr/local/share/rmuxd/com.goldfarmer.rmuxd.plist
+
+          PKG_VER="${VER%%-*}"
+          pkgbuild \
+            --root pkgroot \
+            --identifier com.goldfarmer.rmuxd \
+            --version "$PKG_VER" \
+            --install-location / \
+            rmuxd-component.pkg
+
+          PKG_NAME="rmuxd_${VER}_darwin_universal.pkg"
+          productbuild \
+            --package rmuxd-component.pkg \
+            "dist/${PKG_NAME}"
+
+          gh release download "$TAG" -p checksums.txt -O dist/checksums.txt
+          grep -v "  ${PKG_NAME}\$" dist/checksums.txt > dist/checksums.new || true
+          (cd dist && shasum -a 256 "${PKG_NAME}") >> dist/checksums.new
+          mv dist/checksums.new dist/checksums.txt
+
+          gh release upload "$TAG" "dist/${PKG_NAME}" dist/checksums.txt --clobber
