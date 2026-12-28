@@ -21,6 +21,9 @@
     term: null,
     fitAddon: null,
     resizeObserver: null,
+    autoResize: localStorage.getItem("rtd_auto_resize") !== "0",
+    lastSentTermSize: null,
+    termResizeTimer: null,
     cmdkIdx: 0,
     cmdkItems: [],
   };
@@ -87,6 +90,7 @@
     btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
     btnPinSession: document.getElementById("btn-pin-session"),
     btnAnalyze: document.getElementById("btn-analyze"),
+    btnAutoResize: document.getElementById("btn-auto-resize"),
     btnFontDec: document.getElementById("btn-font-dec"),
     btnFontInc: document.getElementById("btn-font-inc"),
     btnToggleTouchbar: document.getElementById("btn-toggle-touchbar"),
@@ -2346,8 +2350,42 @@
     syncTerminalGeometry(p);
   }
 
-  function syncTerminalGeometry(pane) {
+  function sendTerminalResizeNow() {
+    if (!state.autoResize || !state.term || !state.termWS || state.termWS.readyState !== WebSocket.OPEN) return;
+    const cols = Math.max(20, Math.min(500, Math.floor(state.term.cols || 0)));
+    const rows = Math.max(5, Math.min(200, Math.floor(state.term.rows || 0)));
+    if (cols < 20 || rows < 5) return;
+    const key = `${cols}x${rows}`;
+    if (state.lastSentTermSize === key) return;
+    state.lastSentTermSize = key;
+    try {
+      state.termWS.send(JSON.stringify({ type: "resize", cols, rows }));
+    } catch (_) {}
+  }
+
+  function scheduleTerminalResize(immediate = false) {
+    if (state.termResizeTimer) {
+      clearTimeout(state.termResizeTimer);
+      state.termResizeTimer = null;
+    }
+    if (!state.autoResize) return;
+    if (immediate) {
+      sendTerminalResizeNow();
+      return;
+    }
+    state.termResizeTimer = setTimeout(() => {
+      state.termResizeTimer = null;
+      sendTerminalResizeNow();
+    }, 180);
+  }
+
+  function syncTerminalGeometry(pane, { immediate = false } = {}) {
     if (!state.term) return;
+    if (state.autoResize && state.fitAddon) {
+      try { state.fitAddon.fit(); } catch (_) {}
+      scheduleTerminalResize(immediate);
+      return;
+    }
     const cols = pane && Number(pane.width);
     const rows = pane && Number(pane.height);
     if (Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0) {
@@ -2464,11 +2502,12 @@
       if (gen !== state.termGen || state.termWS !== ws) return;
       clearTermReconnect();
       state.termRetryAttempts = 0;
+      state.lastSentTermSize = null;
       hb.start();
       if (resetOnOpen && state.term) {
         state.term.reset();
-        syncTerminalGeometry(findSelectedPane() || pane);
       }
+      syncTerminalGeometry(findSelectedPane() || pane, { immediate: true });
       if (state.term && !isPermissionModalOpen()) state.term.focus();
     };
     ws.onmessage = (ev) => {
@@ -2777,9 +2816,7 @@
       try { localStorage.setItem("rtd_sidebar_collapsed", collapsed ? "1" : "0"); } catch (_) {}
     }
     setTimeout(() => {
-      if (state.fitAddon) {
-        try { state.fitAddon.fit(); } catch (_) {}
-      }
+      syncTerminalGeometry(findSelectedPane());
     }, 220);
   }
 
@@ -3246,6 +3283,22 @@
       els.btnAnalyze.textContent = "✨ AI精判";
     }
   };
+
+  function updateAutoResizeButton() {
+    if (!els.btnAutoResize) return;
+    els.btnAutoResize.classList.toggle("active", state.autoResize);
+    els.btnAutoResize.textContent = state.autoResize ? "⤢ 自适应" : "⤢ 固定尺寸";
+  }
+  updateAutoResizeButton();
+  if (els.btnAutoResize) {
+    els.btnAutoResize.onclick = () => {
+      state.autoResize = !state.autoResize;
+      try { localStorage.setItem("rtd_auto_resize", state.autoResize ? "1" : "0"); } catch (_) {}
+      state.lastSentTermSize = null;
+      updateAutoResizeButton();
+      syncTerminalGeometry(findSelectedPane(), { immediate: true });
+    };
+  }
 
   els.btnFontDec.onclick = () => {
     state.fontSize = Math.max(10, state.fontSize - 1);

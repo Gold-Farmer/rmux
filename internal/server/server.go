@@ -1161,6 +1161,13 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 				if json.Unmarshal(data, &ctrl) == nil {
 					switch ctrl.Type {
 					case "resize":
+						cols := int(ctrl.Cols)
+						rows := int(ctrl.Rows)
+						if cols >= 20 && cols <= 500 && rows >= 5 && rows <= 200 {
+							if err := s.mgr.ResizeWindow(r.Context(), paneID, cols, rows); err != nil {
+								log.Printf("[ws/terminal] resize %s to %dx%d error: %v", paneID, cols, rows, err)
+							}
+						}
 						continue
 					case "ping":
 						if err := writeJSONMsg(wsPongMsg{Type: "pong", TS: ctrl.TS}); err != nil {
