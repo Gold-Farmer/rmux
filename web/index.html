@@ -143,7 +143,7 @@
   <div id="auth-modal" class="modal hidden">
     <div class="modal-card modal-wide">
       <h3>Hub 连接与远程机器汇总</h3>
-      <p>将多台机器的 <code>rtd</code> 汇总到当前中心节点，Web / iPad / macOS 只需连这一台。</p>
+      <p>将多台机器的 <code>rmuxd</code> 汇总到当前中心节点，Web / iPad / macOS 只需连这一台。</p>
 
       <label>服务端已汇总的远程机器 (<code>/api/peers</code>)</label>
       <div id="hub-peers-list" class="nodes-list"></div>
@@ -153,8 +153,17 @@
           <input id="peer-url-input" type="text" placeholder="http://100.64.0.2:7681" required />
         </div>
         <div class="form-row" style="margin-top:6px">
-          <input id="peer-token-input" type="password" placeholder="远端 rtd Token（可选，留空自动同步）" />
+          <input id="peer-token-input" type="password" placeholder="远端 rmuxd Token（可选，留空自动同步）" />
           <button type="submit" class="btn-primary">添加到 Hub 汇总</button>
+        </div>
+      </form>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+      <label>本机集群 Token（持久化到 <code>~/.config/rmuxd/token</code>，不同 Token 即不同 Cluster）</label>
+      <form id="cluster-token-form" class="rule-form">
+        <div class="form-row">
+          <input id="cluster-token-input" type="password" placeholder="新集群 Token（留空切回无 Token 开放模式）" />
+          <button type="submit" class="btn-primary">更新集群 Token</button>
         </div>
       </form>
 

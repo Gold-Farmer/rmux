@@ -95,6 +95,8 @@
     authModal: document.getElementById("auth-modal"),
     hubPeersList: document.getElementById("hub-peers-list"),
     hubPeerForm: document.getElementById("hub-peer-form"),
+    clusterTokenForm: document.getElementById("cluster-token-form"),
+    clusterTokenInput: document.getElementById("cluster-token-input"),
     peerNameInput: document.getElementById("peer-name-input"),
     peerUrlInput: document.getElementById("peer-url-input"),
     peerTokenInput: document.getElementById("peer-token-input"),
@@ -2835,6 +2837,35 @@
       alert("添加远端节点失败: " + err.message);
     }
   };
+
+  if (els.clusterTokenForm) {
+    els.clusterTokenForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const node = activeNode();
+      if (!node) return;
+      const newToken = els.clusterTokenInput.value.trim();
+      try {
+        const res = await nodeAPI(node, "/api/auth/token", {
+          method: "PUT",
+          body: { token: newToken },
+        });
+        node.token = newToken;
+        node.openMode = !newToken;
+        saveNodesConfig();
+        els.clusterTokenInput.value = "";
+        let msg = newToken
+          ? `已保存到 ${res.token_file || "~/.config/rmuxd/token"}，并按新 Cluster 重连`
+          : "已清空 Token，切回无 Token 开放模式";
+        if (res.env_override_warning) {
+          msg += "（注意：当前进程由 RTMUX_TOKEN/--token 启动，重启前请同步更新 env 配置）";
+        }
+        showToast("集群 Token 已更新", msg, "auto");
+        connectNode(node);
+      } catch (err) {
+        alert("更新集群 Token 失败: " + err.message);
+      }
+    };
+  }
 
   els.authForm.onsubmit = (e) => {
     e.preventDefault();

@@ -869,6 +869,56 @@ func (a *Aggregator) ApplySyncedToken(token string) {
 	}
 }
 
+// OnTokenChanged re-targets tracked peers to the new cluster token and reconnects
+// active peer loops so nodes in the new cluster connect and old-cluster peers drop.
+func (a *Aggregator) OnTokenChanged(newToken string) {
+	newToken = strings.TrimSpace(newToken)
+	type restartItem struct {
+		ctx context.Context
+		rt  *peerRuntime
+	}
+	var cancels []context.CancelFunc
+	var restarts []restartItem
+
+	a.mu.Lock()
+	shouldConnect := !a.standbyEnabled || a.hubActive
+	parentCtx := a.activeCtx
+	if parentCtx == nil {
+		parentCtx = a.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	for _, rt := range a.peers {
+		if rt.cancel != nil {
+			cancels = append(cancels, rt.cancel)
+			rt.cancel = nil
+		}
+		rt.cfg.Token = newToken
+		rt.connected = false
+		rt.panes = nil
+		rt.lastError = ""
+		if shouldConnect {
+			peerCtx, cancel := context.WithCancel(parentCtx)
+			rt.cancel = cancel
+			restarts = append(restarts, restartItem{ctx: peerCtx, rt: rt})
+		}
+	}
+	a.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, item := range restarts {
+		go a.runPeerLoop(item.ctx, item.rt)
+	}
+	a.broadcast(HubEvent{
+		Type:      "snapshot",
+		Timestamp: time.Now(),
+		Panes:     a.Snapshot(),
+	})
+}
+
 func (a *Aggregator) syncPeerToken(ctx context.Context, rt *peerRuntime) error {
 	a.mu.RLock()
 	getToken := a.getToken

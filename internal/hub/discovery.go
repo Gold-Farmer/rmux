@@ -224,12 +224,58 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 	}
 }
 
-func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort, udpPort int, getToken func() string) {
-	dst := &net.UDPAddr{
-		IP:   net.IPv4bcast,
-		Port: udpPort,
+func lanBroadcastAddrs(udpPort int) []*net.UDPAddr {
+	seen := make(map[string]struct{})
+	var out []*net.UDPAddr
+	add := func(ip net.IP) {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return
+		}
+		key := ip4.String()
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, &net.UDPAddr{IP: ip4, Port: udpPort})
 	}
-	conn, err := net.DialUDP("udp4", nil, dst)
+
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagBroadcast == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok || ipNet.IP == nil {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || ip4.IsLoopback() || len(ipNet.Mask) != net.IPv4len {
+					continue
+				}
+				ones, bits := ipNet.Mask.Size()
+				if bits != 32 || ones >= 31 {
+					continue
+				}
+				bcast := make(net.IP, net.IPv4len)
+				for i := 0; i < net.IPv4len; i++ {
+					bcast[i] = ip4[i] | ^ipNet.Mask[i]
+				}
+				add(bcast)
+			}
+		}
+	}
+	add(net.IPv4bcast)
+	return out
+}
+
+func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort, udpPort int, getToken func() string) {
+	conn, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
 		log.Printf("[discover] UDP broadcast setup skipped: %v", err)
 		return
@@ -247,8 +293,12 @@ func broadcastUDPBeacons(ctx context.Context, selfName, scheme string, httpPort,
 			TS:      ts,
 			Sig:     signBeacon(curToken, scheme, selfName, httpPort, ts),
 		}
-		if data, err := json.Marshal(b); err == nil {
-			_, _ = conn.Write(data)
+		data, err := json.Marshal(b)
+		if err != nil {
+			return
+		}
+		for _, dst := range lanBroadcastAddrs(udpPort) {
+			_, _ = conn.WriteTo(data, dst)
 		}
 	}
 

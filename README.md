@@ -120,10 +120,16 @@ Run `rmuxd` on every machine you want to monitor, then connect them using any of
   # Any worker node (Linux or macOS; auto-syncs token if Hub has one):
   rmuxd --hub "http://<hub-ip>:7681"
   ```
-- **Method B — Zero-Config LAN Auto-Discovery (UDP broadcast)**:
+- **Method B — Zero-Config LAN Auto-Discovery (enabled by default)**:
   ```bash
-  # Run the exact same command on every machine on the LAN (optional --token):
-  rmuxd --discover
+  # Enabled by default on UDP :7682 (disable with --discover=false or RTMUX_DISCOVER=0):
+  rmuxd
+  ```
+  To split machines into multiple clusters, set a different cluster token per group via `--token`, Web UI, or HTTP API (`PUT /api/auth/token`, persisted to `~/.config/rmuxd/token` with `0600` permissions):
+  ```bash
+  curl -X PUT http://<host>:7681/api/auth/token \
+    -H "Content-Type: application/json" \
+    -d '{"token":"cluster-a-secret"}'
   ```
 - **Method C — Explicit Peer List**:
   ```bash
@@ -204,7 +210,8 @@ All `/api/*` endpoints (except `/api/health`) and `/ws/*` endpoints require `Aut
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /api/health` | Health check (`service: "rtd"`, `mode: "tmux-control-mode"`, `hub_mode`) |
+| `GET /api/health` | Health check (`service: "rtd"`, `mode: "tmux-control-mode"`, `hub_mode`, `auth_required`) |
+| `PUT /api/auth/token` | Update and persist the node's cluster auth token (`~/.config/rmuxd/token`, `0600`) |
 | `GET /api/nodes` | List Hub and peer nodes with session counts and CPU/memory/disk/network metrics |
 | `GET /api/panes` | List all aggregated `tmux` panes sorted by urgency |
 | `POST /api/sessions` | Create a `tmux` session on the local or a target node `{node, name, dir, command}` |

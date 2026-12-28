@@ -94,7 +94,7 @@ func (s *Server) checkWSOrigin(r *http.Request) bool {
 const sessionCookiePrefix = "rtd_session_"
 
 func (s *Server) sessionCookieName() string {
-	sum := sha256.Sum256([]byte("rtd-session-cookie:" + s.cfg.Token))
+	sum := sha256.Sum256([]byte("rtd-session-cookie:" + s.cfg.GetToken()))
 	return sessionCookiePrefix + hex.EncodeToString(sum[:6])
 }
 
@@ -106,6 +106,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("POST /api/auth/sync", s.handleAuthSync)
+	mux.HandleFunc("PUT /api/auth/token", s.handleAuthSetToken)
+	mux.HandleFunc("POST /api/auth/token", s.handleAuthSetToken)
 
 	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
@@ -300,6 +302,70 @@ func (s *Server) handleAuthSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
 		"token": cur,
+	})
+}
+
+func (s *Server) handleAuthSetToken(w http.ResponseWriter, r *http.Request) {
+	cur := s.cfg.GetToken()
+	if cur != "" {
+		if !s.checkToken(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+	} else if !isTrustedPrivateRemoteAddr(r.RemoteAddr) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "setting token from open mode requires trusted private network"})
+		return
+	}
+
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+
+	oldCookieName := s.sessionCookieName()
+	newToken := strings.TrimSpace(req.Token)
+	if err := s.cfg.SetToken(newToken); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist token failed: " + err.Error()})
+		return
+	}
+	if s.hub != nil {
+		s.hub.OnTokenChanged(newToken)
+	}
+
+	newCookieName := s.sessionCookieName()
+	secure := s.cfg.TLSEnabled() || r.TLS != nil
+	if cur != "" && (newToken == "" || oldCookieName != newCookieName) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     oldCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+		})
+	}
+	if newToken != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     newCookieName,
+			Value:    s.sessionCookieValue(),
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   86400 * 30,
+		})
+	}
+
+	log.Printf("[rmuxd] cluster auth token updated via HTTP (%s, auth_required=%v)", r.RemoteAddr, newToken != "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"auth_required":        newToken != "",
+		"token_file":           s.cfg.TokenFile,
+		"env_override_warning": s.cfg.TokenFromEnv,
 	})
 }
 

@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Gold-Farmer/rmux/internal/config"
@@ -374,4 +377,75 @@ func TestRejectCrossOriginMutationsWhenTokenless(t *testing.T) {
 			t.Fatalf("expected 200 for trusted CORSOrigin POST, got %d body=%s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestAuthSetTokenHTTP(t *testing.T) {
+	srv, _, cfg := newTokenTestServer(t, "cluster-node", "")
+	cfg.TokenFile = filepath.Join(t.TempDir(), "token")
+	h := srv.Handler()
+
+	// 1. Public IP cannot set token in open mode.
+	req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/auth/token", bytes.NewReader([]byte(`{"token":"cluster-a"}`)))
+	req.RemoteAddr = "203.0.113.9:55555"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 from public IP in open mode, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Private/loopback IP can set initial cluster token and persist it.
+	req = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/auth/token", bytes.NewReader([]byte(`{"token":"cluster-a"}`)))
+	req.RemoteAddr = "127.0.0.1:55555"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting initial token, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if cfg.GetToken() != "cluster-a" {
+		t.Fatalf("expected token cluster-a, got %q", cfg.GetToken())
+	}
+	if data, err := os.ReadFile(cfg.TokenFile); err != nil || strings.TrimSpace(string(data)) != "cluster-a" {
+		t.Fatalf("expected persisted cluster-a, err=%v content=%q", err, string(data))
+	}
+
+	// 3. Updating token without old token returns 401.
+	req = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/auth/token", bytes.NewReader([]byte(`{"token":"cluster-b"}`)))
+	req.RemoteAddr = "127.0.0.1:55555"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without old token, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Updating token with valid old token rotates token & updates persisted file.
+	req = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/auth/token", bytes.NewReader([]byte(`{"token":"cluster-b"}`)))
+	req.RemoteAddr = "127.0.0.1:55555"
+	req.Header.Set("Authorization", "Bearer cluster-a")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 rotating token, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if cfg.GetToken() != "cluster-b" {
+		t.Fatalf("expected token cluster-b, got %q", cfg.GetToken())
+	}
+	if data, err := os.ReadFile(cfg.TokenFile); err != nil || strings.TrimSpace(string(data)) != "cluster-b" {
+		t.Fatalf("expected persisted cluster-b, err=%v content=%q", err, string(data))
+	}
+
+	// 5. Clearing token back to open mode removes token file.
+	req = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/auth/token", bytes.NewReader([]byte(`{"token":""}`)))
+	req.RemoteAddr = "127.0.0.1:55555"
+	req.Header.Set("Authorization", "Bearer cluster-b")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 clearing token, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if cfg.GetToken() != "" {
+		t.Fatalf("expected empty token after clear, got %q", cfg.GetToken())
+	}
+	if _, err := os.Stat(cfg.TokenFile); !os.IsNotExist(err) {
+		t.Fatalf("expected token file removed, err=%v", err)
+	}
 }

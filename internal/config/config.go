@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ type Config struct {
 	ShowVersion  bool
 	ListenAddr   string
 	Token        string
+	TokenFile    string
+	TokenFromEnv bool
 	TokenAutoGen bool
 
 	// tmux server connection
@@ -70,6 +73,7 @@ func Load() *Config {
 	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print version information and exit")
 	flag.StringVar(&cfg.ListenAddr, "listen", envOr("RTMUX_LISTEN", "0.0.0.0:7681"), "HTTP listen address (host:port)")
 	flag.StringVar(&cfg.Token, "token", os.Getenv("RTMUX_TOKEN"), "Optional auth bearer token (disabled if empty; auto-synced with connected peers)")
+	flag.StringVar(&cfg.TokenFile, "token-file", envOr("RTMUX_TOKEN_FILE", DefaultTokenFile()), "Path to persist cluster auth token (0600)")
 	flag.StringVar(&cfg.TmuxBin, "tmux", envOr("RTMUX_BIN", "tmux"), "Path to tmux binary")
 	flag.StringVar(&cfg.SocketName, "L", os.Getenv("RTMUX_SOCKET_NAME"), "tmux server socket name (-L)")
 	flag.StringVar(&cfg.SocketPath, "S", os.Getenv("RTMUX_SOCKET_PATH"), "tmux server socket path (-S)")
@@ -81,7 +85,7 @@ func Load() *Config {
 	flag.StringVar(&cfg.PeersFile, "peers-file", os.Getenv("RTMUX_PEERS_FILE"), "Optional JSON file to persist remote rtd peers")
 	flag.StringVar(&cfg.HubURL, "hub", os.Getenv("RTMUX_HUB"), "Central Hub URL to auto-register this node with (e.g. http://100.74.23.234:7681)")
 	flag.StringVar(&cfg.AdvertiseURL, "advertise", os.Getenv("RTMUX_ADVERTISE"), "Optional advertise URL for this node when registering with a Hub")
-	flag.BoolVar(&cfg.Discover, "discover", os.Getenv("RTMUX_DISCOVER") == "1" || os.Getenv("RTMUX_DISCOVER") == "true", "Enable LAN UDP auto-discovery for nodes sharing the same --token")
+	flag.BoolVar(&cfg.Discover, "discover", envBoolOr("RTMUX_DISCOVER", true), "Enable LAN UDP auto-discovery (default: true; set --discover=false or RTMUX_DISCOVER=0 to disable)")
 	flag.IntVar(&cfg.DiscoverPort, "discover-port", envIntOr("RTMUX_DISCOVER_PORT", 7682), "UDP port for LAN auto-discovery")
 
 	flag.BoolVar(&cfg.TLSAuto, "tls-auto", os.Getenv("RTMUX_TLS_AUTO") == "1" || os.Getenv("RTMUX_TLS_AUTO") == "true", "Enable built-in HTTPS/WSS with auto-generated TLS 1.3 certificate")
@@ -132,8 +136,24 @@ func Load() *Config {
 	}
 
 	cfg.Token = strings.TrimSpace(cfg.Token)
+	cfg.TokenFile = strings.TrimSpace(cfg.TokenFile)
+	if cfg.Token != "" {
+		cfg.TokenFromEnv = true
+	} else if cfg.TokenFile != "" {
+		if data, err := os.ReadFile(cfg.TokenFile); err == nil {
+			cfg.Token = strings.TrimSpace(string(data))
+		}
+	}
 
 	return cfg
+}
+
+// DefaultTokenFile returns the default path for persisting the cluster token.
+func DefaultTokenFile() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "rmuxd", "token")
+	}
+	return "/etc/rmuxd/token"
 }
 
 // GetToken returns the active auth token safely (empty means auth is disabled).
@@ -141,6 +161,60 @@ func (c *Config) GetToken() string {
 	tokenMu.RLock()
 	defer tokenMu.RUnlock()
 	return c.Token
+}
+
+// SetToken updates the active cluster auth token in memory and persists it atomically
+// to TokenFile (mode 0600). Setting an empty token clears auth and removes TokenFile.
+func (c *Config) SetToken(newToken string) error {
+	newToken = strings.TrimSpace(newToken)
+	tokenMu.Lock()
+	defer tokenMu.Unlock()
+	if c.TokenFile != "" {
+		if err := writeTokenFileAtomic(c.TokenFile, newToken); err != nil {
+			return err
+		}
+	}
+	c.Token = newToken
+	return nil
+}
+
+func writeTokenFileAtomic(path, token string) error {
+	if token == "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".token-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // AdoptToken reconciles a peer's token with this node's token:
@@ -157,6 +231,9 @@ func (c *Config) AdoptToken(peerToken string) (adopted bool, matched bool) {
 			return false, true
 		}
 		c.Token = peerToken
+		if c.TokenFile != "" {
+			_ = writeTokenFileAtomic(c.TokenFile, peerToken)
+		}
 		return true, true
 	}
 	if peerToken == "" {
@@ -189,6 +266,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func envIntOr(key string, fallback int) int {

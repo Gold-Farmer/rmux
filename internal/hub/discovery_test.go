@@ -66,3 +66,22 @@ func TestVerifyBeaconForDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestLanBroadcastAddrsIncludesGlobalBroadcast(t *testing.T) {
+	addrs := lanBroadcastAddrs(7682)
+	if len(addrs) == 0 {
+		t.Fatalf("expected at least one broadcast address")
+	}
+	foundGlobal := false
+	for _, a := range addrs {
+		if a.Port != 7682 {
+			t.Fatalf("unexpected port %d, want 7682", a.Port)
+		}
+		if a.IP.String() == "255.255.255.255" {
+			foundGlobal = true
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("expected 255.255.255.255 in broadcast addrs, got %v", addrs)
+	}
+}

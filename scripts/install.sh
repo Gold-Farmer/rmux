@@ -172,7 +172,7 @@ ensure_env_file() {
       if [ -n "${RTMUX_DISCOVER:-}" ]; then
         printf 'RTMUX_DISCOVER=%s\n' "$RTMUX_DISCOVER"
       else
-        echo "# RTMUX_DISCOVER=1"
+        echo "# RTMUX_DISCOVER=1 (enabled by default; set to 0 to disable)"
       fi
     } > "$ENV_FILE"
     chmod 600 "$ENV_FILE"

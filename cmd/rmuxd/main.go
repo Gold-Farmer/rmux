@@ -176,8 +176,15 @@ func main() {
 	}
 	if cfg.GetToken() == "" {
 		log.Printf("  Auth Token: disabled (open mode; auto-syncs if connected to a tokenized peer)")
-	} else {
+	} else if cfg.TokenFromEnv {
 		log.Printf("  Auth Token: enabled (configured via flag/env)")
+	} else {
+		log.Printf("  Auth Token: enabled (loaded from %s)", cfg.TokenFile)
+	}
+	if cfg.Discover {
+		log.Printf("  LAN Auto-Discovery: enabled (UDP :%d)", cfg.DiscoverPort)
+	} else {
+		log.Printf("  LAN Auto-Discovery: disabled")
 	}
 	log.Printf("============================================================")
 
