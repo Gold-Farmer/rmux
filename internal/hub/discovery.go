@@ -12,32 +12,58 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// RegisterRequest is sent by a worker rtd node to a Hub's POST /api/peers/register.
-type RegisterRequest struct {
+// GossipPeer identifies a cluster peer exchanged during registration/gossip.
+type GossipPeer struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"base_url"`
-	Scheme  string `json:"scheme,omitempty"`
-	Port    int    `json:"port,omitempty"`
-	Token   string `json:"token,omitempty"`
 }
 
-// RegisterResponse is returned by a Hub's POST /api/peers/register.
+// RegisterRequest is sent by a peer node to another node's POST /api/peers/register.
+type RegisterRequest struct {
+	Name    string       `json:"name"`
+	BaseURL string       `json:"base_url"`
+	Scheme  string       `json:"scheme,omitempty"`
+	Port    int          `json:"port,omitempty"`
+	Token   string       `json:"token,omitempty"`
+	Peers   []GossipPeer `json:"peers,omitempty"`
+}
+
+// RegisterResponse is returned by POST /api/peers/register.
 type RegisterResponse struct {
-	OK      bool   `json:"ok"`
-	BaseURL string `json:"base_url,omitempty"`
-	Token   string `json:"token,omitempty"`
-	Error   string `json:"error,omitempty"`
+	OK      bool         `json:"ok"`
+	BaseURL string       `json:"base_url,omitempty"`
+	Token   string       `json:"token,omitempty"`
+	HubName string       `json:"hub_name,omitempty"`
+	Peers   []GossipPeer `json:"peers,omitempty"`
+	Error   string       `json:"error,omitempty"`
 }
 
-// StartHubReporter periodically registers this rtd instance with a central Hub URL
-// so you never have to manually list peers on the Hub. If one side has a token and
-// the other does not, the token is automatically synced.
-func StartHubReporter(ctx context.Context, hubURL string, getToken func() string, adoptToken func(string) bool, nodeName, advertiseURL string, listenPort int, useTLS bool, clientTLS *tls.Config) {
+// IsLoopbackURL reports whether raw points to localhost / loopback and should not be
+// gossiped to remote machines.
+func IsLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// StartHubReporter periodically registers this rmuxd instance with a seed/central Hub URL
+// and merges back both the Hub and all sibling peers so every node forms a full mesh.
+func StartHubReporter(ctx context.Context, agg *Aggregator, hubURL string, getToken func() string, adoptToken func(string) bool, nodeName, advertiseURL string, listenPort int, useTLS bool, clientTLS *tls.Config) {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if hubURL == "" {
 		return
@@ -58,12 +84,17 @@ func StartHubReporter(ctx context.Context, hubURL string, getToken func() string
 
 	sendOnce := func() {
 		curToken := strings.TrimSpace(getToken())
+		var knownPeers []GossipPeer
+		if agg != nil {
+			knownPeers = agg.GossipPeers()
+		}
 		reqBody := RegisterRequest{
 			Name:    nodeName,
 			BaseURL: strings.TrimRight(strings.TrimSpace(advertiseURL), "/"),
 			Scheme:  scheme,
 			Port:    listenPort,
 			Token:   curToken,
+			Peers:   knownPeers,
 		}
 		data, _ := json.Marshal(reqBody)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/peers/register", bytes.NewReader(data))
@@ -90,6 +121,15 @@ func StartHubReporter(ctx context.Context, hubURL string, getToken func() string
 				if adoptToken(regResp.Token) {
 					log.Printf("[discover] synced auth token from hub %s", hubURL)
 				}
+			}
+			activeToken := strings.TrimSpace(getToken())
+			if agg != nil {
+				var toMerge []GossipPeer
+				if regResp.HubName != "" && !IsLoopbackURL(hubURL) {
+					toMerge = append(toMerge, GossipPeer{Name: regResp.HubName, BaseURL: hubURL})
+				}
+				toMerge = append(toMerge, regResp.Peers...)
+				agg.MergeGossipPeers(toMerge, activeToken)
 			}
 		}
 	}

@@ -134,9 +134,10 @@ func main() {
 	}()
 
 	listenPort := hub.ParseListenPort(cfg.ListenAddr)
+	agg.SetSelfEndpoint(cfg.AdvertiseURL, listenPort, cfg.TLSEnabled())
 	if cfg.HubURL != "" {
 		log.Printf("[rmuxd] Auto-registering node %q to Hub %s", host, cfg.HubURL)
-		go hub.StartHubReporter(ctx, cfg.HubURL, cfg.GetToken, adoptToken, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
+		go hub.StartHubReporter(ctx, agg, cfg.HubURL, cfg.GetToken, adoptToken, host, cfg.AdvertiseURL, listenPort, cfg.TLSEnabled(), clientTLS)
 	}
 	if cfg.Discover {
 		hub.StartLANDiscovery(ctx, agg, host, listenPort, cfg.DiscoverPort, cfg.GetToken, cfg.TLSEnabled())

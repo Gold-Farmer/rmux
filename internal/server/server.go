@@ -711,7 +711,16 @@ func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "base_url": baseURL, "token": cur})
+	if len(req.Peers) > 0 {
+		s.hub.MergeGossipPeers(req.Peers, cur)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"base_url": baseURL,
+		"token":    cur,
+		"hub_name": s.hostname,
+		"peers":    s.hub.GossipPeers(),
+	})
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {

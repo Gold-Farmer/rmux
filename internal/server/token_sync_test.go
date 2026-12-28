@@ -449,3 +449,51 @@ func TestAuthSetTokenHTTP(t *testing.T) {
 		t.Fatalf("expected token file removed, err=%v", err)
 	}
 }
+
+func TestPeerRegisterReturnsHubAndGossipsPeers(t *testing.T) {
+	hubSrv, _, _ := newTokenTestServer(t, "hub-1", "")
+	h := hubSrv.Handler()
+
+	// Node 2 registers with Hub 1 (non-loopback BaseURL so it is gossip-eligible).
+	req2 := httptest.NewRequest(http.MethodPost, "http://100.64.0.1:7681/api/peers/register",
+		bytes.NewReader([]byte(`{"name":"node-2","base_url":"http://100.64.0.2:7681"}`)))
+	req2.RemoteAddr = "100.64.0.2:41000"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("node-2 register status = %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 hub.RegisterResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode resp2: %v", err)
+	}
+	if resp2.HubName != "hub-1" {
+		t.Fatalf("resp2.HubName = %q, want hub-1", resp2.HubName)
+	}
+
+	// Node 3 registers with Hub 1 and also gossips Node 4.
+	req3 := httptest.NewRequest(http.MethodPost, "http://100.64.0.1:7681/api/peers/register",
+		bytes.NewReader([]byte(`{"name":"node-3","base_url":"http://100.64.0.3:7681","peers":[{"name":"node-4","base_url":"http://100.64.0.4:7681"},{"name":"bad-local","base_url":"http://127.0.0.1:7681"}]}`)))
+	req3.RemoteAddr = "100.64.0.3:41001"
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("node-3 register status = %d body=%s", rec3.Code, rec3.Body.String())
+	}
+	var resp3 hub.RegisterResponse
+	if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+		t.Fatalf("decode resp3: %v", err)
+	}
+
+	// Hub 1 must return node-2, node-3, node-4 (and must NOT include loopback bad-local).
+	got := map[string]string{}
+	for _, p := range resp3.Peers {
+		got[p.Name] = p.BaseURL
+	}
+	if got["node-2"] != "http://100.64.0.2:7681" || got["node-3"] != "http://100.64.0.3:7681" || got["node-4"] != "http://100.64.0.4:7681" {
+		t.Fatalf("unexpected gossip peers returned by hub-1: %+v", got)
+	}
+	if _, hasLoopback := got["bad-local"]; hasLoopback {
+		t.Fatalf("loopback peer must not be gossiped: %+v", got)
+	}
+}

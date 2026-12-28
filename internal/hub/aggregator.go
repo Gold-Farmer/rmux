@@ -181,6 +181,152 @@ type Aggregator struct {
 	subs               map[chan HubEvent]struct{}
 	localSubs          map[chan HubEvent]struct{}
 	ctx                context.Context
+	selfAdvertiseURL   string
+	selfScheme         string
+	selfPort           int
+}
+
+// SetSelfEndpoint records this node's listening port/scheme/advertise URL so it can
+// introduce itself and gossip known peers to any peer it connects to.
+func (a *Aggregator) SetSelfEndpoint(advertiseURL string, listenPort int, useTLS bool) {
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	a.mu.Lock()
+	a.selfAdvertiseURL = strings.TrimRight(strings.TrimSpace(advertiseURL), "/")
+	a.selfScheme = scheme
+	a.selfPort = listenPort
+	a.mu.Unlock()
+}
+
+// GossipPeers returns all non-loopback tracked peers suitable for sharing across the cluster.
+func (a *Aggregator) GossipPeers() []GossipPeer {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make([]GossipPeer, 0, len(a.peers))
+	for _, rt := range a.peers {
+		if rt.cfg.Name == "" || IsLoopbackURL(rt.cfg.BaseURL) {
+			continue
+		}
+		out = append(out, GossipPeer{
+			Name:    rt.cfg.Name,
+			BaseURL: rt.cfg.BaseURL,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// MergeGossipPeers adds any newly discovered non-loopback cluster peers without
+// disrupting existing peer connections.
+func (a *Aggregator) MergeGossipPeers(peers []GossipPeer, token string) {
+	token = strings.TrimSpace(token)
+	for _, p := range peers {
+		name := sanitizePeerName(p.Name)
+		baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+		if name == "" || a.isSelfNodeName(name) || IsLoopbackURL(baseURL) {
+			continue
+		}
+		if existing, ok := a.getPeerConfig(name); ok && existing.BaseURL == baseURL {
+			continue
+		}
+		if err := a.UpsertPeer(PeerConfig{
+			Name:    name,
+			BaseURL: baseURL,
+			Token:   token,
+		}, false); err == nil {
+			log.Printf("[gossip] learned cluster peer %q at %s", name, baseURL)
+		}
+	}
+}
+
+// GossipToPeer introduces this node and its known cluster peers to a remote peer via
+// POST /api/peers/register, and merges back any peers returned by the remote peer.
+func (a *Aggregator) GossipToPeer(ctx context.Context, target PeerConfig) {
+	a.mu.RLock()
+	selfName := a.localName
+	advURL := a.selfAdvertiseURL
+	scheme := a.selfScheme
+	port := a.selfPort
+	getToken := a.getToken
+	adoptToken := a.adoptToken
+	a.mu.RUnlock()
+
+	if advURL == "" && port <= 0 {
+		return
+	}
+	curToken := ""
+	if getToken != nil {
+		curToken = strings.TrimSpace(getToken())
+	}
+	if curToken == "" {
+		curToken = strings.TrimSpace(target.Token)
+	}
+	reqBody := RegisterRequest{
+		Name:    selfName,
+		BaseURL: advURL,
+		Scheme:  scheme,
+		Port:    port,
+		Token:   curToken,
+		Peers:   a.GossipPeers(),
+	}
+	data, err := json.Marshal(reqBody)
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(target.BaseURL, "/")+"/api/peers/register", bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if curToken != "" {
+		req.Header.Set("Authorization", "Bearer "+curToken)
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return
+	}
+	var regResp RegisterResponse
+	if err := json.NewDecoder(resp.Body).Decode(&regResp); err == nil {
+		if regResp.Token != "" && curToken == "" && adoptToken != nil {
+			adoptToken(regResp.Token)
+		}
+		activeToken := curToken
+		if getToken != nil {
+			if t := strings.TrimSpace(getToken()); t != "" {
+				activeToken = t
+			}
+		}
+		a.MergeGossipPeers(regResp.Peers, activeToken)
+	}
+}
+
+func (a *Aggregator) runPeerGossipLoop(ctx context.Context) {
+	ticker := time.NewTicker(45 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.mu.RLock()
+			targets := make([]PeerConfig, 0, len(a.peers))
+			for _, rt := range a.peers {
+				targets = append(targets, rt.cfg)
+			}
+			a.mu.RUnlock()
+			for _, target := range targets {
+				gCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				a.GossipToPeer(gCtx, target)
+				cancel()
+			}
+		}
+	}
 }
 
 func (a *Aggregator) isSelfNodeName(name string) bool {
@@ -284,6 +430,7 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 
 	// Forward local watcher events into the unified Hub broadcast
 	go a.forwardLocalEvents(ctx)
+	go a.runPeerGossipLoop(ctx)
 	if standby {
 		go a.runStandbyWatchdog(ctx)
 	} else {
@@ -489,6 +636,7 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 		cancel: cancel,
 	}
 	a.peers[cfg.Name] = rt
+	gossipParent := a.ctx
 	var persistErr error
 	if persist {
 		persistErr = a.persistPeersLocked()
@@ -500,6 +648,16 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 	}
 	if shouldConnect {
 		go a.runPeerLoop(peerCtx, rt)
+	}
+	if !hadOld || oldRT.cfg.BaseURL != cfg.BaseURL {
+		go func(parent context.Context, target PeerConfig) {
+			if parent == nil {
+				parent = context.Background()
+			}
+			gCtx, cancel := context.WithTimeout(parent, 5*time.Second)
+			defer cancel()
+			a.GossipToPeer(gCtx, target)
+		}(gossipParent, cfg)
 	}
 	return persistErr
 }

@@ -2162,10 +2162,10 @@
     if (attCount > 0) {
       els.attentionSummary.classList.remove("hidden");
       els.attentionCountText.textContent = `${attCount} 个终端需要你干预`;
-      document.title = `(${attCount}) rtd · RemoteTmux`;
+      document.title = `(${attCount}) rmuxd · RemoteTmux`;
     } else {
       els.attentionSummary.classList.add("hidden");
-      document.title = "rtd — RemoteTmux Agent Console";
+      document.title = "rmuxd — RemoteTmux Agent Console";
     }
 
     const filtered = filteredPanes();
@@ -2653,7 +2653,7 @@
       const data = await nodeAPI(node, "/api/peers", { skipAuthModal: true });
       const peers = data.peers || [];
       if (peers.length === 0) {
-        els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">当前仅监控本机，可在下方添加远端 rtd 机器汇总。</div>`;
+        els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">当前仅监控本机，可在下方添加远端 rmuxd 机器汇总。</div>`;
         return;
       }
       els.hubPeersList.innerHTML = "";
