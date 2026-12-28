@@ -23,10 +23,15 @@
     resizeObserver: null,
     autoResize: localStorage.getItem("rtd_auto_resize") !== "0",
     lastSentTermSize: null,
-    termResizeTimer: null,
+    lastTermResizeEligibility: null,
     cmdkIdx: 0,
     cmdkItems: [],
   };
+
+  const termResizeDebouncer = TerminalGeometry.createResizeDebouncer(
+    setTimeout, clearTimeout, 180,
+    ({ ws, gen, paneID }) => sendTerminalResizeNow(ws, gen, paneID),
+  );
 
   const els = {
     appShell: document.getElementById("app"),
@@ -2350,11 +2355,32 @@
     syncTerminalGeometry(p);
   }
 
-  function sendTerminalResizeNow() {
-    if (!state.autoResize || !state.term || !state.termWS || state.termWS.readyState !== WebSocket.OPEN) return;
-    const cols = Math.max(20, Math.min(500, Math.floor(state.term.cols || 0)));
-    const rows = Math.max(5, Math.min(200, Math.floor(state.term.rows || 0)));
-    if (cols < 20 || rows < 5) return;
+  function cancelTerminalResize() {
+    termResizeDebouncer.cancel();
+    state.lastSentTermSize = null;
+  }
+
+  function paneFillsWindow(pane) {
+    return TerminalGeometry.paneFillsWindow(pane);
+  }
+
+  function sendTerminalResizeNow(ws, gen, paneID) {
+    const pane = findSelectedPane();
+    if (!TerminalGeometry.canSendResize(
+      { ws, gen, paneID },
+      {
+        autoResize: state.autoResize,
+        hasTerminal: !!state.term,
+        ws: state.termWS,
+        gen: state.termGen,
+        open: !!ws && ws.readyState === WebSocket.OPEN,
+        paneID: pane && pane.pane_id,
+        eligible: paneFillsWindow(pane),
+      },
+    )) return;
+    const cols = state.term.cols;
+    const rows = state.term.rows;
+    if (!Number.isInteger(cols) || cols < 20 || cols > 500 || !Number.isInteger(rows) || rows < 5 || rows > 200) return;
     const key = `${cols}x${rows}`;
     if (state.lastSentTermSize === key) return;
     state.lastSentTermSize = key;
@@ -2364,28 +2390,34 @@
   }
 
   function scheduleTerminalResize(immediate = false) {
-    if (state.termResizeTimer) {
-      clearTimeout(state.termResizeTimer);
-      state.termResizeTimer = null;
-    }
-    if (!state.autoResize) return;
-    if (immediate) {
-      sendTerminalResizeNow();
-      return;
-    }
-    state.termResizeTimer = setTimeout(() => {
-      state.termResizeTimer = null;
-      sendTerminalResizeNow();
-    }, 180);
+    const pane = findSelectedPane();
+    const ws = state.termWS;
+    const gen = state.termGen;
+    const paneID = pane && pane.pane_id;
+    if (!state.autoResize || !paneFillsWindow(pane) || !ws || ws.readyState !== WebSocket.OPEN || !paneID) return;
+    termResizeDebouncer.schedule({ ws, gen, paneID }, immediate);
   }
 
   function syncTerminalGeometry(pane, { immediate = false } = {}) {
     if (!state.term) return;
-    if (state.autoResize && state.fitAddon) {
-      try { state.fitAddon.fit(); } catch (_) {}
+    const eligible = state.autoResize && paneFillsWindow(pane);
+    if (state.lastTermResizeEligibility !== eligible) {
+      cancelTerminalResize();
+      state.lastTermResizeEligibility = eligible;
+    }
+    if (eligible && state.fitAddon) {
+      let dimensions;
+      try { dimensions = TerminalGeometry.clampDimensions(state.fitAddon.proposeDimensions()); } catch (_) {}
+      if (!dimensions) {
+        cancelTerminalResize();
+        return;
+      }
+      const { cols, rows } = dimensions;
+      if (state.term.cols !== cols || state.term.rows !== rows) state.term.resize(cols, rows);
       scheduleTerminalResize(immediate);
       return;
     }
+    if (!eligible) cancelTerminalResize();
     const cols = pane && Number(pane.width);
     const rows = pane && Number(pane.height);
     if (Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0) {
@@ -2441,6 +2473,7 @@
   }
 
   function closeTerminalWS() {
+    cancelTerminalResize();
     state.termGen++;
     clearTermReconnect();
     if (state.termWS) {

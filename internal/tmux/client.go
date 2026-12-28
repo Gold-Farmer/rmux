@@ -25,6 +25,8 @@ type Pane struct {
 	Title           string `json:"title"`
 	Width           int    `json:"width"`
 	Height          int    `json:"height"`
+	WindowWidth     int    `json:"window_width"`
+	WindowHeight    int    `json:"window_height"`
 	Active          bool   `json:"active"`
 	SessionAttached bool   `json:"session_attached"`
 }
@@ -93,6 +95,8 @@ var ListPanesFormat = strings.Join([]string{
 	"#{pane_height}",
 	"#{pane_active}",
 	"#{session_attached}",
+	"#{window_width}",
+	"#{window_height}",
 }, ListPanesSep)
 
 // ParsePanes parses output lines produced by ListPanesFormat.
@@ -110,6 +114,11 @@ func ParsePanes(out string) []Pane {
 		paneIdx, _ := strconv.Atoi(parts[4])
 		w, _ := strconv.Atoi(parts[8])
 		h, _ := strconv.Atoi(parts[9])
+		var ww, wh int
+		if len(parts) >= 14 {
+			ww, _ = strconv.Atoi(parts[12])
+			wh, _ = strconv.Atoi(parts[13])
+		}
 
 		panes = append(panes, Pane{
 			PaneID:          parts[0],
@@ -123,6 +132,8 @@ func ParsePanes(out string) []Pane {
 			Title:           parts[7],
 			Width:           w,
 			Height:          h,
+			WindowWidth:     ww,
+			WindowHeight:    wh,
 			Active:          parts[10] == "1",
 			SessionAttached: parts[11] != "0" && parts[11] != "",
 		})

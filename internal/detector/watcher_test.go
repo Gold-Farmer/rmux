@@ -15,14 +15,14 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
 
-func TestSyncTopologyBroadcastsPaneResize(t *testing.T) {
+func TestSyncTopologyBroadcastsWindowGeometryChange(t *testing.T) {
 	dir := t.TempDir()
 	fakeTmux := filepath.Join(dir, "tmux")
 	script := `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
     list-panes)
-      printf '%%0\037work\0370\037agent\0370\037zsh\037/tmp\037shell\037120\03740\0371\0371\n'
+      printf '%%0\037work\0370\037agent\0370\037zsh\037/tmp\037shell\037120\03740\0371\0371\037120\03740\n'
       exit 0
       ;;
     capture-pane)
@@ -61,8 +61,10 @@ exit 0
 				CurrentCommand:  "zsh",
 				CurrentPath:     "/tmp",
 				Title:           "shell",
-				Width:           80,
-				Height:          24,
+				Width:           120,
+				Height:          40,
+				WindowWidth:     100,
+				WindowHeight:    30,
 				Active:          true,
 				SessionAttached: true,
 			},
@@ -86,11 +88,11 @@ exit 0
 		if len(ev.Panes) != 1 {
 			t.Fatalf("snapshot panes len = %d, want 1", len(ev.Panes))
 		}
-		if ev.Panes[0].Width != 120 || ev.Panes[0].Height != 40 {
-			t.Fatalf("snapshot pane geometry = %dx%d, want 120x40", ev.Panes[0].Width, ev.Panes[0].Height)
+		if ev.Panes[0].Width != 120 || ev.Panes[0].Height != 40 || ev.Panes[0].WindowWidth != 120 || ev.Panes[0].WindowHeight != 40 {
+			t.Fatalf("snapshot pane geometry = %dx%d in %dx%d window, want 120x40 in 120x40 window", ev.Panes[0].Width, ev.Panes[0].Height, ev.Panes[0].WindowWidth, ev.Panes[0].WindowHeight)
 		}
 	default:
-		t.Fatalf("expected snapshot event after pane resize")
+		t.Fatalf("expected snapshot event after window geometry changed")
 	}
 }
 
