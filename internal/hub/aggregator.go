@@ -104,6 +104,7 @@ type peerRuntime struct {
 	metricsAt    time.Time
 	metricsStale bool
 	metricsError string
+	syncDone     func()
 }
 
 // NodeSession identifies a tmux session on a specific socket.
@@ -161,14 +162,23 @@ type Aggregator struct {
 	peerPongWait         time.Duration
 	collector            *sysinfo.Collector
 
-	mu              sync.RWMutex
-	localLLMEnabled bool
-	resourceCfg     ResourceMonitorConfig
-	resourceStates  map[string]*resourceAlertState
-	peers           map[string]*peerRuntime
-	subs            map[chan HubEvent]struct{}
-	localSubs       map[chan HubEvent]struct{}
-	ctx             context.Context
+	mu                 sync.RWMutex
+	localLLMEnabled    bool
+	standbyEnabled     bool
+	standbyIdle        time.Duration
+	hubActive          bool
+	activeClients      int
+	lastActivity       time.Time
+	initialSyncDone    chan struct{}
+	initialSyncPending int
+	activeCtx          context.Context
+	activeCancel       context.CancelFunc
+	resourceCfg        ResourceMonitorConfig
+	resourceStates     map[string]*resourceAlertState
+	peers              map[string]*peerRuntime
+	subs               map[chan HubEvent]struct{}
+	localSubs          map[chan HubEvent]struct{}
+	ctx                context.Context
 }
 
 func (a *Aggregator) isSelfNodeName(name string) bool {
@@ -223,6 +233,8 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		peerPingInterval:     defaultPeerPingInterval,
 		peerPongWait:         defaultPeerPongWait,
 		collector:            sysinfo.NewCollector(),
+		standbyIdle:          defaultStandbyIdle,
+		hubActive:            true,
 		resourceCfg:          DefaultResourceMonitorConfig(),
 		resourceStates:       make(map[string]*resourceAlertState),
 		peers:                make(map[string]*peerRuntime),
@@ -231,9 +243,21 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 	}
 }
 
-// Start launches the local watcher event forwarder and connects to all configured peers.
+// Start launches the local watcher event forwarder and (unless standby mode is enabled)
+// connects to all configured peers and starts host resource monitoring.
 func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error {
+	a.mu.Lock()
 	a.ctx = ctx
+	standby := a.standbyEnabled
+	if !standby {
+		activeCtx, cancel := context.WithCancel(ctx)
+		a.activeCtx = activeCtx
+		a.activeCancel = cancel
+		a.hubActive = true
+	} else {
+		a.hubActive = false
+	}
+	a.mu.Unlock()
 
 	// Load optional static peers file if present
 	if a.peersFile != "" {
@@ -258,8 +282,12 @@ func (a *Aggregator) Start(ctx context.Context, initialPeers []PeerConfig) error
 
 	// Forward local watcher events into the unified Hub broadcast
 	go a.forwardLocalEvents(ctx)
-	// Periodically monitor local and connected peer host resources for exhaustion alerts
-	go a.runResourceMonitor(ctx)
+	if standby {
+		go a.runStandbyWatchdog(ctx)
+	} else {
+		// Periodically monitor local and connected peer host resources for exhaustion alerts
+		go a.runResourceMonitor(ctx)
+	}
 	return nil
 }
 
@@ -429,7 +457,8 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 
 	a.mu.Lock()
 	oldRT, hadOld := a.peers[cfg.Name]
-	if hadOld && oldRT.cfg == cfg && oldRT.connected {
+	shouldConnect := !a.standbyEnabled || a.hubActive
+	if hadOld && oldRT.cfg == cfg && (oldRT.connected || !shouldConnect) {
 		var persistErr error
 		if persist {
 			persistErr = a.persistPeersLocked()
@@ -438,11 +467,20 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 		return persistErr
 	}
 
-	parentCtx := a.ctx
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	var (
+		peerCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if shouldConnect {
+		parentCtx := a.activeCtx
+		if parentCtx == nil {
+			parentCtx = a.ctx
+		}
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		peerCtx, cancel = context.WithCancel(parentCtx)
 	}
-	peerCtx, cancel := context.WithCancel(parentCtx)
 
 	rt := &peerRuntime{
 		cfg:    cfg,
@@ -458,7 +496,9 @@ func (a *Aggregator) UpsertPeer(cfg PeerConfig, persist bool) error {
 	if hadOld && oldRT.cancel != nil {
 		oldRT.cancel()
 	}
-	go a.runPeerLoop(peerCtx, rt)
+	if shouldConnect {
+		go a.runPeerLoop(peerCtx, rt)
+	}
 	return persistErr
 }
 
@@ -735,7 +775,12 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 		if err != nil {
 			rt.lastError = err.Error()
 		}
+		syncDone := rt.syncDone
 		a.mu.Unlock()
+
+		if syncDone != nil {
+			syncDone()
+		}
 
 		now := time.Now()
 		a.broadcast(HubEvent{
@@ -919,7 +964,12 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			a.mu.Lock()
 			rt.panes = mapped
 			rt.lastSyncAt = now
+			syncDone := rt.syncDone
 			a.mu.Unlock()
+
+			if syncDone != nil {
+				syncDone()
+			}
 
 			a.broadcast(HubEvent{
 				Type:      "snapshot",
@@ -1167,6 +1217,7 @@ func (a *Aggregator) ForwardHTTP(ctx context.Context, peerName, method, pathWith
 	if cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	}
+	req.Header.Set("X-RTD-Forwarded", "1")
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -1215,7 +1266,8 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 		return
 	}
 
-	peerConn, _, err := a.wsDialer.DialContext(r.Context(), peerWSURL, nil)
+	peerHeaders := http.Header{"X-RTD-Forwarded": []string{"1"}}
+	peerConn, _, err := a.wsDialer.DialContext(r.Context(), peerWSURL, peerHeaders)
 	if err != nil {
 		http.Error(w, `{"error":"failed to connect to peer terminal"}`, http.StatusBadGateway)
 		return

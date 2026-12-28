@@ -95,6 +95,7 @@ func main() {
 	resCfg.DiskPercent = cfg.AlertDiskPercent
 	resCfg.CPUPercent = cfg.AlertCPUPercent
 	agg.SetResourceMonitorConfig(resCfg)
+	agg.SetStandbyMode(true, 0)
 	if err := agg.Start(ctx, initialPeers); err != nil {
 		log.Fatalf("[rtd] start hub aggregator error: %v", err)
 	}
@@ -150,7 +151,9 @@ func main() {
 		log.Printf("  tmux server mode: auto-discover (%s)", tmux.DefaultSocketDir())
 	}
 	if len(initialPeers) > 0 || cfg.PeersFile != "" {
-		log.Printf("  Hub aggregation: enabled (%d initial peers)", len(initialPeers))
+		log.Printf("  Hub aggregation: on-demand standby (%d initial peers)", len(initialPeers))
+	} else {
+		log.Printf("  Hub aggregation: on-demand standby")
 	}
 	if cfg.TokenAutoGen {
 		log.Printf("  Auth Token (auto-generated): %s", cfg.Token)

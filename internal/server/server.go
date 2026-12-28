@@ -239,11 +239,22 @@ func (s *Server) activeSockets() []string {
 	return s.mgr.ActiveSockets()
 }
 
+func (s *Server) isUserRequest(r *http.Request) bool {
+	return r.Header.Get("X-RTD-Forwarded") == ""
+}
+
+func (s *Server) touchHub(r *http.Request) {
+	if s.hub != nil && s.isUserRequest(r) {
+		s.hub.EnsureActiveAndSync(r.Context(), 2*time.Second)
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"service":     "rtd",
 		"mode":        "tmux-control-mode",
+		"hub_mode":    s.hub.HubMode(),
 		"tls":         s.cfg.TLSEnabled(),
 		"hostname":    s.hostname,
 		"instance_id": s.hub.InstanceID(),
@@ -254,10 +265,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListPanes(w http.ResponseWriter, r *http.Request) {
+	s.touchHub(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":     "rtd",
 		"hostname":    s.hostname,
 		"mode":        "tmux-control-mode",
+		"hub_mode":    s.hub.HubMode(),
 		"sockets":     s.activeSockets(),
 		"peers":       s.hub.ListPeers(),
 		"llm_enabled": s.cfg.LLMEnabled(),
@@ -466,9 +479,11 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	s.touchHub(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"hub":   s.hostname,
-		"nodes": s.hub.ListNodes(r.Context()),
+		"hub":      s.hostname,
+		"hub_mode": s.hub.HubMode(),
+		"nodes":    s.hub.ListNodes(r.Context()),
 	})
 }
 
@@ -477,10 +492,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
+	s.touchHub(r)
 	writeJSON(w, http.StatusOK, map[string]any{"peers": s.hub.ListPeers()})
 }
 
 func (s *Server) handleUpsertPeer(w http.ResponseWriter, r *http.Request) {
+	s.touchHub(r)
 	var cfg hub.PeerConfig
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -533,6 +550,7 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
+	s.touchHub(r)
 	unreadOnly := r.URL.Query().Get("unread") == "1" || r.URL.Query().Get("unread") == "true"
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	alerts, unread := s.notifier.List(unreadOnly, limit)
@@ -590,6 +608,10 @@ func (s *Server) handleSSEAlerts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
 	}
+	if s.hub != nil && s.isUserRequest(r) {
+		release := s.hub.AcquireClient()
+		defer release()
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -641,6 +663,10 @@ func (s *Server) handleWSAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if s.hub != nil && s.isUserRequest(r) {
+		release := s.hub.AcquireClient()
+		defer release()
+	}
 
 	alerts, unread, cfg, ch, cancel := s.notifier.SubscribeWithSnapshot(0)
 	defer cancel()
@@ -739,6 +765,10 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 		ch, cancel = s.hub.SubscribeLocal()
 		panes = s.hub.LocalSnapshot()
 	} else {
+		if s.hub != nil && s.isUserRequest(r) {
+			release := s.hub.AcquireClient()
+			defer release()
+		}
 		ch, cancel = s.hub.Subscribe()
 		panes = s.hub.Snapshot()
 	}
@@ -840,8 +870,17 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 	// Transparently proxy WebSocket terminal to remote peer rtd if target is @<peer>/<pane>
 	if peerName, remoteID, isRemote := hub.SplitNodePaneID(paneID); isRemote {
+		if s.hub != nil && s.isUserRequest(r) {
+			release := s.hub.AcquireClient()
+			defer release()
+		}
 		s.hub.ProxyTerminalWS(w, r, s.upgrader, peerName, remoteID)
 		return
+	}
+
+	if s.hub != nil && s.isUserRequest(r) {
+		release := s.hub.AcquireClient()
+		defer release()
 	}
 
 	hydrateLines := 150

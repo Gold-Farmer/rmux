@@ -30,8 +30,8 @@ type Config struct {
 	PeersFile    string // optional JSON file to persist remote rtd peers
 	HubURL       string // optional central Hub URL to auto-register with (e.g. https://100.74.23.234:7681)
 	AdvertiseURL string // optional externally reachable URL for this node
-	Discover     bool   // enable HMAC-signed LAN UDP auto-discovery
-	DiscoverPort int    // UDP port for LAN auto-discovery (default 7682)
+	Discover     bool // enable HMAC-signed LAN UDP auto-discovery
+	DiscoverPort int  // UDP port for LAN auto-discovery (default 7682)
 
 	// Transport Security (TLS / HTTPS / WSS)
 	TLSAuto    bool   // auto-generate & persist ECDSA P-256 TLS 1.3 certificate
