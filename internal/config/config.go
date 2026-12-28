@@ -48,6 +48,12 @@ type Config struct {
 	QuietThreshold time.Duration // Time without output before considered idle
 	LLMDelay       time.Duration // Time quiet after activity before calling LLM
 
+	// Host resource exhaustion alert thresholds (0 disables)
+	ResourceCheckInterval time.Duration
+	AlertMemPercent       float64
+	AlertDiskPercent      float64
+	AlertCPUPercent       float64
+
 	// Optional OpenAI-compatible LLM classifier
 	LLMEndpoint string
 	LLMAPIKey   string
@@ -87,6 +93,11 @@ func Load() *Config {
 	quietSec := flag.Int("quiet", envIntOr("RTMUX_QUIET_SEC", 12), "Seconds without output before pane is considered idle")
 	llmDelaySec := flag.Int("llm-delay", envIntOr("RTMUX_LLM_DELAY_SEC", 6), "Seconds quiet after activity before triggering LLM check")
 
+	resourceCheckSec := flag.Int("resource-check-sec", envIntOr("RTMUX_RESOURCE_CHECK_SEC", 30), "Interval in seconds for host resource exhaustion checks (0 disables)")
+	flag.Float64Var(&cfg.AlertMemPercent, "alert-mem-pct", envFloatOr("RTMUX_ALERT_MEM_PCT", 90), "Alert when node memory usage reaches this percent (0 disables)")
+	flag.Float64Var(&cfg.AlertDiskPercent, "alert-disk-pct", envFloatOr("RTMUX_ALERT_DISK_PCT", 90), "Alert when any node disk usage reaches this percent (0 disables)")
+	flag.Float64Var(&cfg.AlertCPUPercent, "alert-cpu-pct", envFloatOr("RTMUX_ALERT_CPU_PCT", 95), "Alert when node CPU stays above this percent (0 disables)")
+
 	flag.StringVar(&cfg.LLMEndpoint, "llm-endpoint", os.Getenv("RTMUX_LLM_ENDPOINT"), "Optional OpenAI-compatible chat completions endpoint")
 	flag.StringVar(&cfg.LLMAPIKey, "llm-key", os.Getenv("RTMUX_LLM_KEY"), "API key for optional LLM classifier")
 	flag.StringVar(&cfg.LLMModel, "llm-model", envOr("RTMUX_LLM_MODEL", "gpt-4o-mini"), "Model name for optional LLM classifier")
@@ -112,6 +123,9 @@ func Load() *Config {
 	cfg.QuietThreshold = time.Duration(*quietSec) * time.Second
 	cfg.LLMDelay = time.Duration(*llmDelaySec) * time.Second
 	cfg.LLMTimeout = time.Duration(*llmTimeoutSec) * time.Second
+	if *resourceCheckSec > 0 {
+		cfg.ResourceCheckInterval = time.Duration(*resourceCheckSec) * time.Second
+	}
 
 	if cfg.Token == "" {
 		cfg.Token = generateToken(24)
@@ -150,6 +164,15 @@ func envOr(key, fallback string) string {
 func envIntOr(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envFloatOr(key string, fallback float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
 			return n
 		}
 	}
