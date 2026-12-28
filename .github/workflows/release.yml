@@ -103,11 +103,11 @@ jobs:
           NFPM="$(go env GOPATH)/bin/nfpm"
 
           for ARCH in amd64 arm64; do
-            VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}" \
-              "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "dist/rtd_${VER}_linux_${ARCH}.deb"
-            VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}" \
-              "$NFPM" package --config packaging/nfpm.yaml --packager rpm --target "dist/rtd_${VER}_linux_${ARCH}.rpm"
-            rm -f "dist/bin-linux-${ARCH}"
+            export VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}"
+            envsubst < packaging/nfpm.yaml > "/tmp/nfpm-${ARCH}.yaml"
+            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager deb --target "dist/rtd_${VER}_linux_${ARCH}.deb"
+            "$NFPM" package --config "/tmp/nfpm-${ARCH}.yaml" --packager rpm --target "dist/rtd_${VER}_linux_${ARCH}.rpm"
+            rm -f "dist/bin-linux-${ARCH}" "/tmp/nfpm-${ARCH}.yaml"
           done
 
       - name: Upload Linux & tarball artifacts
