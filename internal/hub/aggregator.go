@@ -827,25 +827,53 @@ func (a *Aggregator) SetTokenSync(getToken func() string, adoptToken func(string
 }
 
 // ApplySyncedToken updates any tracked peers that currently have an empty token
-// to use the newly adopted cluster token.
+// to use the newly adopted cluster token, and pushes the token to already-connected
+// open peers so they immediately adopt it too.
 func (a *Aggregator) ApplySyncedToken(token string) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return
 	}
+	type pushTarget struct {
+		rt   *peerRuntime
+		name string
+	}
 	a.mu.Lock()
+	var toPush []pushTarget
 	for _, rt := range a.peers {
 		if rt.cfg.Token == "" {
 			rt.cfg.Token = token
+			if rt.connected {
+				toPush = append(toPush, pushTarget{rt: rt, name: rt.cfg.Name})
+			}
 		}
 	}
+	parentCtx := a.activeCtx
+	if parentCtx == nil {
+		parentCtx = a.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	a.mu.Unlock()
+
+	for _, target := range toPush {
+		target := target
+		go func() {
+			ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+			defer cancel()
+			if err := a.syncPeerToken(ctx, target.rt); err != nil {
+				log.Printf("[hub] failed to push synced token to peer %q: %v", target.name, err)
+			}
+		}()
+	}
 }
 
 func (a *Aggregator) syncPeerToken(ctx context.Context, rt *peerRuntime) error {
 	a.mu.RLock()
 	getToken := a.getToken
 	adoptToken := a.adoptToken
+	peerName := rt.cfg.Name
 	baseURL := rt.cfg.BaseURL
 	cfgTok := strings.TrimSpace(rt.cfg.Token)
 	a.mu.RUnlock()
@@ -897,14 +925,17 @@ func (a *Aggregator) syncPeerToken(ctx context.Context, rt *peerRuntime) error {
 	}
 	synced := strings.TrimSpace(syncResp.Token)
 	if synced != "" {
+		if adoptToken != nil {
+			if !adoptToken(synced) {
+				return fmt.Errorf("peer token mismatch (concurrent token adoption)")
+			}
+			if localTok == "" {
+				log.Printf("[hub] synced auth token from peer %q", peerName)
+			}
+		}
 		a.mu.Lock()
 		rt.cfg.Token = synced
 		a.mu.Unlock()
-		if localTok == "" && adoptToken != nil {
-			if adoptToken(synced) {
-				log.Printf("[hub] synced auth token from peer %q", rt.cfg.Name)
-			}
-		}
 	}
 	return nil
 }
