@@ -21,10 +21,43 @@
     };
   }
 
+  function reportedDimensions(pane) {
+    const cols = Number(pane && pane.width);
+    const rows = Number(pane && pane.height);
+    return Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0
+      ? { cols, rows }
+      : null;
+  }
+
+  function applyReportedGeometry(term, pane, fitAddon) {
+    const dimensions = reportedDimensions(pane);
+    if (dimensions) {
+      if (term.cols !== dimensions.cols || term.rows !== dimensions.rows) term.resize(dimensions.cols, dimensions.rows);
+      return dimensions;
+    }
+    if (fitAddon && typeof fitAddon.fit === "function") fitAddon.fit();
+    return null;
+  }
+
+  function localResizeProposal(pane, autoResize, fitAddon) {
+    if (!autoResize || !paneFillsWindow(pane) || !fitAddon || typeof fitAddon.proposeDimensions !== "function") return null;
+    return clampDimensions(fitAddon.proposeDimensions());
+  }
+
   function canSendResize(context, current) {
     return !!current.autoResize && !!current.hasTerminal && !!current.open &&
       context.ws === current.ws && context.gen === current.gen && !!current.eligible &&
       context.paneID === current.paneID;
+  }
+
+  function scheduleResizeIntent(debouncer, context, lastSentSize, immediate = false) {
+    const key = `${context.dimensions.cols}x${context.dimensions.rows}`;
+    if (!immediate && lastSentSize === key) {
+      debouncer.cancel();
+      return false;
+    }
+    debouncer.schedule(context, immediate);
+    return true;
   }
 
   function createResizeDebouncer(setTimer, clearTimer, delay, send) {
@@ -52,5 +85,5 @@
     };
   }
 
-  return { paneFillsWindow, clampDimensions, canSendResize, createResizeDebouncer };
+  return { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, createResizeDebouncer };
 });

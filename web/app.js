@@ -24,13 +24,15 @@
     autoResize: localStorage.getItem("rtd_auto_resize") !== "0",
     lastSentTermSize: null,
     lastTermResizeEligibility: null,
+    lastReportedTermSize: null,
+    lastObservedTermViewport: null,
     cmdkIdx: 0,
     cmdkItems: [],
   };
 
   const termResizeDebouncer = TerminalGeometry.createResizeDebouncer(
     setTimeout, clearTimeout, 180,
-    ({ ws, gen, paneID }) => sendTerminalResizeNow(ws, gen, paneID),
+    ({ ws, gen, paneID, dimensions }) => sendTerminalResizeNow(ws, gen, paneID, dimensions),
   );
 
   const els = {
@@ -2364,7 +2366,7 @@
     return TerminalGeometry.paneFillsWindow(pane);
   }
 
-  function sendTerminalResizeNow(ws, gen, paneID) {
+  function sendTerminalResizeNow(ws, gen, paneID, dimensions) {
     const pane = findSelectedPane();
     if (!TerminalGeometry.canSendResize(
       { ws, gen, paneID },
@@ -2378,8 +2380,8 @@
         eligible: paneFillsWindow(pane),
       },
     )) return;
-    const cols = state.term.cols;
-    const rows = state.term.rows;
+    const cols = dimensions && dimensions.cols;
+    const rows = dimensions && dimensions.rows;
     if (!Number.isInteger(cols) || cols < 20 || cols > 500 || !Number.isInteger(rows) || rows < 5 || rows > 200) return;
     const key = `${cols}x${rows}`;
     if (state.lastSentTermSize === key) return;
@@ -2389,46 +2391,49 @@
     } catch (_) {}
   }
 
-  function scheduleTerminalResize(immediate = false) {
+  function requestTerminalResize({ immediate = false } = {}) {
     const pane = findSelectedPane();
     const ws = state.termWS;
     const gen = state.termGen;
     const paneID = pane && pane.pane_id;
-    if (!state.autoResize || !paneFillsWindow(pane) || !ws || ws.readyState !== WebSocket.OPEN || !paneID) return;
-    termResizeDebouncer.schedule({ ws, gen, paneID }, immediate);
+    let dimensions;
+    try { dimensions = TerminalGeometry.localResizeProposal(pane, state.autoResize, state.fitAddon); } catch (_) {}
+    if (!TerminalGeometry.reportedDimensions(pane) && state.fitAddon) {
+      try { state.fitAddon.fit(); } catch (_) {}
+    }
+    if (!dimensions) {
+      if (state.autoResize && paneFillsWindow(pane)) cancelTerminalResize();
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN || !paneID) return;
+    TerminalGeometry.scheduleResizeIntent(
+      termResizeDebouncer,
+      { ws, gen, paneID, dimensions },
+      state.lastSentTermSize,
+      immediate,
+    );
   }
 
-  function syncTerminalGeometry(pane, { immediate = false } = {}) {
+  function syncTerminalGeometry(pane) {
     if (!state.term) return;
     const eligible = state.autoResize && paneFillsWindow(pane);
     if (state.lastTermResizeEligibility !== eligible) {
       cancelTerminalResize();
       state.lastTermResizeEligibility = eligible;
     }
-    if (eligible && state.fitAddon) {
-      let dimensions;
-      try { dimensions = TerminalGeometry.clampDimensions(state.fitAddon.proposeDimensions()); } catch (_) {}
-      if (!dimensions) {
-        cancelTerminalResize();
-        return;
+    const reported = TerminalGeometry.reportedDimensions(pane);
+    const reportedKey = reported && `${pane.pane_id || ""}:${reported.cols}x${reported.rows}`;
+    if (reportedKey !== state.lastReportedTermSize) {
+      state.lastReportedTermSize = reportedKey;
+      if (reported && state.lastSentTermSize && state.lastSentTermSize !== `${reported.cols}x${reported.rows}`) {
+        state.lastSentTermSize = null;
       }
-      const { cols, rows } = dimensions;
-      if (state.term.cols !== cols || state.term.rows !== rows) state.term.resize(cols, rows);
-      scheduleTerminalResize(immediate);
+    }
+    if (reported) {
+      TerminalGeometry.applyReportedGeometry(state.term, pane);
       return;
     }
-    if (!eligible) cancelTerminalResize();
-    const cols = pane && Number(pane.width);
-    const rows = pane && Number(pane.height);
-    if (Number.isInteger(cols) && cols > 0 && Number.isInteger(rows) && rows > 0) {
-      if (state.term.cols !== cols || state.term.rows !== rows) {
-        state.term.resize(cols, rows);
-      }
-      return;
-    }
-    if (state.fitAddon) {
-      try { state.fitAddon.fit(); } catch (_) {}
-    }
+    try { TerminalGeometry.applyReportedGeometry(state.term, pane, state.fitAddon); } catch (_) {}
   }
 
   function ensureTerminal() {
@@ -2455,8 +2460,14 @@
       }
     });
 
-    const ro = new ResizeObserver(() => {
-      syncTerminalGeometry(findSelectedPane());
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries && entries[0];
+      const rect = entry && entry.contentRect;
+      if (!rect) return;
+      const viewportKey = `${Math.round(rect.width)}x${Math.round(rect.height)}`;
+      if (viewportKey === state.lastObservedTermViewport) return;
+      state.lastObservedTermViewport = viewportKey;
+      requestTerminalResize();
     });
     ro.observe(els.termContainer);
 
@@ -2540,7 +2551,8 @@
       if (resetOnOpen && state.term) {
         state.term.reset();
       }
-      syncTerminalGeometry(findSelectedPane() || pane, { immediate: true });
+      syncTerminalGeometry(findSelectedPane() || pane);
+      requestTerminalResize({ immediate: true });
       if (state.term && !isPermissionModalOpen()) state.term.focus();
     };
     ws.onmessage = (ev) => {
@@ -3329,7 +3341,8 @@
       try { localStorage.setItem("rtd_auto_resize", state.autoResize ? "1" : "0"); } catch (_) {}
       state.lastSentTermSize = null;
       updateAutoResizeButton();
-      syncTerminalGeometry(findSelectedPane(), { immediate: true });
+      syncTerminalGeometry(findSelectedPane());
+      if (state.autoResize) requestTerminalResize({ immediate: true });
     };
   }
 
@@ -3338,7 +3351,7 @@
     localStorage.setItem("rtmux_font", String(state.fontSize));
     if (state.term) {
       state.term.options.fontSize = state.fontSize;
-      syncTerminalGeometry(findSelectedPane());
+      requestTerminalResize();
     }
   };
 
@@ -3347,13 +3360,13 @@
     localStorage.setItem("rtmux_font", String(state.fontSize));
     if (state.term) {
       state.term.options.fontSize = state.fontSize;
-      syncTerminalGeometry(findSelectedPane());
+      requestTerminalResize();
     }
   };
 
   els.btnToggleTouchbar.onclick = () => {
     els.touchKeybar.classList.toggle("hidden");
-    if (state.term) setTimeout(() => syncTerminalGeometry(findSelectedPane()), 50);
+    if (state.term) setTimeout(() => requestTerminalResize(), 50);
   };
 
   function updateBrowserNotifyBtn() {
