@@ -65,20 +65,30 @@ func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher,
 	return s
 }
 
-func (s *Server) checkWSOrigin(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") && s.cfg.CORSOrigin == "" {
+			return false
+		}
 		// Non-browser clients (peer rtd, CLI, native SwiftUI app)
 		return true
 	}
-	if s.cfg.CORSOrigin != "" && origin == s.cfg.CORSOrigin {
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	if s.cfg.CORSOrigin != "" && strings.EqualFold(origin, s.cfg.CORSOrigin) {
 		return true
 	}
 	u, err := url.Parse(origin)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return false
 	}
 	return strings.EqualFold(u.Host, r.Host)
+}
+
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	return s.isAllowedOrigin(r)
 }
 
 const sessionCookiePrefix = "rtd_session_"
@@ -162,6 +172,13 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if !s.isAllowedOrigin(r) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request forbidden"})
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

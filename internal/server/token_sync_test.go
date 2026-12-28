@@ -308,3 +308,70 @@ func TestTokenSyncRequiresTrustedPrivateNetwork(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectCrossOriginMutationsWhenTokenless(t *testing.T) {
+	srv, _, cfg := newTokenTestServer(t, "open-node", "")
+	h := srv.Handler()
+
+	t.Run("cross-origin Origin header rejected with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-origin POST, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("null Origin header rejected with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Origin", "null")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin: null, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Sec-Fetch-Site cross-site without Origin rejected with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("same-origin Origin header allowed with 200", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Origin", "http://127.0.0.1:7681")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for same-origin POST, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("originless native/CLI/peer client allowed with 200", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for originless POST, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("configured CORSOrigin allowed with 200", func(t *testing.T) {
+		cfg.CORSOrigin = "https://trusted.example"
+		defer func() { cfg.CORSOrigin = "" }()
+
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/alerts/ack-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Origin", "https://trusted.example")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for trusted CORSOrigin POST, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+}
