@@ -168,6 +168,7 @@ var PaneStateFormat = strings.Join([]string{
 	"#{mouse_sgr_flag}",
 	"#{scroll_region_upper}",
 	"#{scroll_region_lower}",
+	"#{alternate_on}",
 }, ListPanesSep)
 
 // PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, input modes,
@@ -187,6 +188,8 @@ type PaneCursor struct {
 	HasScrollRegion   bool
 	ScrollRegionUpper int
 	ScrollRegionLower int
+	AlternateOn       bool
+	HasAlternateOn    bool
 }
 
 // ParsePaneCursor parses output produced by PaneStateFormat or the legacy
@@ -240,6 +243,8 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 		HasScrollRegion:   hasScrollRegion,
 		ScrollRegionUpper: scrollUpper,
 		ScrollRegionLower: scrollLower,
+		AlternateOn:       flag(13),
+		HasAlternateOn:    len(fields) > 13 && fields[13] != "",
 	}, nil
 }
 

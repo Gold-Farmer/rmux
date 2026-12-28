@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer } = require("./terminal-geometry.js");
+const { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, applyHydrationState, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer } = require("./terminal-geometry.js");
 
 test("pane eligibility requires positive matching pane and window dimensions", () => {
   assert.equal(paneFillsWindow({ width: 100, height: 30, window_width: 100, window_height: 30 }), true);
@@ -123,5 +123,59 @@ test("hydration restores new rows and cursor after resize-time redraw clipped at
   assert.match(term.buffer.active.getLine(29).translateToString(true), /RESTORED ROW 30/);
   assert.equal(term.buffer.active.cursorY, 29);
   assert.equal(term.buffer.active.cursorX, 6);
+  term.dispose();
+});
+
+test("visible-only refresh keeps normal scrollback without duplicating history", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 20, rows: 4, scrollback: 100 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("HISTORY-ONLY 1\r\nHISTORY-ONLY 2\r\nHISTORY-ONLY 3\r\nold row 1\r\nold row 2\r\nold row 3\r\nold row 4");
+  assert.ok(term.buffer.active.baseY > 0);
+  applyReportedGeometry(term, { width: 20, height: 5 });
+  await write("\u001b[r\u001b[2J\u001b[Hnew visible row 1\r\nnew visible row 2\r\nnew visible row 3\r\nnew visible row 4\r\nnew visible row 5");
+  await write("\u001b[r\u001b[2J\u001b[Hrefreshed row 1\r\nrefreshed row 2\r\nrefreshed row 3\r\nrefreshed row 4\r\nrefreshed row 5");
+  const rows = Array.from({ length: term.buffer.active.length }, (_, i) => term.buffer.active.getLine(i).translateToString(true));
+  assert.equal(rows.filter((line) => line.includes("HISTORY-ONLY 1")).length, 1);
+  assert.equal(rows.filter((line) => line.includes("HISTORY-ONLY 2")).length, 1);
+  assert.equal(rows.some((line) => line.includes("refreshed row 5")), true);
+  term.dispose();
+});
+
+test("geometry stream boundary cancels a truncated escape before hydration text", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 30, rows: 5, scrollback: 50 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("before");
+  await write("\u001b]0;unfinished title");
+  await write("\u0018");
+  await write("after hydration");
+  assert.match(term.buffer.active.getLine(0).translateToString(true), /before/);
+  assert.match(term.buffer.active.getLine(0).translateToString(true), /after hydration/);
+  term.dispose();
+});
+
+test("alternate hydration preserves saved normal cursor and switches only on mismatch", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 20, rows: 5, scrollback: 50 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("SHELL\u001b[3;4H");
+  await write("\u001b[?1049hEDITOR\u001b[4;5H");
+  assert.equal(term.buffer.active.type, "alternate");
+  assert.equal(applyHydrationState(term, true), false);
+  await write("\u001b[?1049l");
+  assert.equal(term.buffer.active.type, "normal");
+  assert.equal(term.buffer.active.getLine(0).translateToString(true), "SHELL");
+  assert.equal(term.buffer.active.cursorY, 2);
+  assert.equal(term.buffer.active.cursorX, 3);
+  assert.equal(applyHydrationState(term, true), true);
+  await write("");
+  assert.equal(term.buffer.active.type, "alternate");
+  assert.equal(applyHydrationState(term, false), true);
+  await write("");
+  assert.equal(term.buffer.active.type, "normal");
   term.dispose();
 });

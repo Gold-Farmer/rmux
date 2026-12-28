@@ -1088,6 +1088,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 			hydrateLines = n
 		}
 	}
+	hydrateState := r.URL.Query().Get("hydrate_state") == "1"
 
 	coalesceDelay := 16 * time.Millisecond
 	if raw := strings.TrimSpace(r.URL.Query().Get("coalesce_ms")); raw != "" {
@@ -1126,6 +1127,14 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteJSON(v)
+	}
+
+	if hydrateState {
+		if cursor != nil && cursor.HasAlternateOn {
+			if err := writeJSONMsg(map[string]any{"type": "hydrate_state", "alternate_on": cursor.AlternateOn}); err != nil {
+				return
+			}
+		}
 	}
 
 	// 1. Hydrate current visible screen + recent scrollback with ANSI colors and restore cursor

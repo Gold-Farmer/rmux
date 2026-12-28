@@ -39,6 +39,14 @@
     return null;
   }
 
+  function applyHydrationState(term, alternateOn) {
+    if (typeof alternateOn !== "boolean") return false;
+    const activeAlt = term.buffer.active.type === "alternate";
+    if (alternateOn === activeAlt) return false;
+    term.write(alternateOn ? "\u001b[?1049h" : "\u001b[?1049l");
+    return true;
+  }
+
   function localResizeProposal(pane, autoResize, fitAddon) {
     if (!autoResize || !paneFillsWindow(pane) || !fitAddon || typeof fitAddon.proposeDimensions !== "function") return null;
     return clampDimensions(fitAddon.proposeDimensions());
@@ -97,5 +105,5 @@
     };
   }
 
-  return { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer };
+  return { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, applyHydrationState, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer };
 });

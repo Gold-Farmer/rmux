@@ -132,6 +132,15 @@ func TestParsePaneCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePaneCursor full modes: %v", err)
 	}
+
+	alt, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f1\n")
+	if err != nil || !alt.HasAlternateOn || !alt.AlternateOn {
+		t.Fatalf("expected alternate screen state, got %+v, err=%v", alt, err)
+	}
+	legacyAlt, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f\n")
+	if err != nil || legacyAlt.HasAlternateOn {
+		t.Fatalf("blank alternate state should remain unknown, got %+v, err=%v", legacyAlt, err)
+	}
 	if full.X != 7 || full.Y != 2 || !full.Visible ||
 		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
 		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR ||

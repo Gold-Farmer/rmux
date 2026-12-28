@@ -1606,6 +1606,9 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 	if lines := strings.TrimSpace(r.URL.Query().Get("lines")); lines != "" {
 		termPath += "&lines=" + url.QueryEscape(lines)
 	}
+	if r.URL.Query().Get("hydrate_state") == "1" {
+		termPath += "&hydrate_state=1"
+	}
 	if coalesce := strings.TrimSpace(r.URL.Query().Get("coalesce_ms")); coalesce != "" {
 		termPath += "&coalesce_ms=" + url.QueryEscape(coalesce)
 	}

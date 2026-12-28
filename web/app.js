@@ -2486,7 +2486,7 @@
       }
       openTerminalWS(pane, {
         resetOnOpen: true,
-        hydrateLines: 500,
+        hydrateLines: 0,
         allowResizeIntent: false,
         geometryRefresh: true,
         preservePendingResize: true,
@@ -2500,7 +2500,7 @@
       state.termRehydrating = true;
       return {
         resetOnOpen: true,
-        hydrateLines: 500,
+        hydrateLines: 0,
         allowResizeIntent: false,
         geometryRefresh: true,
         preservePendingResize: true,
@@ -2629,9 +2629,10 @@
     const openGeometryKey = openGeometry ? `${pane.pane_id}:${openGeometry.cols}x${openGeometry.rows}` : null;
     const lines = hydrateLines === null ? (resetOnOpen ? 60 : null) : hydrateLines;
     const linesParam = lines === null ? "" : `&lines=${lines}`;
+    const hydrateStateParam = geometryRefresh ? "&hydrate_state=1" : "";
     const termPath = (isSameOrigin(pane._node) || !pane._node.token)
-      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}`
-      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}&token=${encodeURIComponent(pane._node.token)}`;
+      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${hydrateStateParam}`
+      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${hydrateStateParam}&token=${encodeURIComponent(pane._node.token)}`;
     const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
@@ -2671,11 +2672,12 @@
       state.termRetryAttempts = 0;
       state.lastSentTermSize = null;
       hb.start();
-      if (resetOnOpen && state.term) {
+      if ((resetOnOpen || geometryRefresh) && state.term) {
         state.termHydrationReady = false;
         state.term.write("", () => {
           if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
-          state.term.reset();
+          if (resetOnOpen && !geometryRefresh) state.term.reset();
+          if (geometryRefresh) state.term.write("\u0018");
           state.termHydrationReady = true;
           const buffered = state.termHydrationFrames || [];
           state.termHydrationFrames = [];
@@ -2748,6 +2750,10 @@
         try {
           const ctrl = JSON.parse(data);
           if (ctrl && ctrl.type === "pong") return;
+          if (ctrl && ctrl.type === "hydrate_state") {
+            TerminalGeometry.applyHydrationState(state.term, ctrl.alternate_on);
+            return;
+          }
         } catch (_) {}
       }
       state.term.write(data);

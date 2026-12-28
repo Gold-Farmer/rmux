@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -864,9 +865,11 @@ func TestForwardHTTPAnalyzeTimeoutAndCancel(t *testing.T) {
 
 func TestProxyTerminalWSSendsClientPing(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	workerQuery := make(chan url.Values, 1)
 
 	// Idle worker terminal that echoes any data back but emits no unsolicited output or pings.
 	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workerQuery <- r.URL.Query()
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -897,10 +900,18 @@ func TestProxyTerminalWSSendsClientPing(t *testing.T) {
 	}))
 	defer hubSrv.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/terminal?target=%40gpu1%3A%251"
+	wsURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/terminal?target=%40gpu1%3A%251&lines=0&hydrate_state=1"
 	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial proxy terminal: %v", err)
+	}
+	select {
+	case query := <-workerQuery:
+		if query.Get("lines") != "0" || query.Get("hydrate_state") != "1" {
+			t.Fatalf("proxy query = %v, want lines=0 and hydrate_state=1", query)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("worker did not receive forwarded terminal hydration query")
 	}
 
 	pingCh := make(chan struct{}, 8)
