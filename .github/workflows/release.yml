@@ -215,29 +215,29 @@ jobs:
           generate_release_notes: true
           files: release-assets/*
           body: |
-            ## 安装包说明
+            ## Installation
 
-            ### 一键安装并配置开机自启（Linux / macOS）
+            ### One-Line Install with Auto-Start on Boot (Linux & macOS)
             ```bash
             curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh
             ```
-            自动下载校验二进制、创建 `~/.config/rtd/env`，并配置开机自启（Linux `systemd` + linger / macOS `LaunchAgent`）。如仅安装二进制可加 `-s -- --no-autostart`，卸载可加 `-s -- --uninstall`。
+            Downloads and verifies the binary against `checksums.txt`, creates `~/.config/rtd/env`, and configures automatic startup on boot (Linux `systemd --user` + linger / macOS `LaunchAgent`). Pass `-s -- --no-autostart` to install the binary only, or `-s -- --uninstall` to remove it.
 
-            ### Linux 原生安装包
-            - **Debian / Ubuntu (`.deb`)**：
+            ### Linux Native Packages
+            - **Debian / Ubuntu (`.deb`)**:
               ```bash
               sudo dpkg -i rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.deb
-              # ARM64 请使用 arm64.deb；可选启用用户级 systemd 服务：
+              # Use arm64.deb on ARM64; optional user-level systemd service:
               systemctl --user enable --now rtd
               ```
-            - **Fedora / RHEL / Rocky (`.rpm`)**：
+            - **Fedora / RHEL / Rocky (`.rpm`)**:
               ```bash
               sudo rpm -Uvh rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.rpm
               ```
 
-            ### macOS 安装包（Apple Silicon + Intel 通用）
-            - 下载并双击安装 `rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg`，将自动安装 `/usr/local/bin/rtd`（以及可选 LaunchAgent 模板 `/usr/local/share/rtd/com.goldfarmer.rtd.plist`）。
-            - 如遇 Gatekeeper 提示未签名，可在终端执行：
+            ### macOS Universal Installer (Apple Silicon + Intel)
+            - Download and open `rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg` to install `/usr/local/bin/rtd` (and LaunchAgent template `/usr/local/share/rtd/com.goldfarmer.rtd.plist`).
+            - Or install via terminal:
               ```bash
               sudo installer -pkg rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg -target /
               ```
