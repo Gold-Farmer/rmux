@@ -1312,11 +1312,22 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				var alternate any
+				var cursorX any
+				var paneWidth any
 				if result.Cursor != nil && result.Cursor.HasAlternateOn {
 					alternate = result.Cursor.AlternateOn
 				}
+				if result.Cursor != nil {
+					cursorX = result.Cursor.X
+					if result.Cursor.HasPaneWidth {
+						paneWidth = result.Cursor.PaneWidth
+					}
+				}
 				hydrated := formatHydration(result.Snapshot, result.Cursor)
-				if err := writeJSONMsg(map[string]any{"type": "repaint_begin", "alternate_on": alternate, "has_snapshot": hydrated != ""}); err != nil {
+				if err := writeJSONMsg(map[string]any{
+					"type": "repaint_begin", "alternate_on": alternate, "has_snapshot": hydrated != "",
+					"cursor_x": cursorX, "pane_width": paneWidth,
+				}); err != nil {
 					return
 				}
 				if hydrated != "" {

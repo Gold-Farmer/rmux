@@ -2736,6 +2736,7 @@
       if (expectedSnapshot.skip) return;
       state.termHydrationReady = false;
       writeRepaintSnapshot(state.term, new Uint8Array(data), expectedSnapshot, () => {
+        restorePendingLineWrap(state.term, expectedSnapshot.cursorX, expectedSnapshot.paneWidth);
         state.termHydrationReady = true;
         drainTerminalHydrationFrames();
       });
@@ -2760,13 +2761,17 @@
           if (ctrl && ctrl.type === "repaint_begin") {
             const gen = state.termGen;
             const ws = state.termWS;
-            state.termExpectedRepaintSnapshot = ctrl.has_snapshot === true ? { gen, ws } : null;
+            state.termExpectedRepaintSnapshot = ctrl.has_snapshot === true
+              ? { gen, ws, cursorX: ctrl.cursor_x, paneWidth: ctrl.pane_width }
+              : null;
             state.termHydrationReady = false;
             state.term.write("", () => {
               if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
               if (!terminalParserAtBoundary(state.term)) {
                 deferTerminalRepaint({ gen, ws, selectedKey: state.selectedKey, paneID: findSelectedPane()?.pane_id });
-                if (ctrl.has_snapshot === true) state.termExpectedRepaintSnapshot = { gen, ws, skip: true };
+                if (ctrl.has_snapshot === true) {
+                  state.termExpectedRepaintSnapshot = { gen, ws, skip: true };
+                }
                 state.termHydrationReady = true;
                 drainTerminalHydrationFrames();
                 return;
@@ -2853,8 +2858,22 @@
     const activeCharsets = charsetService && Array.isArray(charsetService._charsets)
       ? charsetService._charsets.slice(0, 4)
       : null;
+    const inputHandler = core && core._inputHandler;
+    const activeAttributes = inputHandler && inputHandler._curAttrData;
+    let savedActiveAttributes;
+    let projectedAttributes;
+    if (activeAttributes && typeof activeAttributes.clone === "function" && typeof activeAttributes.constructor === "function") {
+      try {
+        // clone() also copies extended underline/color and OSC 8 hyperlink state.
+        savedActiveAttributes = activeAttributes.clone();
+        projectedAttributes = new activeAttributes.constructor();
+      } catch (_) {
+        savedActiveAttributes = undefined;
+        projectedAttributes = undefined;
+      }
+    }
     let restored = false;
-    const restoreCharset = () => {
+    const restoreSnapshotState = () => {
       if (restored) return;
       restored = true;
       if (canProjectDefaultCharset && core._charsetService === charsetService) {
@@ -2863,20 +2882,34 @@
           activeCharsets.every((charset, index) => charsetService._charsets[index] === charset);
         if (current || sameDesignations) charsetService.charset = activeCharset;
       }
+      if (savedActiveAttributes && projectedAttributes && core._inputHandler === inputHandler &&
+          inputHandler._curAttrData === projectedAttributes) {
+        inputHandler._curAttrData = savedActiveAttributes;
+      }
     };
     let completed = false;
     const finish = () => {
-      restoreCharset();
+      restoreSnapshotState();
       if (completed) return;
       completed = true;
       if (context.gen === state.termGen && context.ws === state.termWS && state.term === term) drained();
     };
     if (canProjectDefaultCharset) charsetService.charset = undefined;
+    if (savedActiveAttributes && projectedAttributes) inputHandler._curAttrData = projectedAttributes;
     try {
       term.write(data, finish);
     } catch (_) {
       finish();
     }
+  }
+
+  function restorePendingLineWrap(term, cursorX, paneWidth) {
+    if (!term || !Number.isInteger(cursorX) || !Number.isInteger(paneWidth) || paneWidth <= 0 ||
+        cursorX !== paneWidth || paneWidth !== term.cols) return false;
+    const buffer = term && term._core && term._core._bufferService && term._core._bufferService.buffer;
+    if (!buffer || typeof buffer.x !== "number") return false;
+    buffer.x = term.cols;
+    return true;
   }
 
   function drainTerminalHydrationFrames() {

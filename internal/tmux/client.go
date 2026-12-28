@@ -170,6 +170,7 @@ var PaneStateFormat = strings.Join([]string{
 	"#{scroll_region_lower}",
 	"#{alternate_on}",
 	"#{origin_flag}",
+	"#{pane_width}",
 }, ListPanesSep)
 
 // PaneCursor holds a pane's 0-based cursor coordinates, visibility flag, input modes,
@@ -193,6 +194,8 @@ type PaneCursor struct {
 	HasAlternateOn    bool
 	OriginMode        bool
 	HasOriginMode     bool
+	PaneWidth         int
+	HasPaneWidth      bool
 }
 
 // ParsePaneCursor parses output produced by PaneStateFormat or the legacy
@@ -231,6 +234,14 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 			scrollLower = l
 		}
 	}
+	paneWidth := 0
+	hasPaneWidth := false
+	if len(fields) > 15 && fields[15] != "" {
+		if width, widthErr := strconv.Atoi(fields[15]); widthErr == nil && width > 0 {
+			paneWidth = width
+			hasPaneWidth = true
+		}
+	}
 	return PaneCursor{
 		X:                 x,
 		Y:                 y,
@@ -250,6 +261,8 @@ func ParsePaneCursor(out string) (PaneCursor, error) {
 		HasAlternateOn:    len(fields) > 13 && fields[13] != "",
 		OriginMode:        flag(14),
 		HasOriginMode:     len(fields) > 14 && fields[14] != "",
+		PaneWidth:         paneWidth,
+		HasPaneWidth:      hasPaneWidth,
 	}, nil
 }
 

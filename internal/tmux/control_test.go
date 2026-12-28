@@ -151,6 +151,13 @@ func TestParsePaneCursor(t *testing.T) {
 	if err != nil || legacyOrigin.HasOriginMode {
 		t.Fatalf("blank origin state should remain unknown, got %+v, err=%v", legacyOrigin, err)
 	}
+	widthCursor, err := ParsePaneCursor("7\x1f2\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f4\x1f14\x1f1\x1f0\x1f80\n")
+	if err != nil || !widthCursor.HasPaneWidth || widthCursor.PaneWidth != 80 {
+		t.Fatalf("expected pane width 80, got %+v, err=%v", widthCursor, err)
+	}
+	if legacyOrigin.HasPaneWidth {
+		t.Fatalf("legacy cursor unexpectedly has pane width: %+v", legacyOrigin)
+	}
 	if full.X != 7 || full.Y != 2 || !full.Visible ||
 		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
 		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR ||
