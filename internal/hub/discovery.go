@@ -146,6 +146,13 @@ func verifyBeacon(token string, b udpBeacon, now time.Time) bool {
 	return hmac.Equal([]byte(expected), []byte(b.Sig))
 }
 
+func verifyBeaconForDiscovery(curToken string, b udpBeacon, now time.Time) bool {
+	if verifyBeacon(curToken, b, now) {
+		return true
+	}
+	return curToken != "" && verifyBeacon("", b, now)
+}
+
 // StartLANDiscovery broadcasts HMAC-signed presence beacons over UDP and listens for
 // peers sharing the same token (or open mode when no token is configured) on the local network.
 func StartLANDiscovery(ctx context.Context, agg *Aggregator, nodeName string, httpPort, udpPort int, getToken func() string, useTLS bool) {
@@ -192,7 +199,7 @@ func listenUDPBeacons(ctx context.Context, agg *Aggregator, selfName string, udp
 			continue
 		}
 		curToken := strings.TrimSpace(getToken())
-		if b.Name == selfName || !verifyBeacon(curToken, b, time.Now()) {
+		if b.Name == selfName || !verifyBeaconForDiscovery(curToken, b, time.Now()) {
 			continue
 		}
 		udpAddr, ok := addr.(*net.UDPAddr)

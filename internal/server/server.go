@@ -10,7 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -224,6 +226,32 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_required": true})
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// isTrustedPrivateRemoteAddr returns true only when remoteAddr (from r.RemoteAddr,
+// never X-Forwarded-For) resolves to a loopback, RFC1918/ULA private, link-local
+// unicast, or CGNAT/Tailscale (100.64.0.0/10) IP address.
+func isTrustedPrivateRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
+}
+
 func (s *Server) handleAuthSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
@@ -235,12 +263,19 @@ func (s *Server) handleAuthSync(w http.ResponseWriter, r *http.Request) {
 	if provided == "" {
 		provided = bearerTokenFromRequest(r)
 	}
+	cur := s.cfg.GetToken()
+	if (cur != "" && provided == "") || (cur == "" && provided != "") {
+		if !isTrustedPrivateRemoteAddr(r.RemoteAddr) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token sync requires trusted private network"})
+			return
+		}
+	}
 	adopted, matched := s.cfg.AdoptToken(provided)
 	if !matched {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token mismatch"})
 		return
 	}
-	cur := s.cfg.GetToken()
+	cur = s.cfg.GetToken()
 	if adopted && s.hub != nil {
 		s.hub.ApplySyncedToken(cur)
 		log.Printf("[rtd] synced auth token from peer (%s)", r.RemoteAddr)
@@ -563,12 +598,19 @@ func (s *Server) handleRegisterPeer(w http.ResponseWriter, r *http.Request) {
 	if provided == "" {
 		provided = bearerTokenFromRequest(r)
 	}
+	cur := s.cfg.GetToken()
+	if (cur != "" && provided == "") || (cur == "" && provided != "") {
+		if !isTrustedPrivateRemoteAddr(r.RemoteAddr) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token sync requires trusted private network"})
+			return
+		}
+	}
 	adopted, matched := s.cfg.AdoptToken(provided)
 	if !matched {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token mismatch"})
 		return
 	}
-	cur := s.cfg.GetToken()
+	cur = s.cfg.GetToken()
 	if adopted && s.hub != nil {
 		s.hub.ApplySyncedToken(cur)
 		log.Printf("[rtd] synced auth token from registering peer %q", req.Name)

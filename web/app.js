@@ -642,7 +642,7 @@
   async function refreshNodesView() {
     if (!els.nodesGridContainer) return;
     const gen = ++nodesRefreshGen;
-    const hubs = state.nodes.filter((n) => n.token);
+    const hubs = state.nodes.filter((n) => n.baseURL);
     if (hubs.length === 0) {
       els.nodesViewSummary.textContent = "尚未配置 Hub 节点";
       els.nodesGridContainer.innerHTML = `<div class="empty-state">请先连接 Hub 节点。</div>`;
@@ -925,13 +925,13 @@
 
   function scheduleNodeRetry(node, gen) {
     clearNodeRetry(node);
-    if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+    if (!state.nodes.includes(node) || !node.baseURL || node.connectGen !== gen) return;
     const attempt = node.retryAttempts || 0;
     const delay = Math.min(3000 * Math.pow(2, attempt), 30000);
     node.retryAttempts = attempt + 1;
     node.retryTimer = setTimeout(() => {
       node.retryTimer = null;
-      if (!state.nodes.includes(node) || !node.token || node.connectGen !== gen) return;
+      if (!state.nodes.includes(node) || !node.baseURL || node.connectGen !== gen) return;
       connectNode(node, true);
     }, delay);
   }
@@ -942,7 +942,7 @@
     const gen = (node.connectGen || 0) + 1;
     node.connectGen = gen;
     if (!isRetry) node.retryAttempts = 0;
-    if (!node.token || !state.nodes.includes(node)) return;
+    if (!node.baseURL || !state.nodes.includes(node)) return;
     try {
       // Exchange token for an HttpOnly; SameSite=Strict cookie on same-origin Hub
       // so WebSockets never need ?token= in URL query strings.
@@ -1086,8 +1086,8 @@
 
   function connectNodeWS(node) {
     closeNodeWS(node);
-    if (!isNodeActive(node) || !node.token) return;
-    const wsPath = isSameOrigin(node)
+    if (!isNodeActive(node)) return;
+    const wsPath = (isSameOrigin(node) || !node.token)
       ? "/ws/events"
       : `/ws/events?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
@@ -1141,7 +1141,7 @@
       node.wsRetryAttempts = (node.wsRetryAttempts || 0) + 1;
       node.wsRetryTimer = setTimeout(() => {
         node.wsRetryTimer = null;
-        if (!isNodeActive(node) || !node.token || node.ws) return;
+        if (!isNodeActive(node) || node.ws) return;
         connectNodeWS(node);
       }, delay);
     };
@@ -1167,12 +1167,12 @@
   }
 
   function scheduleAlertsReconnect(node) {
-    if (!isNodeActive(node) || !node.token || node.alertsReconnectTimer) return;
+    if (!isNodeActive(node) || node.alertsReconnectTimer) return;
     const delay = reconnectDelayMs(node.alertsRetryAttempts || 0);
     node.alertsRetryAttempts = (node.alertsRetryAttempts || 0) + 1;
     node.alertsReconnectTimer = setTimeout(() => {
       node.alertsReconnectTimer = null;
-      if (!isNodeActive(node) || !node.token) return;
+      if (!isNodeActive(node)) return;
       if (node.alertsWS && (node.alertsWS.readyState === WebSocket.OPEN || node.alertsWS.readyState === WebSocket.CONNECTING)) {
         return;
       }
@@ -1196,7 +1196,7 @@
       prev.onclose = null;
       try { prev.close(); } catch (_) {}
     }
-    const wsPath = isSameOrigin(node)
+    const wsPath = (isSameOrigin(node) || !node.token)
       ? "/ws/alerts"
       : `/ws/alerts?token=${encodeURIComponent(node.token)}`;
     const ws = new WebSocket(nodeWSURL(node, wsPath));
@@ -2392,7 +2392,7 @@
       if (gen !== state.termGen) return;
       if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
       const current = findSelectedPane();
-      if (!current || !state.nodes.includes(current._node) || !current._node.token) return;
+      if (!current || !state.nodes.includes(current._node)) return;
       openTerminalWS(current, { resetOnOpen: true });
     }, delay);
   }
@@ -2402,7 +2402,7 @@
     const gen = state.termGen;
     const paneKey = pane._key;
     const linesParam = resetOnOpen ? "&lines=60" : "";
-    const termPath = isSameOrigin(pane._node)
+    const termPath = (isSameOrigin(pane._node) || !pane._node.token)
       ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}`
       : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}&token=${encodeURIComponent(pane._node.token)}`;
     const url = nodeWSURL(pane._node, termPath);
@@ -2417,7 +2417,7 @@
         try { ws.close(); } catch (_) {}
         if (state.viewMode === "terminal" && state.selectedKey === paneKey) {
           const current = findSelectedPane();
-          if (current && isNodeActive(current._node) && current._node.token) {
+          if (current && isNodeActive(current._node)) {
             state.termRetryAttempts = 0;
             openTerminalWS(current, { resetOnOpen: true });
           }
@@ -2462,14 +2462,14 @@
       if (gen !== state.termGen || state.termWS !== ws) return;
       state.termWS = null;
       if (state.viewMode !== "terminal" || state.selectedKey !== paneKey) return;
-      if (!state.nodes.includes(pane._node) || !pane._node.token) return;
+      if (!state.nodes.includes(pane._node)) return;
       scheduleTermReconnect(paneKey, gen);
     };
   }
 
   function recoverAllConnections() {
     for (const node of state.nodes) {
-      if (!isNodeActive(node) || !node.token) continue;
+      if (!isNodeActive(node)) continue;
       if (node.ws && node.ws.readyState === WebSocket.OPEN) {
         if (node.ws._hb) node.ws._hb.probe(3500);
       } else if (!node.ws || node.ws.readyState >= WebSocket.CLOSING) {
@@ -2488,7 +2488,7 @@
       if (state.termWS._hb) state.termWS._hb.probe(3500);
     } else if (state.viewMode === "terminal") {
       const current = findSelectedPane();
-      if (current && isNodeActive(current._node) && current._node.token &&
+      if (current && isNodeActive(current._node) &&
           (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
         state.termRetryAttempts = 0;
         openTerminalWS(current, { resetOnOpen: true });
@@ -2643,7 +2643,7 @@
 
   async function refreshHubPeersList() {
     const node = activeNode();
-    if (!node || !node.token || !node.connected) {
+    if (!node || !node.connected) {
       els.hubPeersList.innerHTML = `<div class="empty-state" style="padding:8px">连接 Hub 后可管理远端汇总机器</div>`;
       return;
     }
