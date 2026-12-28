@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -266,6 +267,108 @@ func TestControlHubHydrationBoundary(t *testing.T) {
 
 	_ = outW.Close()
 	_ = inW.Close()
+	<-cc.closed
+}
+
+func TestOrderedRepaintBoundaryPreservesOutputOrder(t *testing.T) {
+	hub := NewControlHub(NewClient("/nonexistent/tmux-test", "default", ""))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+	cc := &ControlConn{sessionName: "work", stdin: outW, closed: make(chan struct{})}
+	hub.conns["work"] = cc
+	go cc.readLoop(inR, hub.handleOutput, hub.handleTopology)
+	commands := bufio.NewReader(outR)
+	writeReply := func(data string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, data); err != nil {
+			t.Fatalf("write Control Mode reply: %v", err)
+		}
+	}
+	go func() {
+		_, _ = commands.ReadString('\n')
+		_, _ = commands.ReadString('\n')
+		writeReply("%begin 1 1 1\nINITIAL\n%end 1 1 1\n%begin 1 2 1\n3 0 1\n%end 1 2 1\n")
+	}()
+	snap, _, events, cancel, requestRepaint, err := hub.SubscribeAndHydrateOrdered(context.Background(), "%0", "work", 150, true)
+	if err != nil {
+		t.Fatalf("SubscribeAndHydrateOrdered: %v", err)
+	}
+	defer cancel()
+	if snap != "INITIAL" {
+		t.Fatalf("initial snapshot = %q, want INITIAL", snap)
+	}
+	requestRepaint()
+	go func() {
+		_, _ = commands.ReadString('\n')
+		_, _ = commands.ReadString('\n')
+		writeReply("%output %0 BEFORE\n%begin 1 3 1\nSNAPSHOT\n%end 1 3 1\n%output %0 AFTER\n%begin 1 4 1\n4 1 1\n%end 1 4 1\n")
+	}()
+	read := func(want string) PaneStreamEvent {
+		t.Helper()
+		select {
+		case event, ok := <-events:
+			if !ok {
+				t.Fatal("ordered event channel closed")
+			}
+			if got := string(event.Data); got != want {
+				t.Fatalf("event data = %q, want %q (repaint=%v)", got, want, event.Repaint != nil)
+			}
+			return event
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event %q", want)
+			return PaneStreamEvent{}
+		}
+	}
+	read("BEFORE")
+	var marker PaneStreamEvent
+	select {
+	case marker = <-events:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for repaint marker")
+	}
+	if marker.Repaint == nil {
+		t.Fatalf("expected repaint marker, got data %q", marker.Data)
+	}
+	select {
+	case result := <-marker.Repaint.Result:
+		if result.Snapshot != "SNAPSHOT" || result.Cursor == nil || result.Cursor.X != 4 || result.Err != nil {
+			t.Fatalf("repaint result = %+v, want snapshot and cursor", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for repaint result")
+	}
+	read("AFTER")
+}
+
+func TestCapturePairIgnoresLateCallbackAfterTimeout(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	cc := &ControlConn{sessionName: "work", stdin: outW, closed: make(chan struct{})}
+	go cc.readLoop(inR, nil, nil)
+	commands := bufio.NewReader(outR)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	called := atomic.Bool{}
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := capturePair(ctx, cc, "%0", 0, true, func(string) {
+			called.Store(true)
+		})
+		result <- err
+	}()
+	_, _ = commands.ReadString('\n')
+	_, _ = commands.ReadString('\n')
+	if err := <-result; err == nil {
+		t.Fatal("capturePair succeeded despite timeout")
+	}
+	_, _ = io.WriteString(inW, "%begin 1 1 1\nLATE\n%end 1 1 1\n%begin 1 2 1\n3 0 1\n%end 1 2 1\n")
+	time.Sleep(20 * time.Millisecond)
+	if called.Load() {
+		t.Fatal("capture callback ran after capturePair returned")
+	}
+	_ = inW.Close()
+	_ = outW.Close()
 	<-cc.closed
 }
 

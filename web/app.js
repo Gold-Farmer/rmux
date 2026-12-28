@@ -27,11 +27,9 @@
     lastReportedTermSize: null,
     lastObservedTermViewport: null,
     pendingTermResize: null,
-    termGeometryRefreshTimer: null,
-    termGeometryRefreshContext: null,
-    termRehydrating: false,
-    termInputQueue: [],
-    termInputQueueSize: 0,
+    termRepaintTimer: null,
+    termRepaintContext: null,
+    termSupportsRepaint: false,
     termHydrationReady: true,
     termHydrationFrames: [],
     cmdkIdx: 0,
@@ -594,7 +592,7 @@
     if (state.selectedKey !== match._key) {
       selectPane(match);
     } else if (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING) {
-      openTerminalWS(match, terminalRecoveryOptions(match));
+      openTerminalWS(match, { resetOnOpen: true });
     }
     return true;
   }
@@ -1162,7 +1160,7 @@
         const active = findSelectedPane();
         if (active && active._node === node &&
             (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
-          openTerminalWS(active, terminalRecoveryOptions(active));
+          openTerminalWS(active, { resetOnOpen: true });
         }
       }
       const alertsReady = node.alertsWS && (node.alertsWS.readyState === WebSocket.OPEN || node.alertsWS.readyState === WebSocket.CONNECTING);
@@ -2419,10 +2417,7 @@
       return;
     }
     if (!paneID) return;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      if (state.termRehydrating) state.pendingTermResize = { paneID, selectedKey: state.selectedKey, dimensions };
-      return;
-    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const context = { ws, gen, paneID, selectedKey: state.selectedKey, dimensions };
     const scheduled = TerminalGeometry.scheduleResizeIntent(
       termResizeDebouncer,
@@ -2451,7 +2446,7 @@
     };
     const geometryChanged = TerminalGeometry.shouldRefreshGeometry(state.lastReportedTermSize, currentReport);
     if (geometryChanged && state.termWS && state.termWS.readyState === WebSocket.OPEN) {
-      scheduleTerminalGeometryRefresh(currentReport);
+      scheduleTerminalRepaint(currentReport);
     }
     if (currentReport) {
       state.lastReportedTermSize = currentReport;
@@ -2468,45 +2463,39 @@
     try { TerminalGeometry.applyReportedGeometry(state.term, pane, state.fitAddon); } catch (_) {}
   }
 
-  function scheduleTerminalGeometryRefresh(context) {
-    state.termGeometryRefreshContext = context;
-    if (state.termGeometryRefreshTimer) clearTimeout(state.termGeometryRefreshTimer);
-    state.termGeometryRefreshTimer = setTimeout(() => {
-      state.termGeometryRefreshTimer = null;
+  function scheduleTerminalRepaint(context) {
+    state.termRepaintContext = context;
+    if (state.termRepaintTimer) clearTimeout(state.termRepaintTimer);
+    state.termRepaintTimer = setTimeout(() => {
+      state.termRepaintTimer = null;
       if (state.termGen !== context.gen || state.termWS !== context.ws ||
           state.viewMode !== "terminal" || state.selectedKey !== context.selectedKey ||
           !context.ws || context.ws.readyState !== WebSocket.OPEN) {
-        if (state.termGeometryRefreshContext === context) state.termGeometryRefreshContext = null;
+        if (state.termRepaintContext === context) state.termRepaintContext = null;
         return;
       }
       const pane = findSelectedPane();
       if (!pane || pane.pane_id !== context.paneID) {
-        if (state.termGeometryRefreshContext === context) state.termGeometryRefreshContext = null;
+        if (state.termRepaintContext === context) state.termRepaintContext = null;
         return;
       }
-      openTerminalWS(pane, {
-        resetOnOpen: true,
-        hydrateLines: 0,
-        allowResizeIntent: false,
-        geometryRefresh: true,
-        preservePendingResize: true,
-      });
+      if (state.termSupportsRepaint) sendTerminalRepaint(context);
     }, 100);
   }
 
-  function terminalRecoveryOptions(pane) {
-    const context = state.termGeometryRefreshContext;
-    if (context && pane && context.selectedKey === pane._key && context.paneID === pane.pane_id) {
-      state.termRehydrating = true;
-      return {
-        resetOnOpen: true,
-        hydrateLines: 0,
-        allowResizeIntent: false,
-        geometryRefresh: true,
-        preservePendingResize: true,
-      };
+  function sendTerminalRepaint(context) {
+    const ws = state.termWS;
+    const pane = findSelectedPane();
+    if (!context || !state.termSupportsRepaint || !ws || ws.readyState !== WebSocket.OPEN ||
+        context.gen !== state.termGen || context.ws !== ws || !pane ||
+        pane._key !== context.selectedKey || pane.pane_id !== context.paneID) return false;
+    try {
+      ws.send(JSON.stringify({ type: "repaint" }));
+      if (state.termRepaintContext === context) state.termRepaintContext = null;
+      return true;
+    } catch (_) {
+      return false;
     }
-    return { resetOnOpen: true };
   }
 
   function ensureTerminal() {
@@ -2528,11 +2517,8 @@
 
     term.onData((data) => {
       if (isPermissionModalOpen()) return;
-      if (!state.termRehydrating && state.termWS && state.termWS.readyState === WebSocket.OPEN) {
+      if (state.termWS && state.termWS.readyState === WebSocket.OPEN) {
         state.termWS.send(data);
-      } else if (state.termRehydrating && state.termInputQueueSize + data.length <= 262144) {
-        state.termInputQueue.push(data);
-        state.termInputQueueSize += data.length;
       }
     });
 
@@ -2559,14 +2545,11 @@
     }
   }
 
-  function closeTerminalWS({ preserveGeometryRefresh = false } = {}) {
+  function closeTerminalWS() {
     cancelTerminalResize();
-    if (state.termGeometryRefreshTimer) clearTimeout(state.termGeometryRefreshTimer);
-    state.termGeometryRefreshTimer = null;
-    if (!preserveGeometryRefresh) state.termGeometryRefreshContext = null;
-    state.termRehydrating = false;
-    state.termInputQueue = [];
-    state.termInputQueueSize = 0;
+    if (state.termRepaintTimer) clearTimeout(state.termRepaintTimer);
+    state.termRepaintTimer = null;
+    state.termRepaintContext = null;
     state.termHydrationReady = true;
     state.termHydrationFrames = [];
     state.termGen++;
@@ -2585,12 +2568,7 @@
 
   function scheduleTermReconnect(paneKey, gen, openOptions) {
     clearTermReconnect();
-    const selected = findSelectedPane();
-    const pendingGeometry = terminalRecoveryOptions(selected);
-    const retryOptions = pendingGeometry.geometryRefresh
-      ? pendingGeometry
-      : TerminalGeometry.retryOpenOptions(openOptions);
-    if (retryOptions.geometryRefresh) state.termRehydrating = true;
+    const retryOptions = TerminalGeometry.retryOpenOptions(openOptions);
     const delay = reconnectDelayMs(state.termRetryAttempts || 0);
     state.termRetryAttempts = (state.termRetryAttempts || 0) + 1;
     state.termReconnectTimer = setTimeout(() => {
@@ -2608,45 +2586,25 @@
       resetOnOpen = false,
       hydrateLines = null,
       allowResizeIntent = true,
-      geometryRefresh = false,
-      preservePendingResize = false,
     } = options;
-    const pendingResize = preservePendingResize && state.pendingTermResize &&
-      state.pendingTermResize.selectedKey === pane._key && state.pendingTermResize.paneID === pane.pane_id
-      ? state.pendingTermResize
-      : null;
-    const queuedInput = geometryRefresh ? state.termInputQueue.slice() : [];
-    closeTerminalWS({ preserveGeometryRefresh: geometryRefresh });
-    state.termRehydrating = geometryRefresh;
-    state.termInputQueue = queuedInput;
-    state.termInputQueueSize = queuedInput.reduce((sum, data) => sum + data.length, 0);
-    state.pendingTermResize = pendingResize;
+    closeTerminalWS();
     state.termHydrationReady = !resetOnOpen;
     state.termHydrationFrames = [];
+    state.termSupportsRepaint = false;
     const gen = state.termGen;
     const paneKey = pane._key;
-    const openGeometry = TerminalGeometry.reportedDimensions(pane);
-    const openGeometryKey = openGeometry ? `${pane.pane_id}:${openGeometry.cols}x${openGeometry.rows}` : null;
     const lines = hydrateLines === null ? (resetOnOpen ? 60 : null) : hydrateLines;
     const linesParam = lines === null ? "" : `&lines=${lines}`;
-    const hydrateStateParam = geometryRefresh ? "&hydrate_state=1" : "";
+    const repaintParams = pane.session_name
+      ? `&repaint=1&hydrate_state=1&session=${encodeURIComponent(pane.session_name)}`
+      : "";
     const termPath = (isSameOrigin(pane._node) || !pane._node.token)
-      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${hydrateStateParam}`
-      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${hydrateStateParam}&token=${encodeURIComponent(pane._node.token)}`;
+      ? `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${repaintParams}`
+      : `/ws/terminal?target=${encodeURIComponent(pane.pane_id)}${linesParam}${repaintParams}&token=${encodeURIComponent(pane._node.token)}`;
     const url = nodeWSURL(pane._node, termPath);
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    if (geometryRefresh && openGeometry) {
-      state.termGeometryRefreshContext = {
-        selectedKey: paneKey,
-        paneID: pane.pane_id,
-        cols: openGeometry.cols,
-        rows: openGeometry.rows,
-        gen: state.termGen,
-        ws,
-      };
-    }
-    const retryOptions = TerminalGeometry.retryOpenOptions({ resetOnOpen, hydrateLines, allowResizeIntent, geometryRefresh, preservePendingResize });
+    const retryOptions = TerminalGeometry.retryOpenOptions({ resetOnOpen, hydrateLines, allowResizeIntent });
     const hb = attachWSHeartbeat(ws, {
       onTimeout: () => {
         if (gen !== state.termGen || state.termWS !== ws) return;
@@ -2658,8 +2616,7 @@
           const current = findSelectedPane();
           if (current && isNodeActive(current._node)) {
             state.termRetryAttempts = 0;
-            const pendingGeometry = terminalRecoveryOptions(current);
-            openTerminalWS(current, pendingGeometry.geometryRefresh ? pendingGeometry : retryOptions);
+            openTerminalWS(current, retryOptions);
           }
         }
       }
@@ -2672,48 +2629,21 @@
       state.termRetryAttempts = 0;
       state.lastSentTermSize = null;
       hb.start();
-      if ((resetOnOpen || geometryRefresh) && state.term) {
+      if (resetOnOpen && state.term) {
         state.termHydrationReady = false;
         state.term.write("", () => {
           if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
-          if (resetOnOpen && !geometryRefresh) state.term.reset();
-          if (geometryRefresh) state.term.write("\u0018");
+          state.term.reset();
           state.termHydrationReady = true;
-          const buffered = state.termHydrationFrames || [];
-          state.termHydrationFrames = [];
-          for (const frame of buffered) writeTerminalFrame(frame);
-          flushTerminalInputQueue(ws, gen);
-          const refresh = state.termGeometryRefreshContext;
-          const latest = findSelectedPane();
-          if (state.termGeometryRefreshTimer === null && refresh && latest &&
-              refresh.selectedKey === latest._key && refresh.paneID === latest.pane_id &&
-              refresh.cols === latest.width && refresh.rows === latest.height) {
-            state.termGeometryRefreshContext = null;
-          }
+          drainTerminalHydrationFrames();
         });
       } else {
         state.termHydrationReady = true;
       }
       syncTerminalGeometry(findSelectedPane() || pane);
-      const latestPane = findSelectedPane() || pane;
-      const latestGeometry = TerminalGeometry.reportedDimensions(latestPane);
-      const latestGeometryKey = latestGeometry ? `${latestPane.pane_id}:${latestGeometry.cols}x${latestGeometry.rows}` : null;
-      if (openGeometryKey && latestGeometryKey && openGeometryKey !== latestGeometryKey) {
-        scheduleTerminalGeometryRefresh({
-          selectedKey: paneKey,
-          paneID: latestPane.pane_id,
-          gen,
-          ws,
-          cols: latestGeometry.cols,
-          rows: latestGeometry.rows,
-        });
-      } else if (state.pendingTermResize && state.pendingTermResize.selectedKey === paneKey &&
-                 state.pendingTermResize.paneID === pane.pane_id) {
-        sendTerminalResizeNow(ws, gen, pane.pane_id, state.pendingTermResize.dimensions);
-      } else if (allowResizeIntent) {
+      if (allowResizeIntent) {
         requestTerminalResize({ immediate: true });
       }
-      if (!resetOnOpen) flushTerminalInputQueue(ws, gen);
       if (state.term && !isPermissionModalOpen()) state.term.focus();
     };
     ws.onmessage = (ev) => {
@@ -2743,6 +2673,11 @@
 
   function writeTerminalFrame(data) {
     if (!state.term) return;
+    if (!state.termHydrationReady) {
+      state.termHydrationFrames = state.termHydrationFrames || [];
+      state.termHydrationFrames.push(data);
+      return;
+    }
     if (data instanceof ArrayBuffer) {
       state.term.write(new Uint8Array(data));
     } else {
@@ -2750,6 +2685,28 @@
         try {
           const ctrl = JSON.parse(data);
           if (ctrl && ctrl.type === "pong") return;
+          if (ctrl && ctrl.type === "terminal_capabilities") {
+            state.termSupportsRepaint = ctrl.repaint === true;
+            if (state.termSupportsRepaint && state.termRepaintContext && state.termRepaintTimer === null) {
+              sendTerminalRepaint(state.termRepaintContext);
+            }
+            return;
+          }
+          if (ctrl && ctrl.type === "repaint_begin") {
+            const gen = state.termGen;
+            const ws = state.termWS;
+            state.termHydrationReady = false;
+            state.term.write("", () => {
+              if (gen !== state.termGen || state.termWS !== ws || !state.term) return;
+              state.term.write("\u0018");
+              if (typeof ctrl.alternate_on === "boolean") {
+                TerminalGeometry.applyHydrationState(state.term, ctrl.alternate_on);
+              }
+              state.termHydrationReady = true;
+              drainTerminalHydrationFrames();
+            });
+            return;
+          }
           if (ctrl && ctrl.type === "hydrate_state") {
             TerminalGeometry.applyHydrationState(state.term, ctrl.alternate_on);
             return;
@@ -2760,15 +2717,20 @@
     }
   }
 
-  function flushTerminalInputQueue(ws, gen) {
-    if (gen !== state.termGen || state.termWS !== ws || ws.readyState !== WebSocket.OPEN) return;
-    const remaining = [];
-    for (const data of state.termInputQueue) {
-      try { ws.send(data); } catch (_) { remaining.push(data); }
+  function drainTerminalHydrationFrames() {
+    const frames = state.termHydrationFrames || [];
+    state.termHydrationFrames = [];
+    for (let index = 0; index < frames.length; index++) {
+      if (!state.termHydrationReady) {
+        state.termHydrationFrames.push(...frames.slice(index));
+        return;
+      }
+      writeTerminalFrame(frames[index]);
+      if (!state.termHydrationReady && index + 1 < frames.length) {
+        state.termHydrationFrames.push(...frames.slice(index + 1));
+        return;
+      }
     }
-    state.termInputQueue = remaining;
-    state.termInputQueueSize = remaining.reduce((sum, data) => sum + data.length, 0);
-    state.termRehydrating = remaining.length > 0;
   }
 
   function recoverAllConnections() {
@@ -2795,7 +2757,7 @@
       if (current && isNodeActive(current._node) &&
           (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
         state.termRetryAttempts = 0;
-        openTerminalWS(current, terminalRecoveryOptions(current));
+        openTerminalWS(current, { resetOnOpen: true });
       }
     }
   }
@@ -3006,7 +2968,7 @@
     setViewMode("terminal");
     const current = findSelectedPane();
     if (current && (!state.termWS || state.termWS.readyState >= WebSocket.CLOSING)) {
-      openTerminalWS(current, terminalRecoveryOptions(current));
+      openTerminalWS(current, { resetOnOpen: true });
     }
   };
   els.btnViewGrid.onclick = () => setViewMode("grid");

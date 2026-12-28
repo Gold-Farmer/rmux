@@ -900,15 +900,15 @@ func TestProxyTerminalWSSendsClientPing(t *testing.T) {
 	}))
 	defer hubSrv.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/terminal?target=%40gpu1%3A%251&lines=0&hydrate_state=1"
+	wsURL := "ws" + strings.TrimPrefix(hubSrv.URL, "http") + "/ws/terminal?target=%40gpu1%3A%251&lines=0&hydrate_state=1&repaint=1&session=work"
 	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial proxy terminal: %v", err)
 	}
 	select {
 	case query := <-workerQuery:
-		if query.Get("lines") != "0" || query.Get("hydrate_state") != "1" {
-			t.Fatalf("proxy query = %v, want lines=0 and hydrate_state=1", query)
+		if query.Get("lines") != "0" || query.Get("hydrate_state") != "1" || query.Get("repaint") != "1" || query.Get("session") != "work" {
+			t.Fatalf("proxy query = %v, want lines=0, hydrate_state=1, repaint=1, session=work", query)
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("worker did not receive forwarded terminal hydration query")

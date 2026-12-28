@@ -308,6 +308,14 @@ func (m *ServerManager) SubscribeAndHydrate(ctx context.Context, qualifiedPaneID
 	return hub.SubscribeAndHydrate(ctx, rawID, lines, withANSI)
 }
 
+func (m *ServerManager) SubscribeAndHydrateOrdered(ctx context.Context, qualifiedPaneID, sessionName string, lines int, withANSI bool) (string, *PaneCursor, <-chan PaneStreamEvent, func(), func(), error) {
+	hub, rawID, err := m.resolveHub(qualifiedPaneID)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	return hub.SubscribeAndHydrateOrdered(ctx, rawID, sessionName, lines, withANSI)
+}
+
 // NewSession creates a session on the specified socket (or "default" / pinned server if empty).
 func (m *ServerManager) NewSession(ctx context.Context, socketName, name, dir, command string) error {
 	var tc *Client

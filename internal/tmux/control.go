@@ -22,6 +22,7 @@ type ControlOutputEvent struct {
 	PaneID      string
 	Data        []byte
 	ReceivedAt  time.Time
+	source      *ControlConn
 }
 
 // ControlTopologyEvent is emitted when tmux server reports session/window/layout changes.
@@ -166,6 +167,7 @@ func (c *ControlConn) readLoop(
 					PaneID:      paneID,
 					Data:        decoded,
 					ReceivedAt:  time.Now(),
+					source:      c,
 				})
 			}
 			continue
@@ -345,8 +347,32 @@ func isOctal(b byte) bool {
 }
 
 type paneSub struct {
-	ch    chan []byte
-	ready bool
+	ch           chan []byte
+	events       chan PaneStreamEvent
+	sessionName  string
+	conn         *ControlConn
+	ready        bool
+	repaintMu    sync.Mutex
+	repainting   bool
+	repaintAgain bool
+}
+
+// PaneStreamEvent preserves ordering between live output and a repaint capture.
+type PaneStreamEvent struct {
+	Data    []byte
+	Repaint *PaneRepaint
+}
+
+// PaneRepaint is an in-band capture boundary. Result is buffered so Control Mode's
+// read loop never waits for the WebSocket writer.
+type PaneRepaint struct {
+	Result chan PaneRepaintResult
+}
+
+type PaneRepaintResult struct {
+	Snapshot string
+	Cursor   *PaneCursor
+	Err      error
 }
 
 // ControlHub manages persistent `tmux -C` connections to all active sessions on a tmux server.
@@ -409,6 +435,7 @@ func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
 	h.mu.Unlock()
 
 	for _, c := range toClose {
+		h.closeConnectionSubs(c)
 		c.Close()
 	}
 
@@ -423,6 +450,7 @@ func (h *ControlHub) SyncSessions(ctx context.Context, sessionNames []string) {
 					delete(h.conns, sessName)
 				}
 				h.mu.Unlock()
+				h.closeConnectionSubs(conn)
 			}
 			h.handleTopology(ev)
 		})
@@ -448,11 +476,25 @@ func (h *ControlHub) handleOutput(ev ControlOutputEvent) {
 	h.mu.RLock()
 	subs := h.paneSubs[ev.PaneID]
 	for sub := range subs {
+		if sub.sessionName != "" && sub.sessionName != ev.SessionName {
+			continue
+		}
+		if sub.events != nil && (h.conns[sub.sessionName] != sub.conn || ev.source != sub.conn) {
+			continue
+		}
 		if !sub.ready {
 			continue
 		}
 		cp := make([]byte, len(ev.Data))
 		copy(cp, ev.Data)
+		if sub.events != nil {
+			select {
+			case sub.events <- PaneStreamEvent{Data: cp}:
+			default:
+				overflow = append(overflow, sub)
+			}
+			continue
+		}
 		select {
 		case sub.ch <- cp:
 		default:
@@ -464,12 +506,18 @@ func (h *ControlHub) handleOutput(ev ControlOutputEvent) {
 
 	if len(overflow) > 0 {
 		var toClose []chan []byte
+		var toCloseEvents []chan PaneStreamEvent
 		h.mu.Lock()
 		if m := h.paneSubs[ev.PaneID]; m != nil {
 			for _, sub := range overflow {
 				if _, ok := m[sub]; ok {
 					delete(m, sub)
-					toClose = append(toClose, sub.ch)
+					if sub.ch != nil {
+						toClose = append(toClose, sub.ch)
+					}
+					if sub.events != nil {
+						toCloseEvents = append(toCloseEvents, sub.events)
+					}
 				}
 			}
 			if len(m) == 0 {
@@ -478,6 +526,9 @@ func (h *ControlHub) handleOutput(ev ControlOutputEvent) {
 		}
 		h.mu.Unlock()
 		for _, ch := range toClose {
+			close(ch)
+		}
+		for _, ch := range toCloseEvents {
 			close(ch)
 		}
 	}
@@ -494,6 +545,31 @@ func (h *ControlHub) handleTopology(ev ControlTopologyEvent) {
 	h.mu.RUnlock()
 	if cb != nil {
 		cb(ev)
+	}
+}
+
+func (h *ControlHub) closeConnectionSubs(conn *ControlConn) {
+	if conn == nil {
+		return
+	}
+	var closeEvents []chan PaneStreamEvent
+	h.mu.Lock()
+	for paneID, subs := range h.paneSubs {
+		for sub := range subs {
+			if sub.conn == conn {
+				delete(subs, sub)
+				if sub.events != nil {
+					closeEvents = append(closeEvents, sub.events)
+				}
+			}
+		}
+		if len(subs) == 0 {
+			delete(h.paneSubs, paneID)
+		}
+	}
+	h.mu.Unlock()
+	for _, events := range closeEvents {
+		close(events)
 	}
 }
 
@@ -620,6 +696,199 @@ func (h *ControlHub) anyConn() *ControlConn {
 		return c
 	}
 	return nil
+}
+
+// SubscribeAndHydrateOrdered binds hydration and live output to one session's Control Mode
+// stream. Repaints are inserted into the same bounded queue as %output notifications.
+func (h *ControlHub) SubscribeAndHydrateOrdered(ctx context.Context, paneID, sessionName string, lines int, withANSI bool) (string, *PaneCursor, <-chan PaneStreamEvent, func(), func(), error) {
+	if lines < 0 {
+		lines = 150
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return "", nil, nil, nil, nil, errors.New("control hub closed")
+	}
+	conn := h.conns[sessionName]
+	if sessionName == "" || conn == nil {
+		h.mu.Unlock()
+		return "", nil, nil, nil, nil, errors.New("session control connection unavailable")
+	}
+	sub := &paneSub{events: make(chan PaneStreamEvent, 128), sessionName: sessionName, conn: conn}
+	if h.paneSubs[paneID] == nil {
+		h.paneSubs[paneID] = make(map[*paneSub]struct{})
+	}
+	h.paneSubs[paneID][sub] = struct{}{}
+	h.mu.Unlock()
+
+	cancel := func() {
+		h.mu.Lock()
+		if m := h.paneSubs[paneID]; m != nil {
+			if _, ok := m[sub]; ok {
+				delete(m, sub)
+				close(sub.events)
+			}
+			if len(m) == 0 {
+				delete(h.paneSubs, paneID)
+			}
+		}
+		h.mu.Unlock()
+	}
+
+	snap, cursor, err := capturePair(ctx, conn, paneID, lines, withANSI, func(string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.closed || h.conns[sessionName] != conn {
+			return
+		}
+		sub.ready = true
+	})
+	if err != nil {
+		cancel()
+		return "", nil, nil, nil, nil, err
+	}
+	h.mu.Lock()
+	if h.closed || h.conns[sessionName] != conn {
+		h.mu.Unlock()
+		h.closeOrderedSub(paneID, sub)
+		return "", nil, nil, nil, nil, errors.New("session control connection changed during hydration")
+	}
+	h.mu.Unlock()
+
+	requestRepaint := func() { h.requestRepaint(paneID, sub) }
+	return snap, cursor, sub.events, cancel, requestRepaint, nil
+}
+
+func capturePair(ctx context.Context, conn *ControlConn, paneID string, lines int, withANSI bool, onCapture func(string)) (string, *PaneCursor, error) {
+	ansiFlag := ""
+	if withANSI {
+		ansiFlag = " -e"
+	}
+	startArg := fmt.Sprintf("-%d", lines)
+	if lines == 0 {
+		startArg = "0"
+	}
+	captureCmd := fmt.Sprintf("capture-pane -p%s -t %s -S %s", ansiFlag, QuoteTmux(paneID), startArg)
+	cursorCmd := fmt.Sprintf("display-message -p -t %s %s", QuoteTmux(paneID), QuoteTmux(PaneStateFormat))
+	var captured string
+	captureOK := false
+	var callbackMu sync.Mutex
+	callbackFinished := false
+	_, res2, err := conn.ExecPair(ctx, captureCmd, cursorCmd, func(first cmdResult) {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		if callbackFinished {
+			return
+		}
+		if first.err == nil {
+			captured = first.output
+			captureOK = true
+			if onCapture != nil {
+				onCapture(captured)
+			}
+		}
+	})
+	callbackMu.Lock()
+	callbackFinished = true
+	callbackCaptured, callbackOK := captured, captureOK
+	callbackMu.Unlock()
+	captured, captureOK = callbackCaptured, callbackOK
+	if !captureOK && err != nil {
+		return "", nil, err
+	}
+	if !captureOK {
+		return "", nil, errors.New("tmux capture failed")
+	}
+	if err != nil || res2.err != nil {
+		return captured, nil, nil
+	}
+	cursor, parseErr := ParsePaneCursor(res2.output)
+	if parseErr != nil {
+		return captured, nil, nil
+	}
+	return captured, &cursor, nil
+}
+
+func (h *ControlHub) requestRepaint(paneID string, sub *paneSub) {
+	sub.repaintMu.Lock()
+	if sub.repainting {
+		sub.repaintAgain = true
+		sub.repaintMu.Unlock()
+		return
+	}
+	sub.repainting = true
+	sub.repaintMu.Unlock()
+	go func() {
+		for {
+			h.mu.RLock()
+			active := !h.closed && h.conns[sub.sessionName] == sub.conn
+			if m := h.paneSubs[paneID]; m == nil {
+				active = false
+			} else if _, ok := m[sub]; !ok {
+				active = false
+			}
+			h.mu.RUnlock()
+			if !active {
+				break
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			resultCh := make(chan PaneRepaintResult, 1)
+			marker := &PaneRepaint{Result: resultCh}
+			var captured string
+			markerQueued := false
+			overflowed := false
+			_, cursor, err := capturePair(ctx, sub.conn, paneID, 0, true, func(snap string) {
+				captured = snap
+				h.mu.RLock()
+				defer h.mu.RUnlock()
+				if h.closed || h.conns[sub.sessionName] != sub.conn {
+					return
+				}
+				if m := h.paneSubs[paneID]; m == nil {
+					return
+				} else if _, ok := m[sub]; !ok {
+					return
+				}
+				select {
+				case sub.events <- PaneStreamEvent{Repaint: marker}:
+					markerQueued = true
+				default:
+					overflowed = true
+				}
+			})
+			cancel()
+			if markerQueued {
+				resultCh <- PaneRepaintResult{Snapshot: captured, Cursor: cursor, Err: err}
+				close(resultCh)
+			} else if overflowed {
+				h.closeOrderedSub(paneID, sub)
+			}
+			sub.repaintMu.Lock()
+			again := sub.repaintAgain
+			sub.repaintAgain = false
+			if !again {
+				sub.repainting = false
+			}
+			sub.repaintMu.Unlock()
+			if !again {
+				break
+			}
+		}
+	}()
+}
+
+func (h *ControlHub) closeOrderedSub(paneID string, sub *paneSub) {
+	h.mu.Lock()
+	if m := h.paneSubs[paneID]; m != nil {
+		if _, ok := m[sub]; ok {
+			delete(m, sub)
+			close(sub.events)
+		}
+		if len(m) == 0 {
+			delete(h.paneSubs, paneID)
+		}
+	}
+	h.mu.Unlock()
 }
 
 // Exec runs a command via an existing Control Mode pipe (zero fork/exec), or returns err if no conn exists.
@@ -758,7 +1027,12 @@ func (h *ControlHub) CloseAll() {
 	}
 	for _, m := range subs {
 		for sub := range m {
-			close(sub.ch)
+			if sub.ch != nil {
+				close(sub.ch)
+			}
+			if sub.events != nil {
+				close(sub.events)
+			}
 		}
 	}
 }

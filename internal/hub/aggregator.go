@@ -369,10 +369,10 @@ func NewAggregator(localName string, watcher *detector.Watcher, peersFile string
 		lw = watcher
 	}
 	return &Aggregator{
-		localName:            localName,
-		instanceID:           newHubEventID(),
-		watcher:              lw,
-		peersFile: peersFile,
+		localName:  localName,
+		instanceID: newHubEventID(),
+		watcher:    lw,
+		peersFile:  peersFile,
 		httpClient: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: transport,
@@ -1608,6 +1608,12 @@ func (a *Aggregator) ProxyTerminalWS(w http.ResponseWriter, r *http.Request, upg
 	}
 	if r.URL.Query().Get("hydrate_state") == "1" {
 		termPath += "&hydrate_state=1"
+	}
+	if r.URL.Query().Get("repaint") == "1" {
+		termPath += "&repaint=1"
+		if session := strings.TrimSpace(r.URL.Query().Get("session")); session != "" {
+			termPath += "&session=" + url.QueryEscape(session)
+		}
 	}
 	if coalesce := strings.TrimSpace(r.URL.Query().Get("coalesce_ms")); coalesce != "" {
 		termPath += "&coalesce_ms=" + url.QueryEscape(coalesce)

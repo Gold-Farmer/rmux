@@ -1102,7 +1102,27 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	snap, cursor, outCh, cancelSub, err := s.mgr.SubscribeAndHydrate(r.Context(), paneID, hydrateLines, true)
+	repaintOptIn := r.URL.Query().Get("repaint") == "1"
+	sessionName := strings.TrimSpace(r.URL.Query().Get("session"))
+	var (
+		snap           string
+		cursor         *tmux.PaneCursor
+		outCh          chan []byte
+		orderedEvents  <-chan tmux.PaneStreamEvent
+		cancelSub      func()
+		requestRepaint func()
+		repaintCapable bool
+		err            error
+	)
+	if repaintOptIn && sessionName != "" {
+		snap, cursor, orderedEvents, cancelSub, requestRepaint, err = s.mgr.SubscribeAndHydrateOrdered(r.Context(), paneID, sessionName, hydrateLines, true)
+		if err == nil {
+			repaintCapable = true
+		}
+	}
+	if !repaintCapable {
+		snap, cursor, outCh, cancelSub, err = s.mgr.SubscribeAndHydrate(r.Context(), paneID, hydrateLines, true)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -1127,6 +1147,11 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteJSON(v)
+	}
+	if repaintCapable {
+		if err := writeJSONMsg(map[string]any{"type": "terminal_capabilities", "repaint": true}); err != nil {
+			return
+		}
 	}
 
 	if hydrateState {
@@ -1183,6 +1208,11 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 							return
 						}
 						continue
+					case "repaint":
+						if repaintCapable && requestRepaint != nil {
+							requestRepaint()
+						}
+						continue
 					}
 				}
 			}
@@ -1196,9 +1226,9 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	defer pingTicker.Stop()
 
 	var (
-		pending     []byte
-		flushTimer  *time.Timer
-		flushCh     <-chan time.Time
+		pending    []byte
+		flushTimer *time.Timer
+		flushCh    <-chan time.Time
 	)
 	stopFlushTimer := func() {
 		if flushTimer != nil {
@@ -1243,6 +1273,68 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			pending = append(pending, chunk...)
+			if len(pending) >= maxCoalesceBufSize {
+				if err := flushPending(); err != nil {
+					return
+				}
+				continue
+			}
+			if flushCh == nil {
+				if flushTimer == nil {
+					flushTimer = time.NewTimer(coalesceDelay)
+				} else {
+					flushTimer.Reset(coalesceDelay)
+				}
+				flushCh = flushTimer.C
+			}
+		case event, ok := <-orderedEvents:
+			if !ok {
+				_ = flushPending()
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "tmux session disconnected"))
+				writeMu.Unlock()
+				return
+			}
+			if event.Repaint != nil {
+				if err := flushPending(); err != nil {
+					return
+				}
+				var result tmux.PaneRepaintResult
+				select {
+				case next, ok := <-event.Repaint.Result:
+					if ok {
+						result = next
+					}
+				case <-done:
+					return
+				case <-r.Context().Done():
+					return
+				}
+				var alternate any
+				if result.Cursor != nil && result.Cursor.HasAlternateOn {
+					alternate = result.Cursor.AlternateOn
+				}
+				if err := writeJSONMsg(map[string]any{"type": "repaint_begin", "alternate_on": alternate}); err != nil {
+					return
+				}
+				if hydrated := formatHydration(result.Snapshot, result.Cursor); hydrated != "" {
+					if err := writeBin([]byte(hydrated)); err != nil {
+						return
+					}
+				}
+				continue
+			}
+			if len(event.Data) == 0 {
+				continue
+			}
+			if coalesceDelay == 0 {
+				if err := writeBin(event.Data); err != nil {
+					return
+				}
+				continue
+			}
+			pending = append(pending, event.Data...)
 			if len(pending) >= maxCoalesceBufSize {
 				if err := flushPending(); err != nil {
 					return
