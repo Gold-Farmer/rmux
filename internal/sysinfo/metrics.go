@@ -35,6 +35,9 @@ type Metrics struct {
 	NetTxTotalBytes uint64       `json:"net_tx_total_bytes"`
 	OS              string       `json:"os"`
 	Arch            string       `json:"arch"`
+	Version         string       `json:"version,omitempty"`
+	HostUptimeSec   int64        `json:"host_uptime_sec,omitempty"`
+	DaemonUptimeSec int64        `json:"daemon_uptime_sec,omitempty"`
 	CollectedAt     time.Time    `json:"collected_at"`
 }
 
@@ -43,6 +46,8 @@ type Metrics struct {
 type Collector struct {
 	mu          sync.Mutex
 	minInterval time.Duration
+	startedAt   time.Time
+	version     string
 	lastAt      time.Time
 	last        Metrics
 
@@ -59,7 +64,29 @@ type Collector struct {
 func NewCollector() *Collector {
 	return &Collector{
 		minInterval: 2 * time.Second,
+		startedAt:   time.Now(),
 	}
+}
+
+// SetVersion records the daemon build version included in sampled metrics.
+func (c *Collector) SetVersion(v string) {
+	c.mu.Lock()
+	c.version = v
+	c.mu.Unlock()
+}
+
+// DaemonUptimeSec returns how many seconds this daemon process has been running.
+func (c *Collector) DaemonUptimeSec() int64 {
+	c.mu.Lock()
+	started := c.startedAt
+	c.mu.Unlock()
+	if started.IsZero() {
+		return 0
+	}
+	if sec := int64(time.Since(started).Seconds()); sec >= 0 {
+		return sec
+	}
+	return 0
 }
 
 // Sample returns the latest host metrics, reusing a recent sample within minInterval.
@@ -68,15 +95,26 @@ func (c *Collector) Sample() Metrics {
 	defer c.mu.Unlock()
 
 	now := time.Now()
+	daemonUp := int64(0)
+	if !c.startedAt.IsZero() {
+		if sec := int64(now.Sub(c.startedAt).Seconds()); sec >= 0 {
+			daemonUp = sec
+		}
+	}
 	if !c.lastAt.IsZero() && now.Sub(c.lastAt) < c.minInterval {
-		return c.last
+		out := c.last
+		out.Version = c.version
+		out.DaemonUptimeSec = daemonUp
+		return out
 	}
 
 	m := Metrics{
-		CPUCores:    runtime.NumCPU(),
-		OS:          runtime.GOOS,
-		Arch:        runtime.GOARCH,
-		CollectedAt: now,
+		CPUCores:        runtime.NumCPU(),
+		OS:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		Version:         c.version,
+		DaemonUptimeSec: daemonUp,
+		CollectedAt:     now,
 	}
 	c.fillPlatformMetrics(now, &m)
 	c.last = m

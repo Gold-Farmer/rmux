@@ -42,6 +42,16 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 		}
 	}
 
+	// Host uptime via /proc/uptime
+	if data, err := os.ReadFile("/proc/uptime"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 1 {
+			if v, err := strconv.ParseFloat(fields[0], 64); err == nil && v >= 0 {
+				m.HostUptimeSec = int64(v)
+			}
+		}
+	}
+
 	// Memory via /proc/meminfo
 	if total, used, ok := readProcMemInfo(); ok {
 		m.MemTotalBytes = total

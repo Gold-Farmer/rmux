@@ -108,6 +108,7 @@ func main() {
 	}
 	agg.SetTokenSync(cfg.GetToken, adoptToken)
 	agg.SetLocalLLMEnabled(cfg.LLMEnabled())
+	agg.SetVersion(version)
 	resCfg := hub.DefaultResourceMonitorConfig()
 	resCfg.CheckInterval = cfg.ResourceCheckInterval
 	resCfg.MemPercent = cfg.AlertMemPercent
@@ -144,6 +145,7 @@ func main() {
 	}
 
 	srv := server.New(cfg, mgr, watcher, agg, ruleStore, notifier)
+	srv.SetVersion(version)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),

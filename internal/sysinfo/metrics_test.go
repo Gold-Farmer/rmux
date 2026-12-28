@@ -131,3 +131,25 @@ map auto_home          0         0         0   100%    /System/Volumes/Data/home
 			mixedTotal, mixedUsed, mixedPct)
 	}
 }
+
+func TestParseDarwinBootTime(t *testing.T) {
+	sec, ok := parseDarwinBootTime("{ sec = 1735000123, usec = 456789 } Tue Dec 24 00:02:03 2024\n")
+	if !ok || sec != 1735000123 {
+		t.Fatalf("parseDarwinBootTime = (%d, %v), want (1735000123, true)", sec, ok)
+	}
+	if _, ok := parseDarwinBootTime("invalid"); ok {
+		t.Fatalf("expected invalid boottime to return ok=false")
+	}
+}
+
+func TestCollectorVersionAndUptime(t *testing.T) {
+	c := NewCollector()
+	c.SetVersion("v0.1.4")
+	m := c.Sample()
+	if m.Version != "v0.1.4" {
+		t.Fatalf("Version = %q, want v0.1.4", m.Version)
+	}
+	if m.DaemonUptimeSec < 0 {
+		t.Fatalf("DaemonUptimeSec = %d, want >= 0", m.DaemonUptimeSec)
+	}
+}

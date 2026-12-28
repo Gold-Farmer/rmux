@@ -38,6 +38,15 @@ func (c *Collector) fillPlatformMetrics(now time.Time, m *Metrics) {
 		}
 	}
 
+	// Host uptime via `sysctl -n kern.boottime`
+	if out, err := runCmdQuick(500*time.Millisecond, "sysctl", "-n", "kern.boottime"); err == nil {
+		if bootSec, ok := parseDarwinBootTime(out); ok {
+			if up := now.Unix() - bootSec; up >= 0 {
+				m.HostUptimeSec = up
+			}
+		}
+	}
+
 	// CPU usage via `top -l 1 -n 0`
 	if out, err := runCmdQuick(1500*time.Millisecond, "top", "-l", "1", "-n", "0"); err == nil {
 		if pct, ok := parseDarwinTopCPU(out); ok {

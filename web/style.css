@@ -48,7 +48,18 @@ html, body {
   display: flex;
   flex-direction: column;
   z-index: 20;
-  transition: transform 0.2s ease;
+  transition: transform 0.2s ease, width 0.2s ease, min-width 0.2s ease, opacity 0.15s ease;
+}
+
+@media (min-width: 821px) {
+  .app-shell.sidebar-collapsed .sidebar {
+    width: 0;
+    min-width: 0;
+    border-right: none;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .sidebar-header {
@@ -414,6 +425,10 @@ html, body {
   border-color: rgba(248, 81, 73, 0.65);
   background: linear-gradient(180deg, rgba(248, 81, 73, 0.08), var(--bg-card));
 }
+.pane-card.status-waiting_input {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.08), var(--bg-card));
+}
 
 .pane-top {
   display: flex;
@@ -484,6 +499,7 @@ html, body {
 }
 .status-badge.needs_attention { background: var(--attention-bg); color: #fbbf24; }
 .status-badge.error { background: var(--error-bg); color: var(--error); }
+.status-badge.waiting_input { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
 .status-badge.running { background: var(--running-bg); color: var(--running); }
 .status-badge.idle { background: var(--idle-bg); color: var(--idle); }
 

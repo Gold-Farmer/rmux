@@ -37,7 +37,13 @@ type Server struct {
 	rules    *detector.RuleStore
 	notifier *notify.Manager
 	hostname string
+	version  string
 	upgrader websocket.Upgrader
+}
+
+// SetVersion sets the daemon version exposed by /api/health.
+func (s *Server) SetVersion(v string) {
+	s.version = strings.TrimSpace(v)
 }
 
 func New(cfg *config.Config, mgr *tmux.ServerManager, watcher *detector.Watcher, agg *hub.Aggregator, rules *detector.RuleStore, notifier *notify.Manager) *Server {
@@ -413,15 +419,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"service":       "rtd",
+		"version":       s.version,
 		"mode":          "tmux-control-mode",
 		"hub_mode":      s.hub.HubMode(),
 		"auth_required": s.cfg.GetToken() != "",
 		"tls":           s.cfg.TLSEnabled(),
 		"hostname":      s.hostname,
 		"instance_id":   s.hub.InstanceID(),
-		"sockets":     s.activeSockets(),
-		"peers":       s.hub.ListPeers(),
-		"llm_enabled": s.cfg.LLMEnabled(),
+		"sockets":       s.activeSockets(),
+		"peers":         s.hub.ListPeers(),
+		"llm_enabled":   s.cfg.LLMEnabled(),
 	})
 }
 

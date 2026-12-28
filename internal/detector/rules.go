@@ -10,6 +10,7 @@ type Status string
 const (
 	StatusNeedsAttention Status = "needs_attention"
 	StatusError          Status = "error"
+	StatusWaitingInput   Status = "waiting_input"
 	StatusRunning        Status = "running"
 	StatusIdle           Status = "idle"
 )
@@ -44,6 +45,10 @@ var (
 	spinnerRegex = regexp.MustCompile(`(?i)([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]|esc to interrupt|ctrl\+c to interrupt|thinking\.{2,3}|working\.{2,3}|generating\.{2,3}|running tool|executing\.{2,3})`)
 
 	shellPromptRegex = regexp.MustCompile(`(?m)^.{0,120}(\$|#|%|❯|➜)\s*$`)
+
+	waitingInputLineRegex = regexp.MustCompile(`^([❯›>])\s*$|^([❯›])\s+\S|^>\s+(Type your message|Ask anything|Send a message|Message |Enter a prompt|What would you like)`)
+
+	waitingInputHintRegex = regexp.MustCompile(`(?i)(type your message|ask anything|send a message|message claude|enter a prompt|what would you like to do|how can i help|\?\s+for shortcuts|shift\+tab to cycle|use /help|@ to mention)`)
 
 	attentionRules = []rule{
 		{
@@ -220,11 +225,12 @@ func EvaluateRules(currentCmd string, output string, recentlyChanged bool, isQui
 				},
 			}
 		}
-		// Interactive agent input prompt (e.g. Claude Code / Codex / Aider waiting for user's next instruction)
-		if isQuiet && (lastLine == ">" || lastLine == "❯" || lastLine == "›" || strings.HasPrefix(lastLine, "❯ ") || strings.HasPrefix(lastLine, "> ")) {
+		// Interactive agent input prompt (e.g. Claude Code / Codex / Antigravity / Aider waiting for next instruction).
+		// Scan the bottom 8 non-empty lines because TUI agents render a footer/status bar below the input prompt.
+		if isQuiet && hasWaitingInputPrompt(bottom, bottomText) {
 			return Assessment{
-				Status: StatusNeedsAttention,
-				Reason: "Agent 等待你的下一步指令",
+				Status: StatusWaitingInput,
+				Reason: "等待用户输入",
 				Source: "rules",
 			}
 		}
@@ -252,4 +258,16 @@ func EvaluateRules(currentCmd string, output string, recentlyChanged bool, isQui
 		Reason: "等待输出",
 		Source: "activity",
 	}
+}
+
+func hasWaitingInputPrompt(bottom []string, bottomText string) bool {
+	if waitingInputHintRegex.MatchString(bottomText) {
+		return true
+	}
+	for _, line := range bottom {
+		if waitingInputLineRegex.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }

@@ -26,6 +26,7 @@
   };
 
   const els = {
+    appShell: document.getElementById("app"),
     sidebar: document.getElementById("sidebar"),
     connDot: document.getElementById("conn-dot"),
     hostLabel: document.getElementById("host-label"),
@@ -35,6 +36,7 @@
     attentionCountText: document.getElementById("attention-count-text"),
     cntAll: document.getElementById("cnt-all"),
     cntAtt: document.getElementById("cnt-att"),
+    cntWait: document.getElementById("cnt-wait"),
     cntRun: document.getElementById("cnt-run"),
     cntIdle: document.getElementById("cnt-idle"),
     btnViewTerm: document.getElementById("btn-view-term"),
@@ -134,17 +136,31 @@
   function statusPriority(s) {
     if (s === "needs_attention") return 0;
     if (s === "error") return 1;
-    if (s === "running") return 2;
-    return 3;
+    if (s === "waiting_input") return 2;
+    if (s === "running") return 3;
+    return 4;
   }
 
   function statusLabel(s) {
     switch (s) {
       case "needs_attention": return "需干预";
       case "error": return "异常";
+      case "waiting_input": return "等待输入";
       case "running": return "运行中";
       default: return "空闲";
     }
+  }
+
+  function formatUptime(sec) {
+    const n = Number(sec || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = Math.floor(n / 86400);
+    const h = Math.floor((n % 86400) / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m`;
+    return `${Math.floor(n)}s`;
   }
 
   function formatIdle(sec) {
@@ -531,7 +547,8 @@
   function filteredPanes() {
     const q = state.search.toLowerCase();
     return allPanes().filter((p) => {
-      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error")) return false;
+      if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error" || p.status === "waiting_input")) return false;
+      if (state.filter === "waiting_input" && p.status !== "waiting_input") return false;
       if (state.filter === "running" && p.status !== "running") return false;
       if (state.filter === "idle" && p.status !== "idle") return false;
       if (q) {
@@ -814,15 +831,22 @@
             <span>网络吞吐</span>
             <span class="node-net-val">↓ ${formatRate(m.net_rx_bytes_per_sec)} · ↑ ${formatRate(m.net_tx_bytes_per_sec)}</span>
           </div>
+          ${(m.host_uptime_sec > 0 || m.daemon_uptime_sec > 0) ? `
+          <div class="node-net-row">
+            <span>运行时间</span>
+            <span class="node-net-val">${m.host_uptime_sec > 0 ? `主机 ${formatUptime(m.host_uptime_sec)}` : ""}${m.host_uptime_sec > 0 && m.daemon_uptime_sec > 0 ? " · " : ""}${m.daemon_uptime_sec > 0 ? `rmuxd ${formatUptime(m.daemon_uptime_sec)}` : ""}</span>
+          </div>` : ""}
         </div>
       ` : `<div class="empty-state" style="padding:10px">${isConnected ? (isMetricsStale ? `指标采集失败${metricsErr ? `: ${escapeHTML(metricsErr)}` : ""}` : "暂未采集到指标") : `节点离线${info.last_error ? `: ${escapeHTML(info.last_error)}` : ""}`}</div>`;
 
+      const daemonVer = m && m.version ? String(m.version) : "";
       card.innerHTML = `
         <div class="node-metric-head">
           <div class="node-metric-title">
             <span class="conn-dot ${isConnected ? "online" : "offline"}"></span>
             <span>${escapeHTML(info.name)}</span>
             <span class="node-role-tag ${info.role === "peer" ? "peer" : ""}">${info.role === "hub" ? "Hub" : "Peer"}</span>
+            ${daemonVer ? `<span class="node-stat-pill" title="rmuxd 版本">${escapeHTML(daemonVer)}</span>` : ""}
           </div>
           <span style="font-size:11px;color:var(--text-muted)">${escapeHTML(osTag || info.base_url || "")}</span>
         </div>
@@ -2147,15 +2171,23 @@
 
   function renderPaneList() {
     const panes = allPanes();
-    let attCount = 0, runCount = 0, idleCount = 0;
+    let attCount = 0, waitCount = 0, runCount = 0, idleCount = 0;
     for (const p of panes) {
-      if (p.status === "needs_attention" || p.status === "error") attCount++;
-      else if (p.status === "running") runCount++;
-      else idleCount++;
+      if (p.status === "needs_attention" || p.status === "error") {
+        attCount++;
+      } else if (p.status === "waiting_input") {
+        attCount++;
+        waitCount++;
+      } else if (p.status === "running") {
+        runCount++;
+      } else {
+        idleCount++;
+      }
     }
 
     els.cntAll.textContent = panes.length;
     els.cntAtt.textContent = attCount;
+    if (els.cntWait) els.cntWait.textContent = waitCount;
     els.cntRun.textContent = runCount;
     els.cntIdle.textContent = idleCount;
 
@@ -2738,7 +2770,39 @@
     };
   });
 
-  els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("open");
+  function applySidebarCollapsed(collapsed, save = true) {
+    if (!els.appShell) return;
+    els.appShell.classList.toggle("sidebar-collapsed", !!collapsed);
+    if (save) {
+      try { localStorage.setItem("rtd_sidebar_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+    }
+    setTimeout(() => {
+      if (state.fitAddon) {
+        try { state.fitAddon.fit(); } catch (_) {}
+      }
+    }, 220);
+  }
+
+  if (localStorage.getItem("rtd_sidebar_collapsed") === "1") {
+    applySidebarCollapsed(true, false);
+  }
+
+  function toggleSidebar() {
+    if (window.innerWidth <= 820) {
+      els.sidebar.classList.toggle("open");
+    } else {
+      const next = !els.appShell.classList.contains("sidebar-collapsed");
+      applySidebarCollapsed(next, true);
+    }
+  }
+
+  els.btnToggleSidebar.onclick = () => toggleSidebar();
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleSidebar();
+    }
+  });
   els.btnSettings.onclick = () => showAuthModal();
   els.btnCloseAuth.onclick = () => hideAuthModal();
   els.btnCmdk.onclick = () => openCmdK();

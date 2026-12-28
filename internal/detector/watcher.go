@@ -760,10 +760,12 @@ func statusPriority(s Status) int {
 		return 0
 	case StatusError:
 		return 1
-	case StatusRunning:
+	case StatusWaitingInput:
 		return 2
-	default:
+	case StatusRunning:
 		return 3
+	default:
+		return 4
 	}
 }
 

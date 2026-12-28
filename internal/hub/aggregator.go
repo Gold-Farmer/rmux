@@ -341,6 +341,11 @@ func (a *Aggregator) SetLocalLLMEnabled(enabled bool) {
 	a.mu.Unlock()
 }
 
+// SetVersion records this daemon's build version in local host metrics.
+func (a *Aggregator) SetVersion(version string) {
+	a.collector.SetVersion(version)
+}
+
 func (a *Aggregator) isLocalLLMEnabled() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -737,7 +742,7 @@ func summarizePaneStates(panes []detector.PaneState) (sessionCount, paneCount, a
 	seen := make(map[string]struct{})
 	for _, p := range panes {
 		paneCount++
-		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
+		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError || p.Status == detector.StatusWaitingInput {
 			attentionCount++
 		}
 		if p.SessionName != "" {
@@ -761,7 +766,7 @@ func summarizeAggregatedPanes(panes []AggregatedPane) (sessionCount, paneCount, 
 	seen := make(map[string]struct{})
 	for _, p := range panes {
 		paneCount++
-		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError {
+		if p.Status == detector.StatusNeedsAttention || p.Status == detector.StatusError || p.Status == detector.StatusWaitingInput {
 			attentionCount++
 		}
 		if p.SessionName != "" {
@@ -1480,10 +1485,12 @@ func statusPriority(s detector.Status) int {
 		return 0
 	case detector.StatusError:
 		return 1
-	case detector.StatusRunning:
+	case detector.StatusWaitingInput:
 		return 2
-	default:
+	case detector.StatusRunning:
 		return 3
+	default:
+		return 4
 	}
 }
 

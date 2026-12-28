@@ -63,10 +63,11 @@ type llmJSONResult struct {
 
 const systemPrompt = `You classify whether a tmux terminal pane running a coding agent or CLI task currently needs human intervention.
 Return ONLY valid JSON with this exact schema:
-{"status": "needs_attention" | "running" | "idle" | "error", "reason": "short Chinese summary under 24 chars", "suggested_actions": ["y", "n"]}
+{"status": "needs_attention" | "waiting_input" | "running" | "idle" | "error", "reason": "short Chinese summary under 24 chars", "suggested_actions": ["y", "n"]}
 
 Rules:
-- "needs_attention": waiting for user confirmation/approval/selection, asking a question, waiting for next user instruction in an interactive agent, or asking for credentials.
+- "needs_attention": waiting for user confirmation/approval/selection, asking a question, or asking for credentials.
+- "waiting_input": interactive agent/CLI finished its turn and is waiting for the user's next instruction/prompt.
 - "error": crashed, stuck on rate limit, auth failure, or fatal error.
 - "running": still actively working, compiling, testing, or streaming.
 - "idle": finished and sitting at a normal shell prompt with nothing asking for input.
@@ -140,6 +141,8 @@ func (c *LLMClassifier) Classify(ctx context.Context, sessionName, windowName, c
 	switch strings.ToLower(strings.TrimSpace(res.Status)) {
 	case "needs_attention":
 		status = StatusNeedsAttention
+	case "waiting_input":
+		status = StatusWaitingInput
 	case "error":
 		status = StatusError
 	case "running":

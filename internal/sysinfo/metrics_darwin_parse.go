@@ -31,6 +31,24 @@ func parseDarwinLoadAvg(out string) (float64, bool) {
 	return math.Round(v*10) / 10, true
 }
 
+// parseDarwinBootTime parses `sysctl -n kern.boottime` output like "{ sec = 1735000000, usec = 123456 } ...".
+func parseDarwinBootTime(out string) (int64, bool) {
+	idx := strings.Index(out, "sec =")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := strings.TrimSpace(out[idx+len("sec ="):])
+	end := strings.IndexAny(rest, ",} \t\r\n")
+	if end >= 0 {
+		rest = rest[:end]
+	}
+	v, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 // parseDarwinTopCPU parses `top -l 1 -n 0` output for the "CPU usage:" line,
 // e.g. "CPU usage: 12.34% user, 5.67% sys, 81.99% idle".
 func parseDarwinTopCPU(out string) (float64, bool) {

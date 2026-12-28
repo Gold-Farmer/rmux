@@ -45,6 +45,7 @@
       <div class="filter-bar">
         <button class="filter-pill active" data-filter="all">全部 <span id="cnt-all">0</span></button>
         <button class="filter-pill" data-filter="attention">需干预 <span id="cnt-att">0</span></button>
+        <button class="filter-pill" data-filter="waiting_input">等待输入 <span id="cnt-wait">0</span></button>
         <button class="filter-pill" data-filter="running">运行中 <span id="cnt-run">0</span></button>
         <button class="filter-pill" data-filter="idle">空闲 <span id="cnt-idle">0</span></button>
       </div>
@@ -58,7 +59,7 @@
     <main class="main-area">
       <header class="term-toolbar">
         <div class="term-toolbar-left">
-          <button id="btn-toggle-sidebar" class="icon-btn mobile-only" title="会话列表">☰</button>
+          <button id="btn-toggle-sidebar" class="icon-btn" title="折叠/展开左侧栏 (Ctrl/Cmd + B)">☰</button>
           <div class="view-switch">
             <button id="btn-view-term" class="view-tab active">终端</button>
             <button id="btn-view-grid" class="view-tab">总览矩阵</button>
