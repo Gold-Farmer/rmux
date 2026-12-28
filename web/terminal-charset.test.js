@@ -7,14 +7,7 @@ const vm = require("node:vm");
 const { test } = require("node:test");
 const { Terminal } = require("./vendor/xterm.min.js");
 const TerminalGeometry = require("./terminal-geometry.js");
-const appSource = fs.readFileSync(require.resolve("./app.js"), "utf8");
-const terminalCode = appSource.slice(
-  appSource.indexOf("  const termResizeDebouncer"),
-  appSource.indexOf("  const els ="),
-) + appSource.slice(
-  appSource.indexOf("  function syncTerminalSessionBinding"),
-  appSource.indexOf("  function recoverAllConnections"),
-);
+const terminalCode = fs.readFileSync(require.resolve("./terminal-session.js"), "utf8");
 
 function makeHarness() {
   const term = new Terminal({ cols: 80, rows: 24 });
@@ -62,11 +55,16 @@ function makeHarness() {
     reconnectDelayMs: () => 5,
   });
   vm.runInContext(terminalCode, context);
+  const session = context.createTerminalSession({ ...context, app: state, isActive: () => true });
+  session.state.term = term;
+  session.state.fitAddon = state.fitAddon;
+  session.state.selectedKey = pane._key;
+  Object.assign(context, session);
   context.openTerminalWS(pane);
   const ws = sockets[0];
   ws.open();
   ws.onmessage({ data: JSON.stringify({ type: "terminal_capabilities", repaint: true }) });
-  return { context, pane, sockets, state, term, ws };
+  return { context, pane, sockets, state: session.state, term, ws };
 }
 
 function text(ws, value) {
