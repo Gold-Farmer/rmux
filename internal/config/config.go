@@ -30,8 +30,10 @@ type Config struct {
 	PeersFile    string // optional JSON file to persist remote rtd peers
 	HubURL       string // optional central Hub URL to auto-register with (e.g. https://100.74.23.234:7681)
 	AdvertiseURL string // optional externally reachable URL for this node
-	Discover     bool   // enable HMAC-signed LAN UDP auto-discovery
-	DiscoverPort int    // UDP port for LAN auto-discovery (default 7682)
+	Discover     bool          // enable HMAC-signed LAN UDP auto-discovery
+	DiscoverPort int           // UDP port for LAN auto-discovery (default 7682)
+	StandbyHub   bool          // run as on-demand standby Hub: activate on user traffic, sleep when idle
+	StandbyIdle  time.Duration // idle duration with no user clients before returning to standby
 
 	// Transport Security (TLS / HTTPS / WSS)
 	TLSAuto    bool   // auto-generate & persist ECDSA P-256 TLS 1.3 certificate
@@ -79,6 +81,8 @@ func Load() *Config {
 	flag.StringVar(&cfg.AdvertiseURL, "advertise", os.Getenv("RTMUX_ADVERTISE"), "Optional advertise URL for this node when registering with a Hub")
 	flag.BoolVar(&cfg.Discover, "discover", os.Getenv("RTMUX_DISCOVER") == "1" || os.Getenv("RTMUX_DISCOVER") == "true", "Enable LAN UDP auto-discovery for nodes sharing the same --token")
 	flag.IntVar(&cfg.DiscoverPort, "discover-port", envIntOr("RTMUX_DISCOVER_PORT", 7682), "UDP port for LAN auto-discovery")
+	flag.BoolVar(&cfg.StandbyHub, "standby", os.Getenv("RTMUX_STANDBY") == "1" || os.Getenv("RTMUX_STANDBY") == "true", "Run as on-demand standby Hub: activate peer aggregation when a user connects and sleep when idle")
+	standbyIdleSec := flag.Int("standby-idle", envIntOr("RTMUX_STANDBY_IDLE_SEC", 300), "Seconds with no user clients before a standby Hub returns to idle")
 
 	flag.BoolVar(&cfg.TLSAuto, "tls-auto", os.Getenv("RTMUX_TLS_AUTO") == "1" || os.Getenv("RTMUX_TLS_AUTO") == "true", "Enable built-in HTTPS/WSS with auto-generated TLS 1.3 certificate")
 	flag.StringVar(&cfg.TLSCert, "tls-cert", os.Getenv("RTMUX_TLS_CERT"), "Path to TLS certificate PEM file")
@@ -126,6 +130,10 @@ func Load() *Config {
 	if *resourceCheckSec > 0 {
 		cfg.ResourceCheckInterval = time.Duration(*resourceCheckSec) * time.Second
 	}
+	if *standbyIdleSec < 10 {
+		*standbyIdleSec = 10
+	}
+	cfg.StandbyIdle = time.Duration(*standbyIdleSec) * time.Second
 
 	if cfg.Token == "" {
 		cfg.Token = generateToken(24)

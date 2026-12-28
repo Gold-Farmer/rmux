@@ -1057,3 +1057,87 @@ func TestWSAppLevelPingPong(t *testing.T) {
 	}
 }
 
+func TestStandbyHubServerActivationAndForwardedIsolation(t *testing.T) {
+	cfg := &config.Config{Token: "secret-token", NodeName: "standby-node", StandbyHub: true, StandbyIdle: 150 * time.Millisecond}
+	rules, _ := detector.NewRuleStore("")
+	notifier, err := notify.NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	agg := hub.NewAggregator("standby-node", nil, "", nil)
+	agg.SetResourceMonitorConfig(hub.ResourceMonitorConfig{CheckInterval: 0})
+	agg.SetStandbyMode(true, 150*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := agg.Start(ctx, nil); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	srv := New(cfg, nil, nil, agg, rules, notifier)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /api/health, /api/metrics, /ws/events?scope=local, and X-RTD-Forwarded requests must NOT wake standby Hub
+	resp, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET /api/health: %v", err)
+	}
+	var health struct {
+		HubMode string `json:"hub_mode"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&health)
+	resp.Body.Close()
+	if health.HubMode != "standby" || agg.HubMode() != "standby" {
+		t.Fatalf("health woke standby hub: health=%q agg=%q", health.HubMode, agg.HubMode())
+	}
+
+	fwdReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
+	fwdReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+	fwdReq.Header.Set("X-RTD-Forwarded", "1")
+	fwdResp, err := http.DefaultClient.Do(fwdReq)
+	if err != nil {
+		t.Fatalf("forwarded GET /api/panes: %v", err)
+	}
+	fwdResp.Body.Close()
+	if agg.HubMode() != "standby" {
+		t.Fatalf("forwarded request should not wake standby hub, got %q", agg.HubMode())
+	}
+
+	localWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/events?scope=local&token=" + cfg.Token
+	localConn, _, err := websocket.DefaultDialer.Dial(localWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial local /ws/events: %v", err)
+	}
+	localConn.Close()
+	if agg.HubMode() != "standby" {
+		t.Fatalf("scope=local WS should not wake standby hub, got %q", agg.HubMode())
+	}
+
+	// 2. User request to /api/panes wakes standby Hub immediately
+	userReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
+	userReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+	userResp, err := http.DefaultClient.Do(userReq)
+	if err != nil {
+		t.Fatalf("user GET /api/panes: %v", err)
+	}
+	var panesBody struct {
+		HubMode string `json:"hub_mode"`
+	}
+	_ = json.NewDecoder(userResp.Body).Decode(&panesBody)
+	userResp.Body.Close()
+	if panesBody.HubMode != "active" || agg.HubMode() != "active" {
+		t.Fatalf("expected active after user request, got body=%q agg=%q", panesBody.HubMode, agg.HubMode())
+	}
+
+	// 3. Returns to standby after idle timeout
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if agg.HubMode() == "standby" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected hub to return to standby after idle, still %q", agg.HubMode())
+}
+
