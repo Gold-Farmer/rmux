@@ -959,10 +959,12 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			a.mu.Lock()
 			rt.panes = mapped
 			rt.lastSyncAt = now
-			if rt.syncDone != nil {
-				rt.syncDone()
-			}
+			syncDone := rt.syncDone
 			a.mu.Unlock()
+
+			if syncDone != nil {
+				syncDone()
+			}
 
 			a.broadcast(HubEvent{
 				Type:      "snapshot",

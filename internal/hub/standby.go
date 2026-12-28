@@ -163,10 +163,12 @@ func (a *Aggregator) activateLocked() {
 		}
 		rt.syncDone = syncDone
 
-		go func(pCtx context.Context, r *peerRuntime) {
-			defer r.syncDone()
+		go func(pCtx context.Context, r *peerRuntime, done func()) {
+			if done != nil {
+				defer done()
+			}
 			a.runPeerLoop(pCtx, r)
-		}(peerCtx, rt)
+		}(peerCtx, rt, syncDone)
 	}
 	go a.runResourceMonitor(activeCtx)
 	log.Printf("[hub] standby -> active (peers=%d)", started)

@@ -14,6 +14,89 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestStandbyHubEnsureActiveAndSyncRegression(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostname":    "worker-1",
+				"instance_id": "inst-worker-1",
+			})
+		case "/ws/events":
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			// Immediately send snapshot upon connecting
+			_ = c.WriteJSON(HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes: []AggregatedPane{{
+					PaneState: detector.PaneState{
+						Pane:   tmux.Pane{PaneID: "%99", SessionName: "train", Target: "train:0.0"},
+						Status: detector.StatusRunning,
+					},
+					Node: "worker-1",
+				}},
+			})
+			for {
+				if _, _, err := c.ReadMessage(); err != nil {
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer peerSrv.Close()
+
+	agg := NewAggregator("node-standby", nil, "", nil)
+	agg.SetResourceMonitorConfig(ResourceMonitorConfig{CheckInterval: 0})
+	agg.SetStandbyMode(true, 1*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := agg.Start(ctx, []PeerConfig{{Name: "worker-1", BaseURL: peerSrv.URL, Token: "tok"}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if agg.HubMode() != "standby" {
+		t.Fatalf("expected standby mode, got %q", agg.HubMode())
+	}
+
+	// Call EnsureActiveAndSync which wakes up standby hub, establishes WS, receives snapshot, and waits for syncDone.
+	start := time.Now()
+	agg.EnsureActiveAndSync(ctx, 2*time.Second)
+	dur := time.Since(start)
+	if dur > 1500*time.Millisecond {
+		t.Fatalf("EnsureActiveAndSync took too long or hung: %s", dur)
+	}
+
+	// Verify Snapshot immediately includes remote peer pane
+	snaps := agg.Snapshot()
+	found := false
+	for _, p := range snaps {
+		if p.Pane.PaneID == "@worker-1/%99" && p.Node == "worker-1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected remote pane @worker-1/%%99 in snapshot, got %+v", snaps)
+	}
+
+	// Verify subsequent Snapshot and HubMode calls do not block
+	if mode := agg.HubMode(); mode != "active" {
+		t.Fatalf("expected active mode, got %q", mode)
+	}
+	if len(agg.Snapshot()) == 0 {
+		t.Fatalf("expected non-empty snapshot")
+	}
+}
+
 func TestStandbyHubLifecycleActivateAndSleep(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	var wsDials atomic.Int32
