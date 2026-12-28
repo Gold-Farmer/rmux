@@ -14,6 +14,93 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestStandbyHubEnsureActiveAndSyncWithUnreachablePeer(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostname":    "worker-1",
+				"instance_id": "inst-worker-1",
+			})
+		case "/ws/events":
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.WriteJSON(HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes: []AggregatedPane{{
+					PaneState: detector.PaneState{
+						Pane:   tmux.Pane{PaneID: "%1", SessionName: "train", Target: "train:0.0"},
+						Status: detector.StatusRunning,
+					},
+					Node: "worker-1",
+				}},
+			})
+			for {
+				if _, _, err := c.ReadMessage(); err != nil {
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer peerSrv.Close()
+
+	// Create a closed server to simulate an unreachable peer (ECONNREFUSED)
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	agg := NewAggregator("node-standby", nil, "", nil)
+	agg.SetResourceMonitorConfig(ResourceMonitorConfig{CheckInterval: 0})
+	agg.SetStandbyMode(true, 1*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := agg.Start(ctx, []PeerConfig{
+		{Name: "worker-1", BaseURL: peerSrv.URL, Token: "tok"},
+		{Name: "worker-dead", BaseURL: deadURL, Token: "tok"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// First call to EnsureActiveAndSync should complete promptly (well under 1.5s) even though worker-dead fails to connect
+	start := time.Now()
+	agg.EnsureActiveAndSync(ctx, 2*time.Second)
+	dur := time.Since(start)
+	if dur > 1500*time.Millisecond {
+		t.Fatalf("EnsureActiveAndSync took too long with unreachable peer: %s", dur)
+	}
+
+	// Verify healthy peer's pane is present
+	snaps := agg.Snapshot()
+	found := false
+	for _, p := range snaps {
+		if p.Pane.PaneID == "@worker-1/%1" && p.Node == "worker-1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected remote pane @worker-1/%%1 in snapshot, got %+v", snaps)
+	}
+
+	// Release client / let it return to standby or call EnsureActiveAndSync again
+	// Test second call to EnsureActiveAndSync returns almost immediately (< 200ms)
+	start2 := time.Now()
+	agg.EnsureActiveAndSync(ctx, 2*time.Second)
+	dur2 := time.Since(start2)
+	if dur2 > 200*time.Millisecond {
+		t.Fatalf("second EnsureActiveAndSync took too long: %s", dur2)
+	}
+}
+
 func TestStandbyHubEnsureActiveAndSyncRegression(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -775,7 +775,12 @@ func (a *Aggregator) runPeerLoop(ctx context.Context, rt *peerRuntime) {
 		if err != nil {
 			rt.lastError = err.Error()
 		}
+		syncDone := rt.syncDone
 		a.mu.Unlock()
+
+		if syncDone != nil {
+			syncDone()
+		}
 
 		now := time.Now()
 		a.broadcast(HubEvent{
