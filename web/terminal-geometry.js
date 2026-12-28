@@ -60,6 +60,18 @@
     return true;
   }
 
+  function shouldRefreshGeometry(previous, current) {
+    return !!previous && !!current && previous.cols > 0 && previous.rows > 0 &&
+      current.cols > 0 && current.rows > 0 && previous.selectedKey === current.selectedKey &&
+      previous.paneID === current.paneID && previous.gen === current.gen &&
+      previous.ws === current.ws &&
+      (previous.cols !== current.cols || previous.rows !== current.rows);
+  }
+
+  function retryOpenOptions(options) {
+    return { ...options, resetOnOpen: true };
+  }
+
   function createResizeDebouncer(setTimer, clearTimer, delay, send) {
     let timer = null;
     let generation = 0;
@@ -85,5 +97,5 @@
     };
   }
 
-  return { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, createResizeDebouncer };
+  return { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer };
 });

@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, createResizeDebouncer } = require("./terminal-geometry.js");
+const { paneFillsWindow, clampDimensions, reportedDimensions, applyReportedGeometry, localResizeProposal, canSendResize, scheduleResizeIntent, shouldRefreshGeometry, retryOpenOptions, createResizeDebouncer } = require("./terminal-geometry.js");
 
 test("pane eligibility requires positive matching pane and window dimensions", () => {
   assert.equal(paneFillsWindow({ width: 100, height: 30, window_width: 100, window_height: 30 }), true);
@@ -90,4 +90,38 @@ test("returning to the last sent size cancels a different pending resize", () =>
   assert.equal(timers.size, 0);
   for (const callback of timers.values()) callback();
   assert.deepEqual(sent, []);
+});
+
+test("geometry refresh is limited to changed dimensions on the same pane and stream", () => {
+  const ws = {};
+  const previous = { selectedKey: "node|%1", paneID: "%1", gen: 4, ws, cols: 80, rows: 24 };
+  assert.equal(shouldRefreshGeometry(previous, { ...previous, cols: 100, rows: 30 }), true);
+  assert.equal(shouldRefreshGeometry(previous, { ...previous }), false);
+  assert.equal(shouldRefreshGeometry(previous, { ...previous, selectedKey: "node|%2", paneID: "%2" }), false);
+  assert.equal(shouldRefreshGeometry(previous, { ...previous, gen: 5 }), false);
+  assert.equal(shouldRefreshGeometry(previous, { ...previous, ws: {}, rows: 30 }), false);
+});
+
+test("geometry refresh retries retain no-resize intent and hydration size", () => {
+  const retry = retryOpenOptions({ resetOnOpen: true, hydrateLines: 500, allowResizeIntent: false, geometryRefresh: true });
+  assert.equal(retry.resetOnOpen, true);
+  assert.equal(retry.hydrateLines, 500);
+  assert.equal(retry.allowResizeIntent, false);
+  assert.equal(retry.geometryRefresh, true);
+});
+
+test("hydration restores new rows and cursor after resize-time redraw clipped at old height", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 80, rows: 24, scrollback: 500 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("\u001b[24;1HOLD SCREEN BOTTOM\u001b[30;1HRESIZE REDRAW ROW 30");
+  applyReportedGeometry(term, { width: 80, height: 30 });
+  term.reset();
+  await write("\u001b[30;1HRESTORED ROW 30\u001b[30;7H");
+  assert.equal(term.rows, 30);
+  assert.match(term.buffer.active.getLine(29).translateToString(true), /RESTORED ROW 30/);
+  assert.equal(term.buffer.active.cursorY, 29);
+  assert.equal(term.buffer.active.cursorX, 6);
+  term.dispose();
 });
