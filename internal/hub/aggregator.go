@@ -104,6 +104,7 @@ type peerRuntime struct {
 	metricsAt    time.Time
 	metricsStale bool
 	metricsError string
+	syncDone     func()
 }
 
 // NodeSession identifies a tmux session on a specific socket.
@@ -161,21 +162,23 @@ type Aggregator struct {
 	peerPongWait         time.Duration
 	collector            *sysinfo.Collector
 
-	mu              sync.RWMutex
-	localLLMEnabled bool
-	standbyEnabled  bool
-	standbyIdle     time.Duration
-	hubActive       bool
-	activeClients   int
-	lastActivity    time.Time
-	activeCtx       context.Context
-	activeCancel    context.CancelFunc
-	resourceCfg     ResourceMonitorConfig
-	resourceStates  map[string]*resourceAlertState
-	peers           map[string]*peerRuntime
-	subs            map[chan HubEvent]struct{}
-	localSubs       map[chan HubEvent]struct{}
-	ctx             context.Context
+	mu                 sync.RWMutex
+	localLLMEnabled    bool
+	standbyEnabled     bool
+	standbyIdle        time.Duration
+	hubActive          bool
+	activeClients      int
+	lastActivity       time.Time
+	initialSyncDone    chan struct{}
+	initialSyncPending int
+	activeCtx          context.Context
+	activeCancel       context.CancelFunc
+	resourceCfg        ResourceMonitorConfig
+	resourceStates     map[string]*resourceAlertState
+	peers              map[string]*peerRuntime
+	subs               map[chan HubEvent]struct{}
+	localSubs          map[chan HubEvent]struct{}
+	ctx                context.Context
 }
 
 func (a *Aggregator) isSelfNodeName(name string) bool {
@@ -956,6 +959,9 @@ func (a *Aggregator) connectPeerOnce(ctx context.Context, rt *peerRuntime) error
 			a.mu.Lock()
 			rt.panes = mapped
 			rt.lastSyncAt = now
+			if rt.syncDone != nil {
+				rt.syncDone()
+			}
 			a.mu.Unlock()
 
 			a.broadcast(HubEvent{

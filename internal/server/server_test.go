@@ -1141,3 +1141,117 @@ func TestStandbyHubServerActivationAndForwardedIsolation(t *testing.T) {
 	t.Fatalf("expected hub to return to standby after idle, still %q", agg.HubMode())
 }
 
+
+func TestStandbyHubEnsureActiveAndSyncRemotePeer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const token = "secret-token"
+
+	// Create a mock peer server that serves /api/health and /ws/events with a snapshot
+	mockPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"hostname":    "remote-peer-1",
+				"instance_id": "inst_peer_1",
+				"llm_enabled": true,
+			})
+			return
+		}
+		if r.URL.Path == "/ws/events" {
+			upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			// Send initial snapshot with panes
+			snap := hub.HubEvent{
+				Type:      "snapshot",
+				Timestamp: time.Now(),
+				Panes: []hub.AggregatedPane{
+					{
+						Node: "remote-peer-1",
+						PaneState: detector.PaneState{
+							Pane: tmux.Pane{
+								PaneID:      "%1",
+								Target:      "remote-peer-1/%1",
+								SessionName: "dev",
+								Title:       "bash",
+							},
+							Status: detector.StatusRunning,
+						},
+					},
+				},
+			}
+			_ = conn.WriteJSON(snap)
+
+			// Keep connection open until closed
+			for {
+				_, _, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockPeer.Close()
+
+	cfg := &config.Config{Token: token, NodeName: "hub-node"}
+	rules, _ := detector.NewRuleStore("")
+	notifier, err := notify.NewManager(50, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	agg := hub.NewAggregator("hub-node", nil, "", nil)
+	agg.SetResourceMonitorConfig(hub.ResourceMonitorConfig{CheckInterval: 0})
+	agg.SetStandbyMode(true, 10*time.Second)
+
+	if err := agg.Start(ctx, []hub.PeerConfig{{Name: "worker-1", BaseURL: mockPeer.URL, Token: token}}); err != nil {
+		t.Fatalf("agg.Start: %v", err)
+	}
+
+	srv := New(cfg, nil, nil, agg, rules, notifier)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Initially hub is in standby and has no connected remote panes
+	if agg.HubMode() != "standby" {
+		t.Fatalf("expected standby mode, got %q", agg.HubMode())
+	}
+
+	// Make REST GET /api/panes request which wakes hub via EnsureActiveAndSync and waits for remote peer initial snapshot
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/panes", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/panes: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		HubMode string                `json:"hub_mode"`
+		Peers   []hub.PeerStatus      `json:"peers"`
+		Panes   []hub.AggregatedPane  `json:"panes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if body.HubMode != "active" {
+		t.Fatalf("expected hub_mode active, got %q", body.HubMode)
+	}
+	if len(body.Peers) != 1 || !body.Peers[0].Connected {
+		t.Fatalf("expected 1 connected peer, got %+v", body.Peers)
+	}
+	if len(body.Panes) != 1 {
+		t.Fatalf("expected remote peer pane in very first response, got %d panes (%+v)", len(body.Panes), body.Panes)
+	}
+	pane := body.Panes[0]
+	if pane.Node != "worker-1" || pane.PaneID != "@worker-1/%1" {
+		t.Fatalf("unexpected pane: %+v", pane)
+	}
+}

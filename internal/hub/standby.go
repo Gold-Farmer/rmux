@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -54,6 +55,34 @@ func (a *Aggregator) TouchActivity() {
 	a.mu.Unlock()
 }
 
+// EnsureActiveAndSync wakes the hub if standby is enabled, and waits for initial peer synchronization.
+func (a *Aggregator) EnsureActiveAndSync(ctx context.Context, maxWait time.Duration) {
+	a.mu.Lock()
+	a.lastActivity = time.Now()
+	if a.standbyEnabled && !a.hubActive {
+		a.activateLocked()
+	}
+	doneCh := a.initialSyncDone
+	a.mu.Unlock()
+
+	if doneCh == nil {
+		return
+	}
+
+	if maxWait <= 0 {
+		maxWait = 2 * time.Second
+	}
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
 // AcquireClient registers an active long-lived user client stream (e.g. /ws/events, /ws/alerts,
 // /api/alerts/stream, /ws/terminal), activating a standby Hub immediately. Callers must invoke
 // the returned release function when the stream closes.
@@ -96,16 +125,48 @@ func (a *Aggregator) activateLocked() {
 	a.activeCancel = cancel
 	a.hubActive = true
 
-	started := 0
+	peersToStart := make([]*peerRuntime, 0, len(a.peers))
 	for _, rt := range a.peers {
 		if rt.cancel != nil {
 			continue
 		}
+		peersToStart = append(peersToStart, rt)
+	}
+
+	doneCh := make(chan struct{})
+	a.initialSyncDone = doneCh
+	a.initialSyncPending = len(peersToStart)
+	if len(peersToStart) == 0 {
+		close(doneCh)
+	}
+
+	started := 0
+	for _, rt := range peersToStart {
 		peerCtx, peerCancel := context.WithCancel(activeCtx)
 		rt.cancel = peerCancel
 		rt.lastError = ""
 		started++
-		go a.runPeerLoop(peerCtx, rt)
+
+		var syncOnce sync.Once
+		syncDone := func() {
+			syncOnce.Do(func() {
+				a.mu.Lock()
+				done := a.initialSyncDone == doneCh
+				if done && a.initialSyncPending > 0 {
+					a.initialSyncPending--
+					if a.initialSyncPending == 0 {
+						close(doneCh)
+					}
+				}
+				a.mu.Unlock()
+			})
+		}
+		rt.syncDone = syncDone
+
+		go func(pCtx context.Context, r *peerRuntime) {
+			defer r.syncDone()
+			a.runPeerLoop(pCtx, r)
+		}(peerCtx, rt)
 	}
 	go a.runResourceMonitor(activeCtx)
 	log.Printf("[hub] standby -> active (peers=%d)", started)
@@ -125,6 +186,15 @@ func (a *Aggregator) deactivateLocked(now time.Time) {
 	if !a.lastActivity.IsZero() && now.Sub(a.lastActivity) < idle {
 		return
 	}
+	if a.initialSyncDone != nil {
+		select {
+		case <-a.initialSyncDone:
+		default:
+			close(a.initialSyncDone)
+		}
+		a.initialSyncDone = nil
+	}
+	a.initialSyncPending = 0
 	if a.activeCancel != nil {
 		a.activeCancel()
 		a.activeCancel = nil
@@ -139,6 +209,7 @@ func (a *Aggregator) deactivateLocked(now time.Time) {
 		rt.connected = false
 		rt.panes = nil
 		rt.lastError = ""
+		rt.syncDone = nil
 	}
 	a.resourceStates = make(map[string]*resourceAlertState)
 	log.Printf("[hub] active -> standby (idle for %s)", idle)

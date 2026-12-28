@@ -245,7 +245,7 @@ func (s *Server) isUserRequest(r *http.Request) bool {
 
 func (s *Server) touchHub(r *http.Request) {
 	if s.hub != nil && s.isUserRequest(r) {
-		s.hub.TouchActivity()
+		s.hub.EnsureActiveAndSync(r.Context(), 2*time.Second)
 	}
 }
 
