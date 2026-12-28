@@ -87,7 +87,7 @@ struct ContentView: View {
         }
         .onAppear {
             store.requestNotificationPermission()
-            if store.token.isEmpty {
+            if store.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 showSettings = true
             } else {
                 store.connect()
