@@ -21,6 +21,7 @@ Or download packages (`.deb`, `.rpm`, `.pkg`, `.tar.gz`) directly from [GitHub R
   - **Forward**: Streams raw `%output` bytes over `/ws/terminal` and forwards keystrokes via `send-keys -H`; pushes real-time status & alerts over `/ws/events`, `/ws/alerts`, and `/api/alerts/stream` (SSE).
 - **Stateless On-Demand Standby Hub**: Every `rmuxd` node starts in lightweight Standby Hub mode by default (zero extra flags). When a user opens the Web UI or hits a Hub API on any node, it automatically wakes up to aggregate peer sessions and host metrics, and returns to standby after 5 minutes of inactivity.
 - **Multi-Host Monitoring & Weak-Network Resilience**: Built-in Hub ↔ Peer WebSocket heartbeat & offline alerts, host CPU/memory/disk resource exhaustion alerts, terminal output coalescing, quick-reply history, and client-side session pinning.
+- **Side-by-side terminals** — In the terminal view, click **左右分屏** and choose another session for the right side. Click either terminal to direct keyboard input and quick replies there. Drag the divider to adjust the widths or double-click to reset. The **×** button closes only that view and keeps the tmux session running.
 - **Single Static Binary**: Only one third-party Go dependency (`gorilla/websocket`), with the Web UI embedded directly into the `rmuxd` binary.
 
 ---
