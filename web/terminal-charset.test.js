@@ -257,6 +257,93 @@ test("repaint restores pending wrap only when cursor and captured width still ma
   assert.equal(resized.term.buffer.active.getLine(1).getCell(0).getChars(), "");
 });
 
+test("repaint restores visible soft-wrap metadata across width growth, including history predecessor", async () => {
+  const { term, ws } = makeHarness();
+  term.resize(20, 3);
+  const textValue = "abcdefghijklmnopqrstuvwxy";
+  text(ws, "old1\r\nold2\r\nold3\r\n" + textValue + "\r\nline2\r\nline3");
+  await drain(term);
+  term.scrollToTop();
+  term.scrollToLine(0);
+  term._core._bufferService.buffer.ydisp = 0;
+  const before = term.buffer.active;
+  const top = before.baseY;
+  assert.ok(top > 0);
+  assert.notEqual(before.viewportY, before.baseY);
+  assert.equal(before.getLine(top).isWrapped, true);
+  assert.equal(before.getLine(top - 1).translateToString(true), textValue.slice(0, 20));
+  const visible = Array.from({ length: term.rows }, (_, index) => before.getLine(top + index).translateToString(true));
+  repaint(ws, false, true, "\x1b[?6l\x1b[r\x1b[2J\x1b[H" + visible.join("\r\n") + "\x1b[3;6H", 5, 20);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await drain(term);
+  assert.equal(term.buffer.active.getLine(top).isWrapped, true);
+
+  term.resize(25, 3);
+  await drain(term);
+  const lines = Array.from({ length: term.buffer.active.length }, (_, index) => term.buffer.active.getLine(index).translateToString(true));
+  assert.ok(lines.includes(textValue), `soft-wrapped history line was not rejoined: ${lines.join("|")}`);
+});
+
+test("soft-wrap restore skips changed predecessor or current row", async () => {
+  async function setup() {
+    const harness = makeHarness();
+    harness.term.resize(20, 3);
+    const value = "abcdefghijklmnopqrstuvwxy";
+    text(harness.ws, value + "\r\nline2\r\nline3");
+    await drain(harness.term);
+    const screenStart = harness.term.buffer.active.baseY;
+    const visible = Array.from({ length: harness.term.rows }, (_, index) => harness.term.buffer.active.getLine(screenStart + index).translateToString(true));
+    return { ...harness, viewport: screenStart, value, snapshot: "\x1b[?6l\x1b[r\x1b[2J\x1b[H" + visible.join("\r\n") + "\x1b[3;6H" };
+  }
+
+  const predecessor = await setup();
+  const predecessorWrite = predecessor.term.write.bind(predecessor.term);
+  let changedPredecessor = false;
+  predecessor.term.write = (data, callback) => {
+    if (callback && data instanceof Uint8Array && !changedPredecessor) {
+      const line = predecessor.term._core._bufferService.buffer.lines.get(predecessor.viewport - 1);
+      line.setCellFromCodepoint(0, "Z".codePointAt(0), 1, predecessor.term._core._inputHandler._curAttrData);
+      changedPredecessor = true;
+    }
+    return predecessorWrite(data, callback);
+  };
+  repaint(predecessor.ws, false, true, predecessor.snapshot, 5, 20);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await drain(predecessor.term);
+  assert.equal(predecessor.term.buffer.active.getLine(predecessor.viewport).isWrapped, false);
+
+  const current = await setup();
+  const currentWrite = current.term.write.bind(current.term);
+  let changedCurrent = false;
+  current.term.write = (data, callback) => {
+    if (callback && data instanceof Uint8Array && !changedCurrent) {
+      const changed = new TextDecoder().decode(data).replace("uvwxy", "Xvwxy");
+      changedCurrent = true;
+      return currentWrite(new TextEncoder().encode(changed), callback);
+    }
+    return currentWrite(data, callback);
+  };
+  repaint(current.ws, false, true, current.snapshot, 5, 20);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await drain(current.term);
+  assert.equal(current.term.buffer.active.getLine(current.viewport).isWrapped, false);
+});
+
+test("alternate-buffer soft wraps restore only while the same buffer is active", async () => {
+  const { term, ws } = makeHarness();
+  term.resize(20, 3);
+  const textValue = "abcdefghijklmnopqrstuvwxy";
+  text(ws, "\x1b[?1049h" + textValue);
+  await drain(term);
+  assert.equal(term.buffer.active.type, "alternate");
+  assert.equal(term.buffer.active.getLine(1).isWrapped, true);
+  repaint(ws, true, true, "\x1b[?6l\x1b[r\x1b[2J\x1b[H" + textValue.slice(0, 20) + "\r\n" + textValue.slice(20) + "\x1b[2;6H", 5, 20);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await drain(term);
+  assert.equal(term.buffer.active.type, "alternate");
+  assert.equal(term.buffer.active.getLine(1).isWrapped, true);
+});
+
 test("session metadata change rebinds once without resize, including a pending disconnect retry", () => {
   const { context, pane, sockets, ws } = makeHarness();
   ws.onclose();

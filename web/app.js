@@ -2735,8 +2735,10 @@
       state.termExpectedRepaintSnapshot = null;
       if (expectedSnapshot.skip) return;
       state.termHydrationReady = false;
+      const softWrapState = captureSoftWrapState(state.term);
       writeRepaintSnapshot(state.term, new Uint8Array(data), expectedSnapshot, () => {
         restorePendingLineWrap(state.term, expectedSnapshot.cursorX, expectedSnapshot.paneWidth);
+        restoreSoftWrapState(state.term, softWrapState);
         state.termHydrationReady = true;
         drainTerminalHydrationFrames();
       });
@@ -2910,6 +2912,68 @@
     if (!buffer || typeof buffer.x !== "number") return false;
     buffer.x = term.cols;
     return true;
+  }
+
+  function captureSoftWrapState(term) {
+    const core = term && term._core;
+    const activeBuffer = core && core._bufferService && core._bufferService.buffer;
+    const publicBuffer = term && term.buffer && term.buffer.active;
+    if (!activeBuffer || !publicBuffer || typeof publicBuffer.getLine !== "function") return null;
+    const width = term.cols;
+    const firstVisible = publicBuffer.baseY;
+    const lastVisible = Math.min(publicBuffer.length - 1, firstVisible + term.rows - 1);
+    const captureLine = (index) => {
+      const line = publicBuffer.getLine(index);
+      if (!line || typeof line.getCell !== "function") return null;
+      const cells = [];
+      for (let column = 0; column < width; column++) {
+        const cell = line.getCell(column);
+        if (!cell) return null;
+        cells.push([cell.getChars(), cell.getWidth()]);
+      }
+      return { text: line.translateToString(true), cells };
+    };
+    const wrappedRows = [];
+    for (let index = firstVisible; index <= lastVisible; index++) {
+      const line = publicBuffer.getLine(index);
+      if (!line || !line.isWrapped || index === 0) continue;
+      const row = captureLine(index);
+      const previous = captureLine(index - 1);
+      if (row && previous) wrappedRows.push({ index, row, previous });
+    }
+    return {
+      buffer: activeBuffer,
+      width,
+      baseY: publicBuffer.baseY,
+      wrappedRows,
+    };
+  }
+
+  function restoreSoftWrapState(term, captured) {
+    if (!term || !captured || term.cols !== captured.width) return 0;
+    const core = term._core;
+    const activeBuffer = core && core._bufferService && core._bufferService.buffer;
+    const publicBuffer = term.buffer && term.buffer.active;
+    if (activeBuffer !== captured.buffer || !publicBuffer || publicBuffer.baseY !== captured.baseY) return 0;
+    const matches = (index, expected) => {
+      const line = publicBuffer.getLine(index);
+      if (!line || line.translateToString(true) !== expected.text) return false;
+      for (let column = 0; column < captured.width; column++) {
+        const cell = line.getCell(column);
+        const before = expected.cells[column];
+        if (!cell || cell.getChars() !== before[0] || cell.getWidth() !== before[1]) return false;
+      }
+      return true;
+    };
+    let restored = 0;
+    for (const wrapped of captured.wrappedRows) {
+      if (!matches(wrapped.index, wrapped.row) || !matches(wrapped.index - 1, wrapped.previous)) continue;
+      const line = activeBuffer.lines && activeBuffer.lines.get(wrapped.index);
+      if (!line) continue;
+      line.isWrapped = true;
+      restored++;
+    }
+    return restored;
   }
 
   function drainTerminalHydrationFrames() {
