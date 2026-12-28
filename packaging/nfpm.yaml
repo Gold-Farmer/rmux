@@ -1,0 +1,23 @@
+name: rtd
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Gold-Farmer <noreply@github.com>
+description: |
+  RemoteTmux Daemon (rtd) - Lightweight tmux Control Mode gateway.
+  Auto-discovers local tmux servers, screens agent activity, and provides
+  an on-demand Standby Hub and Web UI for managing remote tmux sessions.
+homepage: https://github.com/Gold-Farmer/rmux
+recommends:
+  - tmux
+contents:
+  - src: ${BIN_PATH}
+    dst: /usr/bin/rtd
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/rtd.service
+    dst: /usr/lib/systemd/user/rtd.service
+    file_info:
+      mode: 0644

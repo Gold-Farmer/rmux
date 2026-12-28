@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -20,8 +21,18 @@ import (
 	"github.com/Gold-Farmer/rmux/internal/tmux"
 )
 
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
+
 func main() {
 	cfg := config.Load()
+	if cfg.ShowVersion {
+		fmt.Printf("rtd %s (commit %s, built %s)\n", version, commit, buildDate)
+		return
+	}
 	if err := cfg.ValidateTLS(); err != nil {
 		log.Fatalf("[rtd] TLS config error: %v", err)
 	}

@@ -1,0 +1,243 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-and-tarballs:
+    name: Build Binaries, Tarballs & Linux Packages
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "Release tag must start with 'v' followed by a version number (got: $TAG)" >&2
+              exit 1
+              ;;
+          esac
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          GOOS=darwin go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Cross-compile static binaries & tarballs
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist darwin-bins
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.version=${TAG} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+
+          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${pair%/*}"
+            GOARCH="${pair#*/}"
+            STAGE="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/rtd" ./cmd/rtd
+            chmod 0755 "${STAGE}/rtd"
+
+            cp README.md "${STAGE}/README.md"
+            if [ "$GOOS" = "linux" ]; then
+              cp packaging/systemd/rtd.service "${STAGE}/rtd.service"
+              tar -C "${STAGE}" -czf "dist/rtd_${VER}_${GOOS}_${GOARCH}.tar.gz" rtd README.md rtd.service
+              cp "${STAGE}/rtd" "dist/bin-linux-${GOARCH}"
+            else
+              cp packaging/macos/com.goldfarmer.rtd.plist "${STAGE}/com.goldfarmer.rtd.plist"
+              tar -C "${STAGE}" -czf "dist/rtd_${VER}_${GOOS}_${GOARCH}.tar.gz" rtd README.md com.goldfarmer.rtd.plist
+              cp "${STAGE}/rtd" "darwin-bins/rtd-darwin-${GOARCH}"
+            fi
+            rm -rf "${STAGE}"
+          done
+
+      - name: Install nFPM & build .deb / .rpm packages
+        shell: bash
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
+          NFPM="$(go env GOPATH)/bin/nfpm"
+
+          for ARCH in amd64 arm64; do
+            VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}" \
+              "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "dist/rtd_${VER}_linux_${ARCH}.deb"
+            VERSION="$VER" ARCH="$ARCH" BIN_PATH="dist/bin-linux-${ARCH}" \
+              "$NFPM" package --config packaging/nfpm.yaml --packager rpm --target "dist/rtd_${VER}_linux_${ARCH}.rpm"
+            rm -f "dist/bin-linux-${ARCH}"
+          done
+
+      - name: Upload Linux & tarball artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-and-tarballs
+          path: dist/*
+
+      - name: Upload darwin binaries for macOS .pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-bins
+          path: darwin-bins/*
+
+  build-macos-pkg:
+    name: Build macOS Universal .pkg Installer
+    runs-on: macos-latest
+    needs: build-linux-and-tarballs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Download darwin binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-bins
+          path: darwin-bins
+
+      - name: Build universal macOS .pkg
+        shell: bash
+        env:
+          VER: ${{ needs.build-linux-and-tarballs.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkgroot/usr/local/bin pkgroot/usr/local/share/rtd dist
+          chmod 0755 darwin-bins/rtd-darwin-amd64 darwin-bins/rtd-darwin-arm64
+
+          lipo -create \
+            darwin-bins/rtd-darwin-amd64 \
+            darwin-bins/rtd-darwin-arm64 \
+            -output pkgroot/usr/local/bin/rtd
+          chmod 0755 pkgroot/usr/local/bin/rtd
+          file pkgroot/usr/local/bin/rtd
+
+          cp packaging/macos/com.goldfarmer.rtd.plist pkgroot/usr/local/share/rtd/com.goldfarmer.rtd.plist
+          chmod 0644 pkgroot/usr/local/share/rtd/com.goldfarmer.rtd.plist
+
+          PKG_VER="${VER%%-*}"
+          pkgbuild \
+            --root pkgroot \
+            --identifier com.goldfarmer.rtd \
+            --version "$PKG_VER" \
+            --install-location / \
+            rtd-component.pkg
+
+          productbuild \
+            --package rtd-component.pkg \
+            "dist/rtd_${VER}_darwin_universal.pkg"
+
+      - name: Upload macOS .pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-pkg
+          path: dist/*.pkg
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-linux-and-tarballs, build-macos-pkg]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release assets & checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp artifacts/release-linux-and-tarballs/* release-assets/
+          cp artifacts/release-macos-pkg/* release-assets/
+          cp scripts/install.sh release-assets/install.sh
+          chmod 0755 release-assets/install.sh
+
+          (
+            cd release-assets
+            sha256sum rtd_* install.sh > checksums.txt
+            ls -lh
+            cat checksums.txt
+          )
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-linux-and-tarballs.outputs.tag }}
+          name: "RemoteTmux ${{ needs.build-linux-and-tarballs.outputs.tag }}"
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## 安装包说明
+
+            ### 一键安装并配置开机自启（Linux / macOS）
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh
+            ```
+            自动下载校验二进制、创建 `~/.config/rtd/env`，并配置开机自启（Linux `systemd` + linger / macOS `LaunchAgent`）。如仅安装二进制可加 `-s -- --no-autostart`，卸载可加 `-s -- --uninstall`。
+
+            ### Linux 原生安装包
+            - **Debian / Ubuntu (`.deb`)**：
+              ```bash
+              sudo dpkg -i rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.deb
+              # ARM64 请使用 arm64.deb；可选启用用户级 systemd 服务：
+              systemctl --user enable --now rtd
+              ```
+            - **Fedora / RHEL / Rocky (`.rpm`)**：
+              ```bash
+              sudo rpm -Uvh rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_linux_amd64.rpm
+              ```
+
+            ### macOS 安装包（Apple Silicon + Intel 通用）
+            - 下载并双击安装 `rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg`，将自动安装 `/usr/local/bin/rtd`（以及可选 LaunchAgent 模板 `/usr/local/share/rtd/com.goldfarmer.rtd.plist`）。
+            - 如遇 Gatekeeper 提示未签名，可在终端执行：
+              ```bash
+              sudo installer -pkg rtd_${{ needs.build-linux-and-tarballs.outputs.version }}_darwin_universal.pkg -target /
+              ```

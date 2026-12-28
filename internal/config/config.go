@@ -12,6 +12,7 @@ import (
 )
 
 type Config struct {
+	ShowVersion  bool
 	ListenAddr   string
 	Token        string
 	TokenAutoGen bool
@@ -64,6 +65,7 @@ type Config struct {
 func Load() *Config {
 	cfg := &Config{}
 
+	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print version information and exit")
 	flag.StringVar(&cfg.ListenAddr, "listen", envOr("RTMUX_LISTEN", "0.0.0.0:7681"), "HTTP listen address (host:port)")
 	flag.StringVar(&cfg.Token, "token", os.Getenv("RTMUX_TOKEN"), "Auth bearer token (auto-generated if empty)")
 	flag.StringVar(&cfg.TmuxBin, "tmux", envOr("RTMUX_BIN", "tmux"), "Path to tmux binary")
