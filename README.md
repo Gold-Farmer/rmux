@@ -16,6 +16,48 @@
 - **多主机聚合**：Web / iPad PWA 客户端支持同时接入多台远程机器的 `rtmuxd`，在一个面板中聚合管理几十个 remote session 并把「需干预」置顶。
 - **极简依赖**：唯一第三方依赖仅 `gorilla/websocket`，单二进制部署。
 
+## 安装
+
+### 方式 A：一键脚本（Linux / macOS，自动下载校验并配置开机自启）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh
+```
+
+脚本会自动完成：
+1. 识别系统（Linux / macOS）与架构（`amd64` / `arm64`），从 GitHub Releases 下载并校验 SHA-256，安装 `rtd` 到 `/usr/local/bin/rtd`；
+2. 生成配置文件 `~/.config/rtd/env`（支持在安装时直接传入 `RTMUX_TOKEN`、`RTMUX_HUB`、`RTMUX_LISTEN`、`RTMUX_DISCOVER`）：
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | \
+     RTMUX_TOKEN="shared-secret" RTMUX_HUB="http://<中心IP>:7681" sh
+   ```
+3. 自动配置并启动开机自启服务：
+   - **Linux**：安装并启用用户级 systemd 服务 `~/.config/systemd/user/rtd.service`（同时尝试开启 `loginctl enable-linger`，无需登录即可开机自启；root 无 user session 时自动回落 `/etc/systemd/system/rtd.service`）；
+   - **macOS**：安装并加载 LaunchAgent `~/Library/LaunchAgents/com.goldfarmer.rtd.plist`（登录后自动常驻并在异常退出时自动拉起）。
+4. 可选参数：
+   - 仅安装二进制、不配置自启：`curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh -s -- --no-autostart`
+   - 一键卸载并移除自启：`curl -fsSL https://raw.githubusercontent.com/Gold-Farmer/rmux/main/scripts/install.sh | sh -s -- --uninstall`
+
+### 方式 B：从 GitHub Releases 下载安装包
+
+前往 [Releases](https://github.com/Gold-Farmer/rmux/releases) 下载对应平台安装包：
+
+- **Debian / Ubuntu (`.deb`)**：
+  ```bash
+  sudo dpkg -i rtd_<version>_linux_amd64.deb   # 或 arm64.deb
+  # 可选：启用用户级 systemd 自启（环境变量可放在 ~/.config/rtd/env）
+  systemctl --user enable --now rtd
+  ```
+- **Fedora / RHEL / Rocky (`.rpm`)**：
+  ```bash
+  sudo rpm -Uvh rtd_<version>_linux_amd64.rpm  # 或 arm64.rpm
+  ```
+- **macOS (`.pkg`，Apple Silicon + Intel 通用)**：
+  - 下载 `rtd_<version>_darwin_universal.pkg` 安装到 `/usr/local/bin/rtd`（同时附带 LaunchAgent 模板 `/usr/local/share/rtd/com.goldfarmer.rtd.plist`）。
+- **通用压缩包 (`.tar.gz`)**：支持 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`，所有制品均附带 `checksums.txt`。
+
+> **发布新版本**：推送 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 GitHub Actions 中手动触发 `Release` workflow，即会自动构建并发布 Linux `.deb`/`.rpm`/`.tar.gz` 与 macOS Universal `.pkg`/`.tar.gz`。
+
 ## 快速开始
 
 ```bash
