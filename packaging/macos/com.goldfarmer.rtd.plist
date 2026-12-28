@@ -8,7 +8,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>set -a; [ -f "$HOME/.config/rtd/env" ] &amp;&amp; . "$HOME/.config/rtd/env"; set +a; exec /usr/local/bin/rtd</string>
+    <string>if [ -f "$HOME/.config/rtd/env" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in ""|\#*) continue ;; *=*) ;; *) continue ;; esac; k=${line%%=*}; v=${line#*=}; case "$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac; case "$v" in \'*\') v=${v#\'}; v=${v%\'} ;; \"*\") v=${v#\"}; v=${v%\"}; v=$(printf '%s' "$v" | sed 's/\\\"/"/g; s/\\\\/\\/g') ;; esac; export "$k=$v"; done &lt; "$HOME/.config/rtd/env"; fi; exec /usr/local/bin/rtd</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

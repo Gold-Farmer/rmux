@@ -211,7 +211,8 @@ RestartSec=3
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload
-    systemctl --user enable --now rtd.service
+    systemctl --user enable rtd.service
+    systemctl --user restart rtd.service
     if command -v loginctl >/dev/null 2>&1 && [ -n "${USER:-}" ]; then
       loginctl enable-linger "$USER" 2>/dev/null || true
     fi
@@ -240,12 +241,13 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now rtd.service
+    systemctl enable rtd.service
+    systemctl restart rtd.service
     echo "Auto-start enabled via systemd system service: ${UNIT_FILE}"
     echo "Manage with: systemctl status|restart|stop rtd"
   else
     echo "Note: systemd user session is not active; skipping auto-start setup."
-    echo "You can start manually or enable later with: systemctl --user enable --now rtd"
+    echo "You can start manually or enable later with: systemctl --user enable rtd"
   fi
 }
 
@@ -270,7 +272,7 @@ setup_autostart_macos() {
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>set -a; [ -f "\$HOME/.config/rtd/env" ] &amp;&amp; . "\$HOME/.config/rtd/env"; set +a; exec "${BIN_PATH}"</string>
+    <string>if [ -f "\$HOME/.config/rtd/env" ]; then while IFS= read -r line || [ -n "\$line" ]; do case "\$line" in ""|\#*) continue ;; *=*) ;; *) continue ;; esac; k=\${line%%=*}; v=\${line#*=}; case "\$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac; case "\$v" in \'*\') v=\${v#\'}; v=\${v%\'} ;; \"*\") v=\${v#\"}; v=\${v%\"}; v=\$(printf '%s' "\$v" | sed 's/\\\\\"/"/g; s/\\\\\\\\/\\\\/g') ;; esac; export "\$k=\$v"; done &lt; "\$HOME/.config/rtd/env"; fi; exec "${BIN_PATH}"</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
