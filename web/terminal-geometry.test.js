@@ -179,3 +179,30 @@ test("alternate hydration preserves saved normal cursor and switches only on mis
   assert.equal(term.buffer.active.type, "normal");
   term.dispose();
 });
+
+test("hydration restores origin-relative cursor and leaves DECOM enabled", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 80, rows: 24 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("\u001b[3;8r\u001b[?6h\u001b[2;5H");
+  assert.equal(term.modes.originMode, true);
+  await write("\u001b[?6l\u001b[r\u001b[2J\u001b[Htext\u001b[3;8r\u001b[?6h\u001b[2;5H");
+  assert.equal(term.modes.originMode, true);
+  assert.equal(term.buffer.active.cursorY, 3);
+  assert.equal(term.buffer.active.cursorX, 4);
+  term.dispose();
+});
+
+test("hydration without origin metadata restores an absolute cursor with DECOM off", async () => {
+  global.self = globalThis;
+  const { Terminal } = require("./vendor/xterm.min.js");
+  const term = new Terminal({ cols: 80, rows: 24 });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  await write("\u001b[3;8r\u001b[?6h\u001b[2;5H");
+  await write("\u001b[?6l\u001b[r\u001b[2J\u001b[Htext\u001b[4;5H");
+  assert.equal(term.modes.originMode, false);
+  assert.equal(term.buffer.active.cursorY, 3);
+  assert.equal(term.buffer.active.cursorX, 4);
+  term.dispose();
+});

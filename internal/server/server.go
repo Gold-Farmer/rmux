@@ -1278,7 +1278,7 @@ func formatHydration(snap string, cursor *tmux.PaneCursor) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\x1b[r\x1b[2J\x1b[H")
+	b.WriteString("\x1b[?6l\x1b[r\x1b[2J\x1b[H")
 	if snap != "" {
 		b.WriteString(strings.ReplaceAll(snap, "\n", "\r\n"))
 	}
@@ -1288,6 +1288,12 @@ func formatHydration(snap string, cursor *tmux.PaneCursor) string {
 			fmt.Fprintf(&b, "\x1b[%d;%dr", cursor.ScrollRegionUpper+1, cursor.ScrollRegionLower+1)
 		}
 		row := cursor.Y + 1
+		if cursor.HasOriginMode && cursor.OriginMode {
+			if cursor.HasScrollRegion {
+				row = cursor.Y - cursor.ScrollRegionUpper + 1
+			}
+			b.WriteString("\x1b[?6h")
+		}
 		col := cursor.X + 1
 		if row < 1 {
 			row = 1

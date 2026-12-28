@@ -141,6 +141,15 @@ func TestParsePaneCursor(t *testing.T) {
 	if err != nil || legacyAlt.HasAlternateOn {
 		t.Fatalf("blank alternate state should remain unknown, got %+v, err=%v", legacyAlt, err)
 	}
+
+	origin, err := ParsePaneCursor("7\x1f3\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f2\x1f7\x1f0\x1f1\n")
+	if err != nil || !origin.HasOriginMode || !origin.OriginMode {
+		t.Fatalf("expected origin mode, got %+v, err=%v", origin, err)
+	}
+	legacyOrigin, err := ParsePaneCursor("7\x1f3\x1f1\x1f1\x1f1\x1f1\x1f1\x1f0\x1f0\x1f0\x1f1\x1f2\x1f7\x1f0\x1f\n")
+	if err != nil || legacyOrigin.HasOriginMode {
+		t.Fatalf("blank origin state should remain unknown, got %+v, err=%v", legacyOrigin, err)
+	}
 	if full.X != 7 || full.Y != 2 || !full.Visible ||
 		!full.KeypadCursor || !full.KeypadApp || !full.BracketedPaste ||
 		!full.MouseStandard || full.MouseButton || full.MouseAll || full.MouseUTF8 || !full.MouseSGR ||
