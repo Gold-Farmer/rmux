@@ -86,6 +86,7 @@
     btnFontDec: document.getElementById("btn-font-dec"),
     btnFontInc: document.getElementById("btn-font-inc"),
     btnToggleTouchbar: document.getElementById("btn-toggle-touchbar"),
+    btnRenameSession: document.getElementById("btn-rename-session"),
     btnKillSession: document.getElementById("btn-kill-session"),
     quickReplyForm: document.getElementById("quick-reply-form"),
     quickReplyInput: document.getElementById("quick-reply-input"),
@@ -484,6 +485,10 @@
       }
     }
 
+    persistAndRefreshPins();
+  }
+
+  function persistAndRefreshPins() {
     // Deduplicate pins to maintain clean list
     const seen = new Set();
     clientPins = clientPins.filter((p) => {
@@ -2444,6 +2449,7 @@
       els.activeTarget.textContent = "未选择终端";
       els.activeStatusBadge.classList.add("hidden");
       els.activeReason.textContent = "";
+      els.btnRenameSession.classList.add("hidden");
       els.btnKillSession.classList.add("hidden");
       els.btnAnalyze.classList.add("hidden");
       if (els.btnPinSession) els.btnPinSession.classList.add("hidden");
@@ -2457,6 +2463,7 @@
     els.activeStatusBadge.textContent = statusLabel(p.status);
     els.activeStatusBadge.className = `status-badge ${p.status}`;
     els.activeReason.textContent = p.reason || "";
+    els.btnRenameSession.classList.remove("hidden");
     els.btnKillSession.classList.remove("hidden");
     if (els.btnPinSession) {
       els.btnPinSession.classList.remove("hidden");
@@ -3159,6 +3166,39 @@
       }
     } catch (err) {
       alert("创建失败: " + err.message);
+    }
+  };
+
+  els.btnRenameSession.onclick = async () => {
+    const p = findSelectedPane();
+    if (!p) return;
+    const oldName = p.session_name;
+    const input = prompt(`为 [${p._host}] 的会话「${oldName}」输入新名称`, oldName);
+    if (input === null) return;
+    const name = input.trim();
+    if (name === oldName) return;
+    if (!name || /[.:;\p{Cc}]|^[$%@=]/u.test(name)) {
+      alert("会话名不能为空，不能包含 . : ; 或控制字符，也不能以 $ % @ = 开头");
+      return;
+    }
+    els.btnRenameSession.disabled = true;
+    try {
+      await nodeAPI(p._node, "/api/sessions/rename", {
+        method: "POST",
+        body: { node: p.node, socket: p.socket_name, old_name: oldName, name },
+      });
+      clientPins = loadClientPins(clientPins);
+      for (const pin of clientPins) {
+        if (pinMatchesEntry(pin, p._node.baseURL || "", p.node || p._node.hostname || "", p.socket_name || "default", oldName)) {
+          pin.session = name;
+        }
+      }
+      persistAndRefreshPins();
+      showToast("会话已改名", `[${p._host}] ${oldName} → ${name}`, "auto");
+    } catch (err) {
+      alert("改名失败：" + err.message);
+    } finally {
+      els.btnRenameSession.disabled = false;
     }
   };
 

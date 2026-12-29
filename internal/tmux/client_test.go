@@ -1,6 +1,10 @@
 package tmux
 
-import "testing"
+import (
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
 
 func TestParsePanesIncludesWindowGeometryAndSupportsOlderFormat(t *testing.T) {
 	newFormat := "\x1f"
@@ -28,4 +32,38 @@ func joinParts(parts []string, sep string) string {
 		out += part
 	}
 	return out
+}
+
+func TestRenameSession(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	ctx := t.Context()
+	t.Setenv("TMUX", "")
+	c := NewClient("tmux", "", filepath.Join(t.TempDir(), "sock"))
+	if _, stderr, err := c.run(ctx, "-f", "/dev/null", "new-session", "-ds", "development", "sleep 60"); err != nil {
+		t.Fatal(err, stderr)
+	}
+	defer c.run(ctx, "kill-server")
+	if err := c.NewSession(ctx, "taken", "", "sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewServerManager("tmux", "", "")
+	m.clients["work"] = c
+	if err := m.RenameSession(ctx, "wrong", "development", "oops"); err == nil {
+		t.Fatal("accepted unknown socket")
+	}
+	for _, pair := range [][2]string{{"dev", "oops"}, {"$0", "oops"}, {"development", "taken"}, {"development", " "}, {"development", "foo:bar"}, {"development", "bad\nname"}, {"development", "bad;"}} {
+		if err := m.RenameSession(ctx, "work", pair[0], pair[1]); err == nil {
+			t.Errorf("accepted %q", pair)
+		}
+	}
+	const name = "工作 2 #{session_name}"
+	if err := m.RenameSession(ctx, "work", "development", name); err != nil {
+		t.Fatal(err)
+	}
+	got, stderr, err := c.run(ctx, "display-message", "-pt", "$0", "#{session_name}")
+	if err != nil || got != name+"\n" {
+		t.Fatalf("renamed session = %q, %v %s", got, err, stderr)
+	}
 }

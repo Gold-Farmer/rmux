@@ -216,6 +216,7 @@ All `/api/*` endpoints (except `/api/health`) and `/ws/*` endpoints require `Aut
 | `GET /api/nodes` | List Hub and peer nodes with session counts and CPU/memory/disk/network metrics |
 | `GET /api/panes` | List all aggregated `tmux` panes sorted by urgency |
 | `POST /api/sessions` | Create a `tmux` session on the local or a target node `{node, name, dir, command}` |
+| `POST /api/sessions/rename` | Rename the focused session with the **改名** toolbar button or send `{"old_name":"dev","name":"work"}`. Optional `node` and `socket` select the tmux server. |
 | `DELETE /api/sessions/{name}` | Kill a `tmux` session |
 | `POST /api/panes/{id}/send` | Send text or keys to a pane `{text, enter, key}` |
 | `POST /api/panes/{id}/analyze` | Trigger immediate LLM classification for a pane |
