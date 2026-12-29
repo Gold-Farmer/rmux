@@ -13,7 +13,8 @@ Or download packages (`.deb`, `.rpm`, `.pkg`, `.tar.gz`) directly from [GitHub R
 ## Key Features
 
 - **Zero-Config Auto-Discovery**: Running `rmuxd` automatically scans `$TMUX_TMPDIR/tmux-<uid>/` (default `/tmp/tmux-<uid>/`) for live `tmux` server sockets (probing via Unix sockets to skip stale files), attaches to new servers as they appear, and cleans up exited ones. Optional `-L` / `-S` flags pin a specific server.
-- **No PTY, No Polling**: Uses `tmux -C attach-session -f ignore-size` to receive real-time `%output` and topology events directly from the `tmux` server—near-0% CPU when idle and zero terminal resize interference across multiple viewers.
+- **No PTY, No Polling**: Uses `tmux -C attach-session -f ignore-size` to receive real-time `%output` and topology events directly from the `tmux` server with near-zero CPU use when idle.
+- **Terminal sizing** preserves the tmux `window-size` policy during Web auto-resize. When the last browser that resized a window disconnects, rmuxd restores its previous dimensions unless another client changed them. If an older version left a window in `manual` mode, close the old Web terminals and run `tmux set-window-option -u window-size` inside that window to inherit the global policy.
 - **Screen → Filter → Auto-Handle → Forward**:
   - **Screen**: Debounces `%output` pauses to detect permission requests (Codex, Claude Code, Antigravity, generic prompts), errors, and questions, with optional OpenAI-compatible LLM classification.
   - **Filter**: Ignore noisy sessions via `--ignore-sessions <regex>` or dynamic rules (`action: "ignore"`).

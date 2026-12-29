@@ -1185,6 +1185,13 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 	go func() {
 		defer close(done)
+		resize := s.mgr.TerminalResize(paneID)
+		defer func() {
+			if err := resize.Close(); err != nil {
+				log.Printf("[ws/terminal] restore size for %s: %v", paneID, err)
+			}
+		}()
+
 		for {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
@@ -1199,7 +1206,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 						cols := int(ctrl.Cols)
 						rows := int(ctrl.Rows)
 						if cols >= 20 && cols <= 500 && rows >= 5 && rows <= 200 {
-							if err := s.mgr.ResizeWindow(r.Context(), paneID, cols, rows); err != nil {
+							if err := resize.Apply(cols, rows); err != nil {
 								log.Printf("[ws/terminal] resize %s to %dx%d error: %v", paneID, cols, rows, err)
 							}
 						}
