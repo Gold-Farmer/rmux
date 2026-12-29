@@ -25,6 +25,9 @@
     connDot: document.getElementById("conn-dot"),
     hostLabel: document.getElementById("host-label"),
     paneList: document.getElementById("pane-list"),
+    sessionNode: document.getElementById("session-node"),
+    sessionProvider: document.getElementById("session-provider"),
+    sessionAccount: document.getElementById("session-account"),
     searchInput: document.getElementById("search-input"),
     attentionSummary: document.getElementById("attention-summary"),
     attentionCountText: document.getElementById("attention-count-text"),
@@ -40,6 +43,7 @@
     gridContainer: document.getElementById("grid-container"),
     nodesView: document.getElementById("nodes-view"),
     nodesViewSummary: document.getElementById("nodes-view-summary"),
+    aiAccountsPanel: document.getElementById("ai-accounts-panel"),
     nodesGridContainer: document.getElementById("nodes-grid-container"),
     btnRefreshNodes: document.getElementById("btn-refresh-nodes"),
     termView: document.getElementById("term-view"),
@@ -310,6 +314,7 @@
 
   function disconnectNode(node) {
     node.removed = true;
+    clearTimeout(node.sessionTimer);
     node.connected = false;
     node.connectGen = (node.connectGen || 0) + 1;
     clearNodeRetry(node);
@@ -511,11 +516,69 @@
     return 4;
   }
 
+  const providerNames = new Map([["codex", "Codex"], ["claude", "Claude Code"], ["agy", "AGY"]]);
+  const sessionKey = p => JSON.stringify([p.node, p.socket_name || "default", p.session_name]);
+  const nodeKey = p => JSON.stringify([p._node.id, p._host]);
+  const accountKey = a => JSON.stringify([a.provider, a.account_id]);
+  const agentTitle = a => [providerNames.get(a.provider) || a.provider, a.account_label,
+    a.account_id ? "#" + a.account_id.slice(0, 6) : "账号未知"].filter(Boolean).join(" · ");
+
+  function syncSessions(node, force = false) {
+    // Only changes to the pane membership or foreground command affect attribution.
+    const signature = JSON.stringify(node.panes.map(p =>
+      JSON.stringify([sessionKey(p), p.pane_id, p.current_command])).sort());
+    if (!force && signature === node.sessionSignature) return;
+    node.sessionSignature = signature;
+    clearTimeout(node.sessionTimer);
+    const gen = node.sessionGen = (node.sessionGen || 0) + 1;
+    node.sessionTimer = setTimeout(async () => {
+      let delay = 60000;
+      try {
+        const data = await nodeAPI(node, "/api/sessions", {skipAuthModal: true, timeoutMs: 5000});
+        if (!isNodeActive(node) || gen !== node.sessionGen) return;
+        node.sessionAgents = new Map(data.sessions.map(s => [sessionKey(s), s.agents]));
+        if (data.issues.some(i => i.code === "collecting")) delay = 4000;
+      } catch (err) {
+        if (!isNodeActive(node) || gen !== node.sessionGen) return;
+        node.sessionAgents = new Map();
+        if ([401, 403, 404, 405].includes(err.status)) delay = 0;
+      }
+      renderAll();
+      if (delay) node.sessionTimer = setTimeout(() => syncSessions(node, true), delay);
+    }, 200);
+  }
+
+  function updateSessionFilters(panes) {
+    const nodes = new Map(), providers = new Map(), accounts = new Map();
+    for (const p of panes) {
+      nodes.set(nodeKey(p), state.nodes.length > 1 ? `${p._host} · ${p._node.hostname}` : p._host);
+      for (const a of p._agents) {
+        providers.set(a.provider, providerNames.get(a.provider) || a.provider);
+        if (a.account_id) accounts.set(accountKey(a), agentTitle(a));
+      }
+    }
+    function update(select, items) {
+      const selected = select.value;
+      const signature = JSON.stringify([...items].sort());
+      if (select.dataset.items === signature) return;
+      select.dataset.items = signature;
+      // Keep a missing selection during reconnects rather than broadening the filter.
+      if (selected && !items.has(selected)) items.set(selected, select.selectedOptions[0].textContent);
+      select.replaceChildren(select.options[0], ...[...items].sort((a,b) => a[1].localeCompare(b[1]))
+        .map(([key, title]) => new Option(title, key)));
+      select.value = selected;
+    }
+    update(els.sessionNode, nodes);
+    update(els.sessionProvider, providers);
+    update(els.sessionAccount, accounts);
+  }
+
   function allPanes() {
     const list = [];
     for (const n of state.nodes) {
       for (const p of n.panes) {
         list.push(Object.assign({}, p, {
+          _agents: n.sessionAgents?.get(sessionKey(p)) || [],
           _node: n,
           _key: `${n.id}::${p.pane_id}`,
           _host: p.node || n.hostname || n.baseURL,
@@ -542,7 +605,11 @@
 
   function filteredPanes() {
     const q = state.search.toLowerCase();
+    const provider = els.sessionProvider.value, account = els.sessionAccount.value;
     return allPanes().filter((p) => {
+      if (els.sessionNode.value && nodeKey(p) !== els.sessionNode.value) return false;
+      if ((provider || account) && !p._agents.some(a =>
+        (!provider || provider === a.provider) && (!account || account === accountKey(a)))) return false;
       if (state.filter === "attention" && !(p.status === "needs_attention" || p.status === "error" || p.status === "waiting_input")) return false;
       if (state.filter === "waiting_input" && p.status !== "waiting_input") return false;
       if (state.filter === "running" && p.status !== "running") return false;
@@ -790,6 +857,24 @@
     return "";
   }
 
+  async function refreshAIUsage(hubs, gen) {
+    const reports = await Promise.all(hubs.map(async hub => {
+      try {
+        const report = await nodeAPI(hub, "/api/ai/accounts", { skipAuthModal: true, timeoutMs: 4000 });
+        if (report.schema_version !== 1) return "";
+        const html = renderAccountReport(report, escapeHTML, metricBarClass);
+        if (!html || hubs.length === 1) return html;
+        return `<strong>${escapeHTML(hub.hostname || hub.baseURL)}</strong>${html}`;
+      } catch (err) {
+        if (err.status === 404) return "";
+        return `<div class="node-stale-note">${escapeHTML(hub.hostname || hub.baseURL)} · 无法获取 AI 账号</div>`;
+      }
+    }));
+    if (gen !== nodesRefreshGen) return;
+    els.aiAccountsPanel.innerHTML = reports.join("");
+    els.aiAccountsPanel.classList.toggle("hidden", !reports.some(Boolean));
+  }
+
   let nodesRefreshGen = 0;
   const hubNodesLastError = Object.create(null);
 
@@ -797,6 +882,7 @@
     if (!els.nodesGridContainer) return;
     const gen = ++nodesRefreshGen;
     const hubs = state.nodes.filter((n) => n.baseURL);
+    refreshAIUsage(hubs, gen);
     if (hubs.length === 0) {
       els.nodesViewSummary.textContent = "尚未配置 Hub 节点";
       els.nodesGridContainer.innerHTML = `<div class="empty-state">请先连接 Hub 节点。</div>`;
@@ -1049,8 +1135,8 @@
       btnFilter.className = "small-btn";
       btnFilter.textContent = "筛选该节点会话";
       btnFilter.onclick = () => {
-        state.search = info.name;
-        els.searchInput.value = info.name;
+        state.search = els.searchInput.value = "";
+        els.sessionNode.value = JSON.stringify([hubNode.id, info.name]);
         renderAll();
       };
       actions.appendChild(btnFilter);
@@ -1131,6 +1217,7 @@
       node.sockets = data.sockets || [];
       node.llmEnabled = !!data.llm_enabled;
       node.panes = data.panes || [];
+      syncSessions(node, true);
       reconcilePermissionQueue(node);
       node.connected = true;
       updateConnectionHeader();
@@ -1311,6 +1398,7 @@
         if (ev.type === "pong") return;
         if (ev.type === "snapshot" && Array.isArray(ev.panes)) {
           node.panes = ev.panes;
+          syncSessions(node);
           reconcilePermissionQueue(node);
           renderAll();
           refreshTerminals();
@@ -2297,6 +2385,7 @@
 
   function renderPaneList() {
     const panes = allPanes();
+    updateSessionFilters(panes);
     let attCount = 0, waitCount = 0, runCount = 0, idleCount = 0;
     for (const p of panes) {
       if (p.status === "needs_attention" || p.status === "error") {
@@ -2354,6 +2443,8 @@
             <span class="cmd-tag">${escapeHTML(p.current_command || "sh")}</span>
           </div>
         </div>
+        ${p._agents.filter(a => a.pane_ids.includes(p.pane_id)).map(a =>
+          `<div class="pane-agent">${escapeHTML(agentTitle(a))}</div>`).join("")}
         <div class="pane-status-row">
           <span class="status-badge ${p.status}">${statusLabel(p.status)}${sourceTag}</span>
           <span class="pane-reason">${escapeHTML(p.reason || "")}</span>
@@ -2712,6 +2803,16 @@
       if (p) openNodeView(p._host);
     };
   }
+
+  els.sessionNode.onchange = renderAll;
+  els.sessionProvider.onchange = () => {
+    els.sessionAccount.value = "";
+    renderAll();
+  };
+  els.sessionAccount.onchange = () => {
+    if (els.sessionAccount.value) els.sessionProvider.value = JSON.parse(els.sessionAccount.value)[0];
+    renderAll();
+  };
 
   els.searchInput.oninput = () => {
     state.search = els.searchInput.value.trim();

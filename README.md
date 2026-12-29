@@ -184,6 +184,25 @@ Edit `~/.config/rmuxd/env` to configure `RTMUX_TOKEN`, `RTMUX_HUB`, `RTMUX_LISTE
 
 ---
 
+### 5. AI account usage (optional)
+
+Set `RTMUX_AI_ACCOUNTS=auto` on each participating daemon to query the installed Codex, Claude Code and Antigravity CLIs as the daemon user. Make sure the binaries are on its PATH. Open **节点** to see the result. Sampling runs in the background on account requests, at most once every five minutes. The first response may arrive before sampling finishes.
+
+To set account labels and expiry dates, point `RTMUX_AI_ACCOUNTS` at an absolute JSON file path on each node. Configure the login used by each AI service on that node.
+
+```json
+[
+  {"provider":"codex","label":"Work","home":"/home/me/.codex-work","expires_on":"2027-03-01"},
+  {"provider":"claude","status_file":"/home/me/.config/rmuxd/claude-week.json"},
+  {"provider":"agy","label":"Office"}
+]
+```
+
+- Optional `home` sets CODEX_HOME, CLAUDE_CONFIG_DIR or HOME for the respective CLI. Codex reads the seven-day window from the app server. Claude uses `auth status` for identity. For Claude usage, have the [Claude Code status line](https://code.claude.com/docs/en/statusline) save only `.rate_limits.seven_day` as JSON to the profile's status file. Use a separate file per account.
+- The dashboard groups online nodes by AI service and hashed account identity. Each account lists its nodes and shows the most recent valid weekly reading once. Antigravity uses `agy login --status` for identity and `agy usage --json` for quotas. If the CLI cannot identify a login but returns usage, set a shared `account_ref` on nodes using that login. Display labels do not affect identity.
+- Reset times use the browser's timezone. Subscription expiry is optional and manually supplied via `expires_on`. Missing values appear as unknown.
+- The feature defaults to off. The CLIs may contact their services. Anyone with access to `/api/ai/accounts` can see labels, stable hashed identifiers, plans, quotas and dates. Keep labels non-sensitive.
+
 ## Transport Security (TLS 1.3 & MITM Protection)
 
 Terminal traffic can carry credentials, API keys, and source code. **Never expose plaintext HTTP on untrusted networks**—run inside a VPN (NetBird / Tailscale / WireGuard) or enable built-in TLS 1.3:
@@ -213,8 +232,10 @@ All `/api/*` endpoints (except `/api/health`) and `/ws/*` endpoints require `Aut
 | --- | --- |
 | `GET /api/health` | Health check (`service: "rtd"`, `mode: "tmux-control-mode"`, `hub_mode`, `auth_required`) |
 | `PUT /api/auth/token` | Update and persist the node's cluster auth token (`~/.config/rmuxd/token`, `0600`) |
+| `GET /api/ai/accounts` | [AI accounts and weekly limits](AI_ACCOUNTS_API.md) across the Hub and peers. Optional `scope=local` and `provider` filters (`codex`, `claude`, `agy`) |
 | `GET /api/nodes` | List Hub and peer nodes with session counts and CPU/memory/disk/network metrics |
 | `GET /api/panes` | List all aggregated `tmux` panes sorted by urgency |
+| `GET /api/sessions` | [Sessions, nodes, AI providers and accounts](AI_ACCOUNTS_API.md#session-attribution). Filter by `node`, `provider`, `account_id` or `scope`. |
 | `POST /api/sessions` | Create a `tmux` session on the local or a target node `{node, name, dir, command}` |
 | `DELETE /api/sessions/{name}` | Kill a `tmux` session |
 | `POST /api/panes/{id}/send` | Send text or keys to a pane `{text, enter, key}` |

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Gold-Farmer/rmux/internal/aiusage"
 	"github.com/Gold-Farmer/rmux/internal/config"
 	"github.com/Gold-Farmer/rmux/internal/detector"
 	"github.com/Gold-Farmer/rmux/internal/hub"
@@ -30,6 +31,7 @@ import (
 )
 
 type Server struct {
+	ai       aiusage.Collector
 	cfg      *config.Config
 	mgr      *tmux.ServerManager
 	watcher  *detector.Watcher
@@ -117,6 +119,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Authenticated REST API (local + transparent remote peer forwarding)
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
+	mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
 	mux.HandleFunc("POST /api/panes/{id}/{operation}", s.requireAuth(s.handlePaneLayout))
@@ -131,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Multi-Host Hub Peer Management & Auto-Registration API
 	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
+	mux.HandleFunc("GET /api/ai/accounts", s.requireAuth(s.handleAIAccounts))
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/peers", s.requireAuth(s.handleListPeers))
 	mux.HandleFunc("POST /api/peers", s.requireAuth(s.handleUpsertPeer))
