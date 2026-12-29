@@ -42,6 +42,11 @@
         <input id="search-input" type="search" placeholder="搜索会话 / 主机 / Socket / 命令..." autocomplete="off" />
       </div>
 
+      <div class="session-filters">
+        <select id="session-node" aria-label="按节点筛选"><option value="">全部节点</option></select>
+        <select id="session-provider" aria-label="按 AI 筛选"><option value="">全部 AI</option></select>
+        <select id="session-account" aria-label="按账号筛选"><option value="">全部账号</option></select>
+      </div>
       <div class="filter-bar">
         <button class="filter-pill active" data-filter="all">全部 <span id="cnt-all">0</span></button>
         <button class="filter-pill" data-filter="attention">需干预 <span id="cnt-att">0</span></button>
@@ -98,6 +103,7 @@
           </div>
           <button id="btn-refresh-nodes" class="small-btn">↻ 刷新</button>
         </div>
+        <section id="ai-accounts-panel" class="hidden" aria-label="AI 账号与周额度"></section>
         <div id="nodes-grid-container" class="nodes-grid-container"></div>
       </section>
 
@@ -327,6 +333,7 @@
   <script src="/vendor/addon-fit.min.js"></script>
   <script src="/terminal-geometry.js"></script>
   <script src="/terminal-session.js"></script>
+  <script src="/ai-usage.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
