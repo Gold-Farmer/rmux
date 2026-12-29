@@ -238,7 +238,7 @@ All `/api/*` endpoints (except `/api/health`) and `/ws/*` endpoints require `Aut
 | `GET /api/panes` | List all aggregated `tmux` panes sorted by urgency |
 | `GET /api/sessions` | [Sessions, nodes, AI providers and accounts](AI_ACCOUNTS_API.md#session-attribution). Filter by `node`, `provider`, `account_id` or `scope`. |
 | `POST /api/sessions` | Create a `tmux` session on the local or a target node `{node, name, dir, command}` |
-| `POST /api/sessions/rename` | Rename the focused session with the **改名** toolbar button or send `{"old_name":"dev","name":"work"}`. Optional `node` and `socket` select the tmux server. |
+| `POST /api/sessions/rename` | Rename the focused session with the **改名** toolbar button or send `{"old_name":"dev","name":"work"}`. Optional `node` and `socket` select the tmux server. Use the exact current name and a different new name. Success returns `{"ok":true,"name":"work"}`. |
 | `DELETE /api/sessions/{name}` | Kill a `tmux` session |
 | `POST /api/panes/{id}/send` | Send text or keys to a pane `{text, enter, key}` |
 | `POST /api/panes/{id}/analyze` | Trigger immediate LLM classification for a pane |
