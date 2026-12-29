@@ -119,6 +119,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
 	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
+	mux.HandleFunc("POST /api/panes/{id}/{operation}", s.requireAuth(s.handlePaneLayout))
 	mux.HandleFunc("POST /api/panes/{id}/send", s.requireAuth(s.handleSendToPane))
 	mux.HandleFunc("POST /api/panes/{id}/analyze", s.requireAuth(s.handleAnalyzePane))
 	mux.HandleFunc("GET /api/panes/{id}/capture", s.requireAuth(s.handleCapturePane))
