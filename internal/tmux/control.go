@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -379,6 +378,9 @@ type PaneRepaintResult struct {
 // It provides zero-polling %output streaming and zero-fork command execution.
 type ControlHub struct {
 	client *Client
+
+	resizeMu sync.Mutex
+	resizes  map[string]*windowResize
 
 	mu       sync.RWMutex
 	closed   bool
@@ -996,22 +998,6 @@ func (h *ControlHub) SendSpecialKey(ctx context.Context, target, key string) err
 		return nil
 	}
 	return h.client.SendSpecialKey(ctx, target, key)
-}
-
-// ResizeWindow resizes the tmux window containing target pane to cols x rows
-// over the Control Mode pipe (falling back to CLI if needed).
-func (h *ControlHub) ResizeWindow(ctx context.Context, target string, cols, rows int) error {
-	if cols < 20 || cols > 500 || rows < 5 || rows > 200 {
-		return fmt.Errorf("invalid terminal size %dx%d", cols, rows)
-	}
-	cmd := fmt.Sprintf("resize-window -t %s -x %d -y %d", QuoteTmux(target), cols, rows)
-	if _, err := h.Exec(ctx, cmd); err == nil {
-		return nil
-	}
-	if _, stderr, err := h.client.run(ctx, "resize-window", "-t", target, "-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows)); err != nil {
-		return fmt.Errorf("tmux resize-window: %w (%s)", err, strings.TrimSpace(stderr))
-	}
-	return nil
 }
 
 func (h *ControlHub) CloseAll() {
