@@ -365,6 +365,9 @@ func (c *Client) RenameSession(ctx context.Context, oldName, name string) error 
 	if strings.TrimSpace(oldName) == "" || strings.TrimSpace(name) == "" {
 		return errors.New("both session names are required")
 	}
+	if oldName == name {
+		return errors.New("new session name must differ from the current name")
+	}
 	if strings.ContainsAny(name, ".:;") || strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.ContainsAny(name[:1], "$%@=") {
 		return errors.New("invalid session name: avoid . : ; control characters and leading $ % @ =")
 	}
