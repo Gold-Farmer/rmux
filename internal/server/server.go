@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/panes", s.requireAuth(s.handleListPanes))
 	mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
+	mux.HandleFunc("POST /api/sessions/rename", s.requireAuth(s.handleRenameSession))
 	mux.HandleFunc("DELETE /api/sessions/{name}", s.requireAuth(s.handleKillSession))
 	mux.HandleFunc("POST /api/panes/{id}/{operation}", s.requireAuth(s.handlePaneLayout))
 	mux.HandleFunc("POST /api/panes/{id}/send", s.requireAuth(s.handleSendToPane))
@@ -489,6 +490,40 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "name": req.Name})
+}
+
+func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Node    string `json:"node,omitempty"`
+		Socket  string `json:"socket,omitempty"`
+		OldName string `json:"old_name"`
+		Name    string `json:"name"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if peer := req.Node; peer != "" && peer != s.hostname {
+		req.Node = ""
+		forwardBody, err := json.Marshal(req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode request failed"})
+			return
+		}
+		status, resp, err := s.hub.ForwardHTTP(r.Context(), peer, http.MethodPost, "/api/sessions/rename", forwardBody)
+		if err != nil {
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeRawJSON(w, status, resp)
+		return
+	}
+	if err := s.mgr.RenameSession(r.Context(), req.Socket, req.OldName, req.Name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name})
 }
 
 func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {

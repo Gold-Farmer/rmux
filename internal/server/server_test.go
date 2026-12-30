@@ -1263,3 +1263,46 @@ func TestStandbyHubEnsureActiveAndSyncRemotePeer(t *testing.T) {
 		t.Fatalf("unexpected pane: %+v", pane)
 	}
 }
+
+func TestRenameSessionForward(t *testing.T) {
+	const token = "secret-token"
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/sessions/rename" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 3 || body["socket"] != "work" || body["old_name"] != "dev" || body["name"] != "新会话" {
+			t.Errorf("forwarded body = %v, %v", body, err)
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	defer peer.Close()
+	_, agg, ts := newTestServer(t, "hub", token)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := agg.Start(ctx, []hub.PeerConfig{{Name: "alias", BaseURL: peer.URL, Token: token}}); err != nil {
+		t.Fatal(err)
+	}
+	const payload = `{"node":"alias","socket":"work","old_name":"dev","name":"新会话"}`
+	for _, tc := range []struct {
+		auth, body string
+		want       int
+	}{{"", payload, 401}, {token, "{", 400}, {token, payload, 200}} {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions/rename", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.auth != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
+		}
+	}
+}

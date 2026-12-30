@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Pane represents a single tmux pane with its session and window metadata.
@@ -356,6 +357,34 @@ func (c *Client) NewSession(ctx context.Context, name, dir, command string) erro
 		return fmt.Errorf("tmux new-session: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 	return nil
+}
+
+// RenameSession resolves the literal name to a stable ID. Even an "=" target
+// can be interpreted as a session ID by tmux.
+func (c *Client) RenameSession(ctx context.Context, oldName, name string) error {
+	if strings.TrimSpace(oldName) == "" || strings.TrimSpace(name) == "" {
+		return errors.New("both session names are required")
+	}
+	if strings.ContainsAny(name, ".:;") || strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.ContainsAny(name[:1], "$%@=") {
+		return errors.New("invalid session name: avoid . : ; control characters and leading $ % @ =")
+	}
+	out, stderr, err := c.run(ctx, "list-sessions", "-F", "#{session_id}"+ListPanesSep+"#{session_name}")
+	if err != nil {
+		return fmt.Errorf("tmux list-sessions: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		id, current, ok := strings.Cut(line, ListPanesSep)
+		if !ok || current != oldName {
+			continue
+		}
+		// rename-session expands tmux formats, including in a single argv entry.
+		literal := strings.ReplaceAll(name, "#", "##")
+		if _, stderr, err := c.run(ctx, "rename-session", "-t", id, "--", literal); err != nil {
+			return fmt.Errorf("tmux rename-session: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	return fmt.Errorf("session %q not found", oldName)
 }
 
 // KillSession kills a tmux session by name.

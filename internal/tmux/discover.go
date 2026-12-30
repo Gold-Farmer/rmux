@@ -343,6 +343,25 @@ func (m *ServerManager) NewSession(ctx context.Context, socketName, name, dir, c
 	return tc.NewSession(ctx, name, dir, command)
 }
 
+// RenameSession never guesses between multiple non-default servers.
+func (m *ServerManager) RenameSession(ctx context.Context, socketName, oldName, name string) error {
+	m.mu.RLock()
+	tc := m.clients[socketName]
+	if socketName == "" {
+		tc = m.clients["default"]
+		if tc == nil && len(m.clients) == 1 {
+			for _, c := range m.clients {
+				tc = c
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if tc == nil {
+		return fmt.Errorf("unknown or ambiguous tmux socket %q", socketName)
+	}
+	return tc.RenameSession(ctx, oldName, name)
+}
+
 // KillSession kills a session on the specified socket (or searches active sockets if empty).
 func (m *ServerManager) KillSession(ctx context.Context, socketName, name string) error {
 	m.mu.RLock()
